@@ -1,0 +1,20 @@
+From: SK-D840N port
+Subject: [PATCH] fw4: match DEVTYPE=wlan across multiline uevent on older ucode
+
+Base ImmortalWrt ships ucode 85922056 (2026-01-16), where unflagged regexps
+did not set REG_NEWLINE so /^DEVTYPE=wlan$/ fails to match multiline sysfs
+uevent files. Match line boundaries explicitly so device_is_wireless() works
+identically on both older and newer ucode runtimes.
+
+---
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -440,7 +440,7 @@
+ 
+ const IFNAMSIZ = 16;
+ const wds_port_re = /^(.+)\.sta[0-9]+$/;
+-const wireless_uevent_re = /^DEVTYPE=wlan$/;
++const wireless_uevent_re = /(^|\n)DEVTYPE=wlan(\n|$)/;
+ 
+ function device_is_wireless(devname) {
+ 	let uevent = fs.readfile(`/sys/class/net/${devname}/uevent`);

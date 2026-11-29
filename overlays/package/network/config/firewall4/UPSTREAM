@@ -3,5 +3,6 @@ Source: 3722eadc088c3ab81389596ca9796112b436583a (2026-11-08), ISC
 Patches 002..004: ported from cnjn/ImmortalWrt 1b50aaf4ed9cf042df6207564555b244d6ced517 to 3722eadc
 Original subjects/authorship are preserved. Patch 005 updates strict upstream
 test expectations for the multicast exclusion and per-device probe changes.
+Patch 006 keeps multiline uevent matching compatible with base ucode 85922056.
 SK-D840N uses normal NAT; no fullcone expression or automatic hardware-offload
 enablement is added. Hardware offload must be verified separately.

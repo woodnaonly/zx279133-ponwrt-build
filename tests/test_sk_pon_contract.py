@@ -73,7 +73,7 @@ fw4 = ROOT / "overlays/package/network/config/firewall4"
 fw4_mk = (fw4 / "Makefile").read_text(encoding="utf-8")
 assert "PATCH_DIR:=./sk-patches" in fw4_mk
 assert "PKG_BUILD_DEPENDS:=ucode/host" in fw4_mk
-assert sorted(p.name[:3] for p in (fw4 / "sk-patches").glob("*.patch")) == ["002", "003", "004", "005"]
+assert sorted(p.name[:3] for p in (fw4 / "sk-patches").glob("*.patch")) == ["002", "003", "004", "005", "006"]
 fw4_rev = re.search(r"^PKG_SOURCE_VERSION:=([0-9a-f]{40})$", fw4_mk, re.M).group(1)
 ucode_check = (ROOT / "scripts/check-sk-d840n-ucode.sh").read_text(encoding="utf-8")
 assert "bash run_tests.sh" in ucode_check and fw4_rev in ucode_check
