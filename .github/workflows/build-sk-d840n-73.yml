@@ -875,13 +875,19 @@ jobs:
             # The Unim SPI-NAND driver: the board's own, and the 7.3 tree
             # has no driver for this flash, so the board layer carries it.
             --file drivers/mtd/nand/spi/unim.c \
+            --file drivers/net/ethernet/zte/zx279133-acl164.c \
+            --file drivers/net/ethernet/zte/zx279133-host.c \
             --file drivers/net/ethernet/zte/zx279133-idm.c \
             --file drivers/net/ethernet/zte/zx279133-mac.c \
             --file drivers/net/ethernet/zte/zx279133-main.c \
+            --file drivers/net/ethernet/zte/zx279133-native.c \
             --file drivers/net/ethernet/zte/zx279133-netdev.c \
             --file drivers/net/ethernet/zte/zx279133-np.c \
+            --file drivers/net/ethernet/zte/zx279133-offload-api.c \
+            --file drivers/net/ethernet/zte/zx279133-offload.c \
             --file drivers/net/ethernet/zte/zx279133-omci.c \
             --file drivers/net/ethernet/zte/zx279133-pon.c \
+            --file drivers/net/ethernet/zte/zx279133-qos.c \
             --file drivers/net/ethernet/zte/zx279133-switch.c \
             --file drivers/net/ethernet/zte/zxpon.c \
             # The Uni SerDes PHY: this repository's copy, not the tree's.

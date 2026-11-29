@@ -1,0 +1,540 @@
+From: the SK-D840N 7.3 line
+Subject: [PATCH] net: zx279133: align SPA, ERAM/STAT/hash guards, and PLCR calibration with ONU firmware
+
+The SK-D840N runs this board's own ONU microcode (mcode_133.bin, CRC32
+0xc839b946) and vendor SE SDT table set (53 entries from np_133.ko),
+whereas several initialization and runtime paths in the 7.3 driver still
+carried SR1010 assumptions:
+
+  * SPA entry-PC & port-attribute protection:
+    - Add zx279133_is_board_onu_mcode() checking ppu_firmware_crc32
+      against ZX279133_MCODE_BOARD_CRC.
+    - In zx279133_wan_port_bringup(), preserve mem 0 addr 0 at
+      0x0000a6a5 (PC 4946) instead of overwriting mem 0/6 with SR1010's
+      0x463 (PC 561), skip zx279133_spa_pkt_type_runtime() so SPA
+      pkt_type table 0x40 entries 0/1/128/129 from mcode_133.bin are
+      not clobbered, and fix mf6[] word order (attr in word 0, 0 in
+      word 3).
+    - In zx279133_lan_port_bringup(), skip SR1010 entry-PC writes to
+      mem 5 (0x8015) and mem 10 (0x00c0800b) on ONU firmware so mem 10
+      addr 0 stays at 0x0000a6a5 while keeping 9132 port bringup intact.
+    - In zx279133_spa_port_attr_init(), skip the mem 49..54 COS=7 write
+      on ONU firmware so PORT_FLOW bits on mem 49..50 are preserved.
+
+  * ERAM / STAT / multi-hash collision guards:
+    - In zx279133_np_ppu_init_tail(), skip hardcoded SR1010 SDT 1
+      (block 16384), SDT 2 WANID loop (blocks 16386..16417), and CPU
+      MAC programming when SDT 1 or SDT 2 is absent so vendor ERAM SDT
+      0x1c (#28 input VLAN check, blocks 15496..19591) is never
+      corrupted.
+    - Guard zx279133_wanid_{get,put,show}() and
+      zx279133_program_wanid_cpu_mac() when SDT 2 is absent.
+    - Guard zx279133_fast_ikey_write() (block 23186) when SDT 0x2c is
+      absent, and zx279133_fast_stat_counter_read() (0x9081) on ONU
+      firmware.
+    - In zx279133_se_sdt_create(), skip zx279133_se_fast_multi_prepare()
+      (0x8800 + 0x8630) when SDT 1 is absent so vendor multi-hash SDT
+      0x37 at slot 0x30 is never clobbered.
+    - In zx279133_native_invlan_set(), mirror to SDT 0x7d word 0 when
+      SDT 0x7d is present, keeping SDT 0x32 word 3 only as fallback.
+    - In zx279133-offload-api.c, return -EOPNOTSUPP from
+      zte_nppt_frame_limits_get() and zte_nppt_mac_global_{get,set}()
+      when SDT 1 is absent (-ENOENT).
+    - In zx279133-qos.c, return -EOPNOTSUPP on shaper enable writes
+      when ONU board firmware is active so SR1010 SSCH ports 5/4 are
+      not misprogrammed, while keeping npu_qos_show readable.
+
+  * PLCR policer calibration:
+    - Program 0x280018 = 344000 (8000 ticks/sec @ 344 MHz for
+      plcr_mode = 3) and 0x300010 = 1000 (pps_len = 1000) in
+      zx279133_se_plcr_init(), and update zx279133-client-limits.h
+      timing assertions accordingly.
+diff --git a/drivers/net/ethernet/zte/zx279133-client-limits.h b/drivers/net/ethernet/zte/zx279133-client-limits.h
+index 86ccb29..35aa8f0 100644
+--- a/drivers/net/ethernet/zte/zx279133-client-limits.h
++++ b/drivers/net/ethernet/zte/zx279133-client-limits.h
+@@ -96,7 +96,7 @@ static int zx279133_client_apply(struct zx279133_flow_offload *o,
+ 	ret = zte_nppt_native_plcr_timing_get(o->np, &timing);
+ 	if (ret)
+ 		return ret;
+-	if (timing.time_count != 62500 || timing.packet_length != 8000 ||
++	if (timing.time_count != 344000 || timing.packet_length != 1000 ||
+ 	    timing.packet_offset != 24 || timing.loose_length != 16000)
+ 		return -ESTALE;
+ 	c->host = zte_nppt_host_lookup_get(o->np, c->mac);
+diff --git a/drivers/net/ethernet/zte/zx279133-native.c b/drivers/net/ethernet/zte/zx279133-native.c
+index 80857b3..a9285dd 100644
+--- a/drivers/net/ethernet/zte/zx279133-native.c
++++ b/drivers/net/ethernet/zte/zx279133-native.c
+@@ -688,6 +688,8 @@ int zx279133_native_invlan_get(struct zx279133_eth *eth, u8 mem, bool *enabled)
+ 
+ int zx279133_native_invlan_set(struct zx279133_eth *eth, u8 mem, bool enabled)
+ {
++	bool onu_mf = !!zx279133_eram_base_of(ZX279133_MF_ERAM_SDT_ID);
++	u32 mf_sdt = onu_mf ? ZX279133_MF_ERAM_SDT_ID : 0x32;
+ 	u32 row[4], word;
+ 	int ret;
+ 
+@@ -696,7 +698,7 @@ int zx279133_native_invlan_set(struct zx279133_eth *eth, u8 mem, bool enabled)
+ 	ret = zx279133_native_spa_io(eth, mem, 19, &word, false);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_native_sdt128_io(eth, 0x32, mem, row, false);
++	ret = zx279133_native_sdt128_io(eth, mf_sdt, mem, row, false);
+ 	if (ret)
+ 		return ret;
+ 	/* OEM modifies bit 3 of byte 3 of the selector-0x47 word: bit 27. */
+@@ -709,9 +711,13 @@ int zx279133_native_invlan_set(struct zx279133_eth *eth, u8 mem, bool enabled)
+ 		if (ret)
+ 			return ret;
+ 	}
+-	/* OEM mf_port_invlancheck_set also mirrors the whole SPA word to SDT50. */
+-	row[3] = word;
+-	return zx279133_native_sdt128_io(eth, 0x32, mem, row, true);
++	/*
++	 * OEM mf_port_invlancheck_set also mirrors the whole SPA word to the
++	 * MF extension ERAM table: SDT 0x7d word 0 on the ONU vendor SDT set,
++	 * or SDT 0x32 word 3 on the SR1010 SDT set.
++	 */
++	row[onu_mf ? 0 : 3] = word;
++	return zx279133_native_sdt128_io(eth, mf_sdt, mem, row, true);
+ }
+ 
+ /* Restore captured state, including disabled cd_mode=0 and reserved bits.
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 0092fb5..e3402eb 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -575,7 +575,7 @@ struct zx279133_eram_table {
+ 
+ static struct zx279133_eram_table zx279133_eram[ZX279133_SDT_ID_MAX];
+ 
+-static u32 zx279133_eram_base_of(u32 sdt_id)
++u32 zx279133_eram_base_of(u32 sdt_id)
+ {
+ 	if (sdt_id >= ZX279133_SDT_ID_MAX)
+ 		return 0;
+@@ -711,7 +711,6 @@ static int zx279133_eram_window_patch(struct zx279133_eth *eth, u32 sdt_id,
+  * carrying the port-attribute word the SPA multi-forward engine consults
+  * to accept CPU-originated frames for a port.
+  */
+-#define ZX279133_MF_ERAM_SDT_ID	0x7d
+ #define ZX279133_VLAN_ERAM_SDT_ID	0x00
+ #define ZX279133_PRO_ERAM_SDT_ID	0x04
+ #define ZX279133_PORT_TYPE_ERAM_SDT_ID	0x06
+@@ -853,6 +852,9 @@ int zx279133_program_wanid_cpu_mac(struct zx279133_eth *eth, const u8 *addr)
+ 	u8 cpu_mac[ETH_ALEN];
+ 	int i, ret;
+ 
++	if (!zx279133_eram_base_of(2))
++		return 0;
++
+ 	ether_addr_copy(cpu_mac, addr);
+ 	for (i = 0; i < ZX279133_WANID_CPU_MAC_COUNT; i++) {
+ 		ret = zx279133_program_one_wanid_cpu_mac(eth, i, cpu_mac);
+@@ -917,6 +919,8 @@ int zx279133_wanid_get(struct zx279133_eth *eth, bool downstream,
+ 	struct zx279133_wanid_slot *slot;
+ 	int ret = 0;
+ 
++	if (!zx279133_eram_base_of(2))
++		return -EOPNOTSUPP;
+ 	if (profile->pppoe > 3)
+ 		return -EINVAL;
+ 
+@@ -974,6 +978,9 @@ void zx279133_wanid_put(struct zx279133_eth *eth, u8 wanid, bool snat)
+ {
+ 	struct zx279133_wanid_slot *slot = &eth->wanid[wanid];
+ 
++	if (!zx279133_eram_base_of(2))
++		return;
++
+ 	mutex_lock(&eth->wanid_lock);
+ 	if (WARN_ON(!slot->users || (snat && !slot->snat_users)))
+ 		goto out_unlock;
+@@ -1007,6 +1014,11 @@ static int zx279133_wanid_show(struct seq_file *s, void *unused)
+ 		seq_puts(s, "hardware not prepared\n");
+ 		goto out_unlock;
+ 	}
++	if (!zx279133_eram_base_of(2)) {
++		seq_puts(s,
++			 "ONU vendor SDT set active; SR1010 WANID table (SDT 2 / block 16386) disabled\n");
++		goto out_unlock;
++	}
+ 	mutex_lock(&eth->wanid_lock);
+ 	for (i = 0; i < ZX279133_WANID_COUNT; i++) {
+ 		const struct zx279133_wanid_slot *slot = &eth->wanid[i];
+@@ -1298,6 +1310,9 @@ int zx279133_9132_debugfs_init(struct zx279133_eth *eth)
+ int zx279133_fast_ikey_write(struct zx279133_eth *eth, u32 index,
+ 			     const u32 *data)
+ {
++	if (!zx279133_eram_base_of(0x2c))
++		return -EOPNOTSUPP;
++
+ 	return zx279133_smmu0_write(eth,
+ 				    (ZX279133_FAST_IKEY_BASE_BLOCK + index) << 7,
+ 				    data, ZX279133_SMMU0_WORDS,
+@@ -1310,6 +1325,9 @@ static int zx279133_fast_stat_counter_read(struct zx279133_eth *eth,
+ 	u32 data[ZX279133_SMMU0_WORDS];
+ 	int ret;
+ 
++	if (zx279133_is_board_onu_mcode(eth))
++		return -EOPNOTSUPP;
++
+ 	/* A 64-bit SDT read returns the selected entry in words 2 and 3. */
+ 	ret = zx279133_smmu0_read(eth,
+ 				  (ZX279133_FAST_STAT_BASE_BLOCK << 7) +
+@@ -1417,32 +1435,40 @@ static int zx279133_np_ppu_init_tail(struct zx279133_eth *eth)
+ 	reg = readl(eth->pps_base + 0x9043c);
+ 	writel(reg & ~0x1f, eth->pps_base + 0x9043c);
+ 
+-	/* SE ERAM sdt 1, entry 0, block 16384. */
+-	ret = zx279133_smmu0_write(eth, 16384 << 7, data, 4,
+-				   ZX279133_SMMU0_CMD_WRITE);
+-	if (ret)
+-		return ret;
+-
+ 	/*
+-	 * The vendor cspd runtime WANID image uses a 1996-byte L3 limit.
+-	 * Keep that vendor-compatible CPU-WAN limit; it is not a 9K datapath
+-	 * configuration. WANIDs 0 and 1 still carry the two CPU MACs.
++	 * SE ERAM SDT 1 (block 16384) and SDT 2 (blocks 16386..16417) belong
++	 * to the SR1010 table set.  On the ONU vendor SDT set those blocks
++	 * fall inside SDT 0x1c (#28 input VLAN check, blocks 15496..19591),
++	 * so skip them when SDT 1 or SDT 2 is absent.
+ 	 */
+-	for (i = 0; i < ZX279133_WANID_COUNT; i++) {
+-		ret = zx279133_smmu0_read(eth, (16386 + i) << 7, data, 4,
+-					  ZX279133_SMMU0_CMD_READ);
++	if (zx279133_eram_base_of(1) && zx279133_eram_base_of(2)) {
++		/* SE ERAM sdt 1, entry 0, block 16384. */
++		ret = zx279133_smmu0_write(eth, 16384 << 7, data, 4,
++					   ZX279133_SMMU0_CMD_WRITE);
+ 		if (ret)
+ 			return ret;
+-		data[0] = (data[0] & ~GENMASK(15, 0)) |
+-			  ZX279133_WANID_L3_MTU;
+-		ret = zx279133_smmu0_write(eth, (16386 + i) << 7, data, 4,
+-					   ZX279133_SMMU0_CMD_WRITE);
++
++		/*
++		 * The vendor cspd runtime WANID image uses a 1996-byte L3 limit.
++		 * Keep that vendor-compatible CPU-WAN limit; it is not a 9K datapath
++		 * configuration. WANIDs 0 and 1 still carry the two CPU MACs.
++		 */
++		for (i = 0; i < ZX279133_WANID_COUNT; i++) {
++			ret = zx279133_smmu0_read(eth, (16386 + i) << 7, data, 4,
++						  ZX279133_SMMU0_CMD_READ);
++			if (ret)
++				return ret;
++			data[0] = (data[0] & ~GENMASK(15, 0)) |
++				  ZX279133_WANID_L3_MTU;
++			ret = zx279133_smmu0_write(eth, (16386 + i) << 7, data, 4,
++						   ZX279133_SMMU0_CMD_WRITE);
++			if (ret)
++				return ret;
++		}
++		ret = zx279133_program_wanid_cpu_mac(eth, eth->ndev->dev_addr);
+ 		if (ret)
+ 			return ret;
+ 	}
+-	ret = zx279133_program_wanid_cpu_mac(eth, eth->ndev->dev_addr);
+-	if (ret)
+-		return ret;
+ 
+ 	/* Runtime P2P flow dispatch and packet-type detail used by the ME. */
+ 	zx279133_ppu_cluster_runtime_prepare(eth);
+@@ -1840,17 +1866,26 @@ out_unlock:
+  */
+ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ {
++	bool onu_mcode = zx279133_is_board_onu_mcode(eth);
+ 	u32 reg;
+ 	int ret;
+ 
+-	/* Table valid, start PC 10, flow number 1, as on the factory system. */
+-	ret = zx279133_spa_indirect_read(eth, 5, 0, &reg);
+-	if (ret)
+-		return ret;
+-	reg = (reg & ~GENMASK(23, 0)) | 0x8015;
+-	ret = zx279133_spa_indirect_write(eth, 5, 0, reg);
+-	if (ret)
+-		return ret;
++	/*
++	 * On the SR1010 microcode, mem 5 starts at PC 10 (0x8015) and mem 10
++	 * uses 0x00c0800b.  On this board's ONU microcode (mcode_133.bin),
++	 * PORT_FLOW tags install entry PC 4946 (0x0000a6a5) on both ports;
++	 * do not clobber them with SR1010 entry-PC values.
++	 */
++	if (!onu_mcode) {
++		/* Table valid, start PC 10, flow number 1, as on the factory system. */
++		ret = zx279133_spa_indirect_read(eth, 5, 0, &reg);
++		if (ret)
++			return ret;
++		reg = (reg & ~GENMASK(23, 0)) | 0x8015;
++		ret = zx279133_spa_indirect_write(eth, 5, 0, reg);
++		if (ret)
++			return ret;
++	}
+ 
+ 	/*
+ 	 * RTL8372N ingress reaches the PPU through port 0; ports 5 and 10 cover
+@@ -1869,9 +1904,11 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = zx279133_spa_indirect_write(eth, 10, 0, 0x00c0800b);
+-	if (ret)
+-		return ret;
++	if (!onu_mcode) {
++		ret = zx279133_spa_indirect_write(eth, 10, 0, 0x00c0800b);
++		if (ret)
++			return ret;
++	}
+ 	ret = zx279133_spa_indirect_write(eth, 10, 1, 0x0000088e);
+ 	if (ret)
+ 		return ret;
+@@ -1911,34 +1948,43 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 
+ int zx279133_wan_port_bringup(struct zx279133_eth *eth)
+ {
++	bool onu_mcode = zx279133_is_board_onu_mcode(eth);
+ 	u32 reg;
+ 	int ret;
+ 
+ 	/*
+-	 * The vendor runtime (switch.ko port init) programs the CPU port
+-	 * memory 0 with Tbl Vld + start Pc 561 (SPA address 0 = 0x463,
+-	 * observed on the factory system); the start-PC copy below then
+-	 * propagates it to the WAN port. The switch-side UNI 5 maps to PPU
+-	 * port and SPA memory 6 (getPort(5) = 6). The factory's final
+-	 * memory-5 LAN state remains address 0 = 0x8015 (Pc 10, flow 1),
+-	 * address 10 = 0x01F4000C and address 19 = 0x42000.
+-	 * Forcing start-PC 0 to match vendor ODMA start_pc broke even 56-byte
+-	 * RX; ODMA start_pc=0 is post-PPU, not the ingress SPA start.
++	 * The vendor runtime (switch.ko port init) on the SR1010 programs the
++	 * CPU port memory 0 with Tbl Vld + start Pc 561 (SPA address 0 =
++	 * 0x463) and copies it to mem 6.  On this board's ONU microcode
++	 * (mcode_133.bin), PORT_FLOW tags install entry PC 4946 (0x0000a6a5)
++	 * on mem 0 and mem 6; preserve 0x0000a6a5 and never overwrite either
++	 * port with SR1010's 0x463.
+ 	 */
+ 	ret = zx279133_spa_indirect_read(eth, 0, 0, &reg);
+ 	if (ret)
+ 		return ret;
+-	reg = (reg & ~GENMASK(23, 0)) | 0x463;
+-	ret = zx279133_spa_indirect_write(eth, 0, 0, reg);
+-	if (ret)
+-		return ret;
++	if (onu_mcode) {
++		if ((reg & GENMASK(23, 0)) != 0x0000a6a5) {
++			reg = (reg & ~GENMASK(23, 0)) | 0x0000a6a5;
++			ret = zx279133_spa_indirect_write(eth, 0, 0, reg);
++			if (ret)
++				return ret;
++		}
++	} else {
++		reg = (reg & ~GENMASK(23, 0)) | 0x463;
++		ret = zx279133_spa_indirect_write(eth, 0, 0, reg);
++		if (ret)
++			return ret;
++	}
+ 	ret = zx279133_spa_indirect_write(eth, 0, 10, 0x01f4000c);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = zx279133_mf_port_startpc_copy(eth, 6, 0);
+-	if (ret)
+-		return ret;
++	if (!onu_mcode) {
++		ret = zx279133_mf_port_startpc_copy(eth, 6, 0);
++		if (ret)
++			return ret;
++	}
+ 	ret = zx279133_proto_table_write(eth, ZX279133_WAN_PPU_PORT,
+ 					 zx279133_wan_proto_table);
+ 	if (ret)
+@@ -1969,7 +2015,7 @@ int zx279133_wan_port_bringup(struct zx279133_eth *eth)
+ 		return ret;
+ 	{
+ 		const u32 mf6[ZX279133_SMMU0_WORDS] = {
+-			0, 0x0e014400, 0x000001f1, 0x148e0000,
++			0x148e0000, 0x0e014400, 0x000001f1, 0,
+ 		};
+ 
+ 		ret = zx279133_mf_eram_entry_write(eth, 6, mf6);
+@@ -1978,14 +2024,16 @@ int zx279133_wan_port_bringup(struct zx279133_eth *eth)
+ 		return ret;
+ 
+ 	/*
+-	 * The factory's runtime pkt-type table holds only the four
+-	 * entries below (0x00f7c000); the SPA uses them to tag CPU TX
+-	 * frames with the forwarding flow instead of the CPU exception
+-	 * flow.
++	 * The SR1010 runtime pkt-type table override writes 0x00f7c000 into
++	 * SPA mem 0x40 entries 0, 1, 128, 129.  On the ONU microcode those
++	 * entries come from mcode_133.bin's PKT_TYPE tags and must not be
++	 * clobbered.
+ 	 */
+-	ret = zx279133_spa_pkt_type_runtime(eth);
+-	if (ret)
+-		return ret;
++	if (!onu_mcode) {
++		ret = zx279133_spa_pkt_type_runtime(eth);
++		if (ret)
++			return ret;
++	}
+ 
+ 	/* spa_set_down_port_config(6): NPPT 0x8000 bits [11:6]. */
+ 	reg = readl(eth->base + ZX279133_SPA_IPV6_CRC_MODE);
+@@ -2286,7 +2334,8 @@ static int zx279133_se_plcr_init(struct zx279133_eth *eth)
+ 	ret = zx279133_se_plcr_write(eth, 0x280016, 3);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_se_plcr_write(eth, 0x280018, 62500);
++	/* 8000 ticks/sec @ 344 MHz for plcr_mode=3 (4096 flows). */
++	ret = zx279133_se_plcr_write(eth, 0x280018, 344000);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_se_plcr_write(eth, 0x280015, 1);
+@@ -2295,7 +2344,8 @@ static int zx279133_se_plcr_init(struct zx279133_eth *eth)
+ 	ret = zx279133_se_plcr_write(eth, 0x30000e, 24);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_se_plcr_write(eth, 0x300010, 8000);
++	/* pps_len = 1000, matching np_133.ko. */
++	ret = zx279133_se_plcr_write(eth, 0x300010, 1000);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_se_plcr_write(eth, 0x28001f, 16000);
+@@ -2402,10 +2452,18 @@ static int zx279133_se_sdt_create(struct zx279133_eth *eth)
+ 		}
+ 	}
+ 
+-	ret = zx279133_se_fast_multi_prepare(eth);
+-	if (ret)
+-		return dev_err_probe(eth->dev, ret,
+-				     "SE fast multi-hash setup failed\n");
++	/*
++	 * zx279133_se_fast_multi_prepare() writes parser config 0x8800 and
++	 * multi-hash slot 0x30 (0x8630 = 0x8000) for SR1010's SDT 43.  On the
++	 * ONU vendor SDT set, slot 0x30 belongs to vendor multi-hash SDT 0x37,
++	 * so skip it when SDT 1 is absent.
++	 */
++	if (zx279133_eram_base_of(1)) {
++		ret = zx279133_se_fast_multi_prepare(eth);
++		if (ret)
++			return dev_err_probe(eth->dev, ret,
++					     "SE fast multi-hash setup failed\n");
++	}
+ 
+ 	/*
+ 	 * The factory's runtime port type table (SDT 6), captured live: one
+@@ -3231,11 +3289,18 @@ static void zx279133_spa_port_attr_init(struct zx279133_eth *eth)
+ 		zx279133_spa_indirect_write(eth, 15, 13, value);
+ 	}
+ 
+-	for (mem_id = 49; mem_id < 55; mem_id++) {
+-		if (zx279133_spa_indirect_read(eth, mem_id, 0, &value))
+-			continue;
+-		value = (value & ~GENMASK(23, 21)) | 7 << 21;
+-		zx279133_spa_indirect_write(eth, mem_id, 0, value);
++	/*
++	 * On the ONU microcode, PORT_FLOW tags already set the exact word 0
++	 * (including COS bits [23:21]) for mem 49..50 (0x00052825 / 0x00052827)
++	 * and leave 51..54 untouched; do not clobber them with SR1010's COS=7.
++	 */
++	if (!zx279133_is_board_onu_mcode(eth)) {
++		for (mem_id = 49; mem_id < 55; mem_id++) {
++			if (zx279133_spa_indirect_read(eth, mem_id, 0, &value))
++				continue;
++			value = (value & ~GENMASK(23, 21)) | 7 << 21;
++			zx279133_spa_indirect_write(eth, mem_id, 0, value);
++		}
+ 	}
+ }
+ 
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
+index ef82bad..eb5d3f0 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -616,6 +616,11 @@ int zte_nppt_frame_limits_get(struct zte_nppt *np,
+ 	limits->sdet_down = readl(eth->base + ZX279133_SDET_DOWN_FRAME_CFG);
+ 	limits->global_rc = zx279133_native_sdt128_io(eth, 1, 0,
+ 						     limits->global_raw, false);
++	if (limits->global_rc == -ENOENT) {
++		memset(limits->global_raw, 0, sizeof(limits->global_raw));
++		limits->global_rc = -EOPNOTSUPP;
++		return -EOPNOTSUPP;
++	}
+ 	/* Stop on the first indirect timeout, retaining the partial snapshot. */
+ 	if (limits->global_rc) {
+ 		memset(limits->global_raw, 0, sizeof(limits->global_raw));
+@@ -1737,6 +1742,8 @@ int zte_nppt_mac_global_get(struct zte_nppt *np, bool *enabled)
+ 	u32 w[4];
+ 	int ret = zx279133_native_sdt128_io(np->eth, 1, 0, w, false);
+ 
++	if (ret == -ENOENT)
++		return -EOPNOTSUPP;
+ 	if (!ret)
+ 		*enabled = !!(w[3] & BIT(26));
+ 	return ret;
+@@ -1748,6 +1755,8 @@ int zte_nppt_mac_global_set(struct zte_nppt *np, bool enabled)
+ 	u32 w[4], actual[4];
+ 	int ret = zx279133_native_sdt128_io(np->eth, 1, 0, w, false);
+ 
++	if (ret == -ENOENT)
++		return -EOPNOTSUPP;
+ 	if (ret)
+ 		return ret;
+ 	w[3] = (w[3] & ~BIT(26)) | (enabled ? BIT(26) : 0);
+diff --git a/drivers/net/ethernet/zte/zx279133-qos.c b/drivers/net/ethernet/zte/zx279133-qos.c
+index 5d971d0..156edcd 100644
+--- a/drivers/net/ethernet/zte/zx279133-qos.c
++++ b/drivers/net/ethernet/zte/zx279133-qos.c
+@@ -204,6 +204,13 @@ int zx279133_qos_set(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
+ 		return -EOPNOTSUPP;
+ 	if (!eth->hardware_prepared)
+ 		return -ENETDOWN;
++	/*
++	 * zx279133_qos_ports[] maps WAN/LAN to SR1010 SSCH ports 5 and 4.
++	 * On the ONU board microcode, the port-to-SSCH mapping differs, so
++	 * refuse shaper enable writes rather than misprogramming SSCH 5/4.
++	 */
++	if (zx279133_is_board_onu_mcode(eth))
++		return -EOPNOTSUPP;
+ 	for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++) {
+ 		policy = &eth->qos.policy[slot][q];
+ 		if (policy->status.configured && policy->status.owner != owner)
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index b7fc7c0..9775ca2 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -455,6 +455,7 @@ struct led_trigger;
+  * the vendor's PPU takes its hash from the SE hardware hash table.
+  */
+ #define ZX279133_MCODE_RX_HASH_CRC	0xef1d7647
++#define ZX279133_MF_ERAM_SDT_ID		0x7d
+ 
+ /*
+  * The whole network processing block: the device tree maps it at
+@@ -980,6 +981,12 @@ struct zx279133_eth {
+ 	int irqs[ZX279133_NUM_IRQS];
+ };
+ 
++static inline bool
++zx279133_is_board_onu_mcode(const struct zx279133_eth *eth)
++{
++	return READ_ONCE(eth->ppu_firmware_crc32) == ZX279133_MCODE_BOARD_CRC;
++}
++
+ static inline struct zx279133_netdev_stats *
+ zx279133_netdev_stats(struct zx279133_eth *eth, struct net_device *ndev)
+ {
+@@ -1023,6 +1030,7 @@ int zx279133_tm_prepare(struct zx279133_eth *eth);
+ void zx279133_tm_restore(struct zx279133_eth *eth);
+ int zx279133_np_prepare(struct zx279133_eth *eth);
+ void zx279133_np_restore(struct zx279133_eth *eth);
++u32 zx279133_eram_base_of(u32 sdt_id);
+ void zx279133_route_set(struct zx279133_eth *eth, bool enabled);
+ int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
+ int zx279133_wan_port_bringup(struct zx279133_eth *eth);

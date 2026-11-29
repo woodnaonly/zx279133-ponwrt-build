@@ -115,6 +115,30 @@
       "sha256": "4a59a25d7e16b9d164c353bb269d3eabcd245e6eaf47d264198a3c5a6c05e602",
       "bytes": 1130,
       "what": "Wire the disabled-by-default AES diagnostic and opt-in ECB provider from the SK-D840N 7.3 board layer."
+    },
+    {
+      "file": "280-sk-9132-nppt-console.patch",
+      "sha256": "5c48a1273863526f8be564635124cf298f1debce379b237bd8f5341252d18d94",
+      "bytes": 14132,
+      "what": "Bring the bounded /sys/kernel/debug/zx279133-9132 NPPT/ERAM diagnostic console onto the 7.3 line."
+    },
+    {
+      "file": "290-sk-9132-npu-alignment.patch",
+      "sha256": "9dbbec7c81a2ea49d1227d8d7c5c9789eb0aed704d36b1fb3c436eb93bf33179",
+      "bytes": 21061,
+      "what": "Align the 7.3 NPU driver with the SK-D840N ONU microcode (0xc839b946) and vendor SDT set: preserve SPA entry PCs on mem 0/5/6/10/49/50, guard SR1010 WANID/SDT-1/0x8630/0x9081/npu_qos paths against ONU table collisions, fix invlan_set word-0 packing on SDT 0x7d, and calibrate PLCR timing registers (0x280018=344000, 0x300010=1000)."
+    },
+    {
+      "file": "300-sk-9132-acl164-offload.patch",
+      "sha256": "ef5ae7ba6dd88b90802c9cd8b4969d15118303cb6d79620b1c37cea3001679d0",
+      "bytes": 72899,
+      "what": "Add the ONU native ACL #164 multi-hash + MAC #50 ZCAM + ERAM #111..#114 + STAT #48/#49 hardware fast-forward backend, wire it into zte-fnoffload when the board ONU microcode is active, and expose /sys/kernel/debug/zx279133-acl164."
+    },
+    {
+      "file": "310-sk-9132-onu-rx-hash.patch",
+      "sha256": "2d4cf7dafb7cf5d8f41346df82d61e2058bf2ff3bd6f9cba73e390c78023c375",
+      "bytes": 8683,
+      "what": "Reconcile IDM RX/local IRQ routing masks (+0x0044/+0x0050) with DIRECT_RX_MASK/LOCAL_MASK and install a hazard-free 2-queue IPv4/IPv6 TCP/UDP RX-hash PPU stub for the SK-D840N ONU microcode (0xc839b946) steering flows across queues 1/5 and CPU0/CPU1."
     }
   ]
 }
