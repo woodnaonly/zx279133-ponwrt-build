@@ -81,20 +81,20 @@
   "local_sources": [
     {
       "path": "src/config.rs",
-      "local_blob": "22e053c01a0379adf7153d77a2a26eb2b10e540a",
-      "local_sha256": "f7659daa513e798e301a3724647ddfe5aae210e9f4cb5a3851b3cb8f7537d88d",
+      "local_blob": "a939519dc32382a18e7a1250ce827e8c439c5e4d",
+      "local_sha256": "0459c59d1b5203f869f16fa0a8b0889910a1e7039ff4f02d77aa2a735a756c8c",
       "local_changes": "我们自己的身份配置：omcc_version、厂商与设备身份、OMCI PSK 及多制式 pon_mode / gpon_password / mac_address / oam_operator / ctc_version；与上游的 omci/config.rs 不同源"
     },
     {
       "path": "src/lib.rs",
-      "local_blob": "e5f5f0c5012bfaa866ce53c1229d30c4b3b6c3f7",
-      "local_sha256": "c1faafbc47e8ffae06ec198e7670503c96deb1709dd8a6cdd19c4cb7005e98cf",
+      "local_blob": "46b0945d4a1d12a6c1b039c98ea57691ead05e1d",
+      "local_sha256": "50aec6a88006d786dc28b1f5f229a02aea1ca0d14be6e0125accfe871f7b84ea",
       "local_changes": "我们自己的 crate 入口与 C ABI（zxpon_omci_*），并挂上 oam 与 oam_ffi 模块；上游对应位置是 daemon 运行时"
     },
     {
       "path": "src/oam/config.rs",
-      "local_blob": "bb417d55124c0c668b3b70c96346ad47a2158e24",
-      "local_sha256": "b5f0d66d10d16234ed1b7ee8177f957d027bb59b0441bf650d614be714f00566",
+      "local_blob": "027a226b72582a8569f208cee6f8352d62255d58",
+      "local_sha256": "5f70756104d563a6a099422d655d3efe5070e73cfc1556705829dcb61c446aab",
       "local_changes": "从上游 oam/config.rs 改写：去掉上游 daemon 的 Section 依赖，改用板子自己的身份配置构造，支持按 oam_operator/ctc_version 开启 IEEE/CTC 会话；序列号规则与 C 侧共用同一份向量文件交叉断言"
     },
     {
@@ -105,8 +105,8 @@
     },
     {
       "path": "src/oam_ffi.rs",
-      "local_blob": "255d57ad16f1a6212713266f0aea0b9cfe66bcab",
-      "local_sha256": "272d004033b04289ad36b455b3d918534cb843f836950089bfc688787998a6c8",
+      "local_blob": "f8d229a7356d5c422a2e3a2c7657355247afb0de",
+      "local_sha256": "ce62b0a71f7756cbb3dbe58ea8ded8f956428cc4d648febd8d1b0126ca0320a2",
       "local_changes": "我们自己的 IEEE 802.3ah 与 CTC 2.1/3.0 OAM C ABI 桥接层（zxpon_oam_new/free/reset/dispatch/tick/status）与全流程单元测试"
     }
   ],

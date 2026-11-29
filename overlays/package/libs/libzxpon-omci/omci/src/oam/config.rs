@@ -60,15 +60,6 @@ impl OamConfig {
     /// asks for it gets the very bytes the PLOAM SERIAL_NUMBER carries.
     pub fn from_identity(identity: &IdentityConfig) -> Self {
         let mut config = Self::default();
-        config.operator = match identity.oam_operator {
-            2 => "ctc".to_owned(),
-            _ => "ieee".to_owned(),
-        };
-        if identity.ctc_version == 0x21 {
-            config.ctc_versions = vec![0x21];
-        } else if identity.ctc_version == 0x30 {
-            config.ctc_versions = vec![0x21, 0x30];
-        }
         config.vendor_id = identity.vendor_id.clone();
         config.model = identity.equipment_id.clone();
         config.equipment_id = identity.equipment_id.clone();
@@ -200,11 +191,6 @@ mod tests {
             operator_id: b"CTC".to_vec(),
             serial_number: b"HWTC1234".to_vec(),
             psk: None,
-            pon_mode: 2,
-            gpon_password: [0; 10],
-            mac_address: [0xd0, 0x45, 0x8d, 0x84, 0x09, 0x00],
-            oam_operator: 0,
-            ctc_version: 0x30,
         };
         let config = OamConfig::from_identity(&identity);
 

@@ -51,11 +51,6 @@ pub(crate) fn identity_to_config(identity: &Identity) -> IdentityConfig {
         operator_id: identity.operator.to_vec(),
         serial_number: identity.serial.to_vec(),
         psk: (identity.has_psk != 0).then_some(identity.psk),
-        pon_mode: identity.pon_mode,
-        gpon_password: identity.gpon_password,
-        mac_address: identity.mac_address,
-        oam_operator: identity.oam_operator,
-        ctc_version: identity.ctc_version,
     }
 }
 

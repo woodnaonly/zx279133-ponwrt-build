@@ -4,7 +4,6 @@
 
 use std::slice;
 
-use crate::config::IdentityConfig;
 use crate::oam::{
     build as build_oampdu, CtcSession, IeeeSession, OamConfig, OamPdu, CODE_EVENT_NOTIFICATION,
     CODE_INFORMATION, CODE_LOOPBACK_CONTROL, CODE_ORGANIZATION_SPECIFIC, FLAGS_STABLE,
@@ -41,9 +40,19 @@ pub struct OamAgent {
 }
 
 impl OamAgent {
-    fn from_identity_config(identity: &IdentityConfig) -> Self {
+    fn from_identity(identity: &Identity) -> Self {
+        let cfg = identity_to_config(identity);
         let enabled = identity.oam_operator != 0;
-        let config = OamConfig::from_identity(identity);
+        let mut config = OamConfig::from_identity(&cfg);
+        config.operator = match identity.oam_operator {
+            2 => "ctc".to_owned(),
+            _ => "ieee".to_owned(),
+        };
+        if identity.ctc_version == 0x21 {
+            config.ctc_versions = vec![0x21];
+        } else if identity.ctc_version == 0x30 {
+            config.ctc_versions = vec![0x21, 0x30];
+        }
         let source_mac = if identity.mac_address == [0; 6] {
             [0xd0, 0x45, 0x8d, 0x84, 0x09, 0x00]
         } else {
@@ -174,8 +183,7 @@ pub unsafe extern "C" fn zxpon_oam_new(identity: *const Identity) -> *mut OamAge
     if identity.is_null() {
         return std::ptr::null_mut();
     }
-    let cfg = identity_to_config(&*identity);
-    Box::into_raw(Box::new(OamAgent::from_identity_config(&cfg)))
+    Box::into_raw(Box::new(OamAgent::from_identity(&*identity)))
 }
 
 #[no_mangle]

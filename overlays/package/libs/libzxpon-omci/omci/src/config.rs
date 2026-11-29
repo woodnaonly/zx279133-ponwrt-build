@@ -12,11 +12,6 @@ pub struct IdentityConfig {
     pub operator_id: Vec<u8>,
     pub serial_number: Vec<u8>,
     pub psk: Option<[u8; 16]>,
-    pub pon_mode: u8,
-    pub gpon_password: [u8; 10],
-    pub mac_address: [u8; 6],
-    pub oam_operator: u8,
-    pub ctc_version: u8,
 }
 
 impl IdentityConfig {
