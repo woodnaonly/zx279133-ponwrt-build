@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DRIVER = ROOT / 'kernel-overlays/drivers/net/ethernet/zte'
+DRIVER = ROOT / 'kernel-overlays-73/drivers/net/ethernet/zte'
 
 # These are Linux ABI values, not the host libc's errno implementation. On
 # glibc, <errno.h> includes <linux/errno.h>; forwarding our shim back to libc

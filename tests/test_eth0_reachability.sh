@@ -30,7 +30,7 @@
 set -u
 cd /mnt/c/ugit/SK-D840N4 || exit 1
 
-DTS=ci-build-repo/kernel-overlays/arch/arm64/boot/dts/zte/zx279133-sk-d840n.dts
+DTS=ci-build-repo/kernel-overlays-73/arch/arm64/boot/dts/zte/zx279133-sk-d840n.dts
 NET=ci-build-repo/overlays/target/linux/zte/zx279133/base-files/etc/board.d/02_network
 WF=ci-build-repo/.github/workflows/build-sk-d840n.yml
 DTB=staging/ctl/gate-dtb

@@ -200,6 +200,11 @@ on:
       - tools/mkctlram.py
       - tests/test_ctl_payload.py
       - kernel-overlays-73/**
+      # The 6.18 generation's np.c, kept as the frozen reference the switch
+      # table set gate compares the tree against.  It is not compiled and it
+      # is not copied into any tree, but a change to it changes what that
+      # gate accepts, so it has to start a build.
+      - reference/**
       - tools/prepush.py
       - overlays-73/**
       - configs/sk-d840n-73.json

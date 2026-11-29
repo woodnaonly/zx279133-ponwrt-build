@@ -35,8 +35,7 @@ SWITCH = sys.argv[1] if len(sys.argv) > 1 else \
     os.path.join(ROOT, "..", "pon", "vendor-modules", "switch.ko")
 NP133 = sys.argv[2] if len(sys.argv) > 2 else \
     os.path.join(ROOT, "..", "staging", "vendor-full", "kmodule", "np_133.ko")
-DRIVER = os.path.join(ROOT, "kernel-overlays", "drivers", "net", "ethernet",
-                      "zte", "zx279133-np.c")
+DRIVER = os.path.join(ROOT, "reference", "6.18", "zx279133-np.c")
 
 # The vendor's mode -> bit width table: mode is p3 & 7.
 BIT_LEN = [1, 32, 64, 128, 2, 4, 8, 16]

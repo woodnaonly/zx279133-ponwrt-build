@@ -17,15 +17,6 @@ overlays/**/etc/board.d/* text eol=lf
 overlays/**/lib/upgrade/platform.sh text eol=lf
 overlays/**/etc/rc.d/* text eol=lf
 
-# kernel-overlays/ is copied straight into the kernel tree. core.autocrlf=true is the
-# default on a Windows checkout, and without this rule git rewrites every file here to
-# CRLF on the way out - which is how zx279133-sk-d840n.dts arrived with 432 CR bytes in a
-# working tree whose committed blob has zero. The gates in build-sk-d840n.yml match on
-# line shapes (`^/ \{`, `status = "okay"`), so a stray CR is not cosmetic: it is a gate
-# reading text the build will never see. The committed blobs were always LF - this pins
-# the working tree to the same thing so an offline check means what it says.
-kernel-overlays/** text eol=lf
-
 # The PC-side tools/, docs/ and pon/ trees, brought under version control so the fix for
 # gettrial.sh (two defects) and preflight.sh (one) stop being local-only. Scoped to these
 # directories instead of a broad *.py / *.txt / *.c rule so the intent stays readable: a
@@ -161,9 +152,22 @@ overlays-73/target/linux/zte/zx279133/firmware/** -text -diff
 # its own, and the wrong bytes for this board.
 tests/fixtures/*.bin -text -diff
 
-# kernel-overlays-73/ is the 7.3 line's own driver tree, and it is copied
-# straight into the kernel tree by tools/apply-sk-overlay-73.sh, exactly like
-# kernel-overlays/ is.  The same reasoning applies: with core.autocrlf=true a
-# Windows checkout would rewrite the 9132 switch driver to CRLF, and the file
-# the compiler reads would not be the file the gate read.
+# kernel-overlays-73/ is the board layer, and it is copied straight into the
+# kernel tree by tools/apply-sk-overlay-73.sh.  With core.autocrlf=true a
+# Windows checkout would rewrite it to CRLF, and the file the compiler reads
+# would not be the file the gate read.
+#
+# The board's device tree is the reason this rule exists: it arrived in a
+# working tree with 432 CR bytes while its committed blob had zero, and the
+# gates match on line shapes (`^/ \{`, `status = "okay"`), so a stray CR is
+# not cosmetic - it is a gate reading text the build will never see.  The
+# committed blobs were always LF - this pins the working tree to the same
+# thing so an offline check means what it says.
 kernel-overlays-73/** text eol=lf
+
+# reference/ holds the frozen snapshots the gates compare against - the 6.18
+# generation's np.c, which the switch table set gate reads as the vendor's
+# own.  It is source, not a copy of something the build reads, so the same
+# reasoning as the board layer applies: a CR in it is a CR in the file the
+# gate parsed.
+reference/** text eol=lf

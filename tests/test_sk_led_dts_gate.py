@@ -117,7 +117,7 @@ def compile_tests(steps, cpp, dtc):
         # Compile the actual changed port, not only a hand-written LED fixture.
         # #339 added leds before phy-mode and the synthetic DTB tests missed
         # DTS's requirement that properties precede all child nodes.
-        actual = (ROOT / 'kernel-overlays/arch/arm64/boot/dts/zte/zx279133-sk-d840n.dts').read_text(encoding='utf-8')
+        actual = (ROOT / 'kernel-overlays-73/arch/arm64/boot/dts/zte/zx279133-sk-d840n.dts').read_text(encoding='utf-8')
         start = actual.index('\t\t\tport@8 {')
         end = actual.index('\n\t\t\t};', start) + len('\n\t\t\t};')
         port = actual[start:end]

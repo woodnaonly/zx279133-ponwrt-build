@@ -34,10 +34,9 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DRIVER_CANDIDATES = [
-    os.path.join(HERE, "..", "..", "ci-build-repo", "kernel-overlays", "drivers",
-                 "net", "ethernet", "zte", "zx279133-np.c"),
-    os.path.join(HERE, "..", "kernel-overlays", "drivers", "net", "ethernet",
-                 "zte", "zx279133-np.c"),
+    os.path.join(HERE, "..", "..", "ci-build-repo", "reference", "6.18",
+                 "zx279133-np.c"),
+    os.path.join(HERE, "..", "reference", "6.18", "zx279133-np.c"),
 ]
 
 

@@ -62,7 +62,7 @@ grep -q 'RTL8226B' /tmp/t27_body.md && ok "the body names the RTL8226B" || bad "
 
 echo
 echo "=== claim 2: the DTS names the node rtl8226b and gives it no compatible ==="
-DTS=ci-build-repo/kernel-overlays/arch/arm64/boot/dts/zte/zx279133-sk-d840n.dts
+DTS=ci-build-repo/kernel-overlays-73/arch/arm64/boot/dts/zte/zx279133-sk-d840n.dts
 grep -q 'rtl8226b: ethernet-phy@5' "$DTS" && ok "the dts labels it rtl8226b" || bad "no rtl8226b label"
 blk=$(awk '/rtl8226b: ethernet-phy@5 \{/{f=1} f{print} f && /\};/{exit}' "$DTS")
 printf '%s\n' "$blk" | grep -q 'compatible' \

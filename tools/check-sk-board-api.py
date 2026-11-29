@@ -4,9 +4,10 @@
 
 The board layer is the part of this repository that is copied on top of
 cnjn's 7.3 driver set: the SK-D840N device tree, the Unim SPI-NAND driver,
-the DSA transport-VID header, and the dtb entry.  Everything else in
-kernel-overlays/ belongs to the 6.18 generation of the ZX279133 driver and
-is deliberately NOT copied into the 7.3 tree.
+the DSA transport-VID header, and the dtb entry.  It is kernel-overlays-73/
+and it is copied into the 7.3 tree whole; the 6.18 generation of the
+ZX279133 driver is not in this repository any more and is deliberately not
+copied into the tree.
 
 None of these files can be compiled on the machine that pushes this
 repository - there is no aarch64 cross toolchain there, and the build only

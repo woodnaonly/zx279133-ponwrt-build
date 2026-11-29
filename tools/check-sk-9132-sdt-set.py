@@ -39,7 +39,7 @@ from pathlib import Path
 
 ZTE = "drivers/net/ethernet/zte"
 NP = "zx279133-np.c"
-REFERENCE = "kernel-overlays/drivers/net/ethernet/zte/zx279133-np.c"
+REFERENCE = "reference/6.18/zx279133-np.c"
 
 # The tables this driver writes, and what each one is for.  The ids are the
 # names the code uses; the bases are what the vendor's allocation gives

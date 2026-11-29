@@ -157,7 +157,7 @@ MCP 工具调用
 
 ## 5.1 动词在不在，取决于**跑着的镜像**
 
-debugfs 那些动词是随内核镜像一起编进去的，所以**镜像比 `kernel-overlays` 里的
+debugfs 那些动词是随内核镜像一起编进去的，所以**镜像比 `kernel-overlays-73` 里的
 `np.c` 旧时，动词就不存在**，板子会回一句
 `ash: write error: Invalid argument`（= -EINVAL），而不是没有回答。
 

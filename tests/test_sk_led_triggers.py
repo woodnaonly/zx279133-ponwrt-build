@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DRIVER = ROOT / 'kernel-overlays/drivers/net/ethernet/zte'
+DRIVER = ROOT / 'kernel-overlays-73/drivers/net/ethernet/zte'
 
 
 def function(source, signature):

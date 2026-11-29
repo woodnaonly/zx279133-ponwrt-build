@@ -10,8 +10,8 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SW = ROOT / "kernel-overlays/drivers/net/ethernet/zte/zx279133-switch.c"
-DTS = ROOT / "kernel-overlays/arch/arm64/boot/dts/zte/zx279133-sk-d840n.dts"
+SW = ROOT / "kernel-overlays-73/drivers/net/ethernet/zte/zx279133-switch.c"
+DTS = ROOT / "kernel-overlays-73/arch/arm64/boot/dts/zte/zx279133-sk-d840n.dts"
 NET = ROOT / "overlays/target/linux/zte/zx279133/base-files/etc/board.d/02_network"
 BRIDGE = ROOT / "overlays/target/linux/zte/zx279133/base-files/etc/init.d/sk-bridge"
 UCI = ROOT / "overlays/target/linux/zte/zx279133/base-files/etc/uci-defaults/99-sk-bridge"

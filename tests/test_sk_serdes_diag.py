@@ -13,7 +13,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-TEXT = (ROOT / "kernel-overlays/drivers/phy/zte/phy-zx279133-uni-serdes.c").read_text(encoding="utf-8")
+TEXT = (ROOT / "kernel-overlays-73/drivers/phy/zte/phy-zx279133-uni-serdes.c").read_text(encoding="utf-8")
 REQUIRE = "--require-compiler" in sys.argv
 if REQUIRE:
     sys.argv.remove("--require-compiler")

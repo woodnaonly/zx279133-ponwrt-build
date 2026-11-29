@@ -70,7 +70,7 @@ assert "PATCH_DIR:=./sk-patches" in (fw4 / "Makefile").read_text(encoding="utf-8
 assert "PKG_BUILD_DEPENDS:=ucode/host" in (fw4 / "Makefile").read_text(encoding="utf-8")
 assert sorted(p.name[:3] for p in (fw4 / "sk-patches").glob("*.patch")) == ["002", "003", "004", "005"]
 assert "bash run_tests.sh" in (ROOT / "scripts/check-sk-d840n-ucode.sh").read_text(encoding="utf-8")
-kernel = ROOT / "kernel-overlays/drivers/net/ethernet/zte"
+kernel = ROOT / "kernel-overlays-73/drivers/net/ethernet/zte"
 assert "ZXPON_CMD_OMCI_TX" in (kernel / "zx279133-pon.c").read_text(encoding="utf-8")
 assert "GENL_ADMIN_PERM" in (kernel / "zx279133-pon.c").read_text(encoding="utf-8")
 sender = (kernel / "zx279133-omci.c").read_text(encoding="utf-8")

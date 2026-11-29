@@ -16,8 +16,7 @@ not have to:
   5. the CI's own macro gate being wrong.  Runs 124, 125 and 126 each died
      on that gate, in three different ways, and each of those ways was a
      bug in the gate rather than in the driver - so the gate's own test
-     runs here too, and, when the tree snapshot is on this PC, the gate
-     itself is run against the overlay the way the CI runs it.
+     runs here too.
   6. the release publishing less than its own manifest names.  The manifest
      is made over the staging directory and names the flasher as well as
      the images; the release's file list is a second, hand-written list, and
@@ -41,7 +40,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 
 # The flags this program takes.  "--overlay-modes" runs one check on
 # its own, so that the CI's gate job can run it: the job that has to fail
@@ -49,16 +47,8 @@ import tempfile
 FLAGS = ("--overlay-modes",)
 POSITIONAL = [a for a in sys.argv[1:] if a not in FLAGS]
 REPO = POSITIONAL[0] if POSITIONAL else os.getcwd()
-ROOTS = ("kernel-overlays", "overlays", "scripts", "templates")
+ROOTS = ("kernel-overlays-73", "overlays", "scripts", "templates")
 SKIP_DIRS = {".git", "__pycache__", "node_modules"}
-# The snapshot of the upstream tree this PC keeps next to the repository.
-WORKSPACE = os.path.join(os.path.dirname(os.path.abspath(REPO)), "staging")
-TREE_SNAPSHOT = os.path.join(WORKSPACE, "upstream")
-# A second copy of the tree's files, with their paths flattened into the file
-# names ("include_linux_netdevice.h" for include/linux/netdevice.h).
-TREE_FLAT = os.path.join(WORKSPACE, "tree")
-FLAT_PREFIXES = (("include_", "include"), ("arch_", "arch"),
-                  ("drivers_", "drivers"), ("net_", "net"))
 # The places in an image where a file is run rather than read: an init
 # script, an rc.d link, a preinit hook, a helper in libexec, a command in
 # sbin, a uci-defaults, the upgrade's platform script.
@@ -233,17 +223,6 @@ def board_config_check():
     return 0
 
 
-def flat_target(name):
-    """Where a flattened tree file belongs, or None if it is not one."""
-    for prefix, top in FLAT_PREFIXES:
-        if name.startswith(prefix):
-            rest = name[len(prefix):]
-            if "." not in rest:
-                return None
-            return os.path.join(top, rest.replace("_", os.sep))
-    return None
-
-
 def release_manifest_check():
     """The release has to publish everything its own manifest names.
 
@@ -379,63 +358,6 @@ def overlay_modes_check():
     return bad
 
 
-def gate_against_snapshot():
-    """Run the CI's macro gate against the overlay the way the CI runs it.
-
-    The CI checks the tree *after* the overlay has been copied into it, so
-    the two sets are judged where they meet.  The snapshot of the upstream
-    tree on this PC makes the same judgement possible here, and it is what
-    catches a macro the overlay's files cannot see.
-    """
-    if not os.path.isdir(TREE_SNAPSHOT):
-        print("prepush: no tree snapshot at %s - the CI's macro gate was not "
-              "run here" % TREE_SNAPSHOT)
-        return 0
-    tmp = tempfile.mkdtemp(prefix="prepush-tree-")
-    try:
-        drv = os.path.join(tmp, "drivers", "net", "ethernet", "zte")
-        os.makedirs(drv)
-        for fn in sorted(os.listdir(TREE_SNAPSHOT)):
-            if fn.endswith((".c", ".h")):
-                shutil.copy2(os.path.join(TREE_SNAPSHOT, fn),
-                             os.path.join(drv, fn))
-        # The tree's own headers of the driver directory, and enough of the
-        # rest of the tree for the includes to resolve.
-        if os.path.isdir(TREE_FLAT):
-            for fn in sorted(os.listdir(TREE_FLAT)):
-                src = os.path.join(TREE_FLAT, fn)
-                if not os.path.isfile(src):
-                    continue
-                dst = flat_target(fn)
-                if dst is None:
-                    continue
-                full = os.path.join(tmp, dst)
-                if fn.startswith("drivers_") and full.startswith(drv):
-                    # The driver's own directory: the overlay wins over it.
-                    if not os.path.exists(full):
-                        shutil.copy2(src, full)
-                    continue
-                os.makedirs(os.path.dirname(full), exist_ok=True)
-                shutil.copy2(src, full)
-        over = os.path.join(REPO, "kernel-overlays", "drivers", "net",
-                            "ethernet", "zte")
-        for fn in sorted(os.listdir(over)):
-            if fn.endswith((".c", ".h")):
-                shutil.copy2(os.path.join(over, fn), os.path.join(drv, fn))
-        r = subprocess.run([sys.executable,
-                            os.path.join(REPO, "tools", "macrocheck.py"), tmp],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            print("prepush: the CI's macro gate fails on the overlay:")
-            print(r.stdout)
-            print(r.stderr)
-            return 1
-        print(r.stdout.strip().splitlines()[-1])
-        return 0
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
 def use_before_decl_check():
     """A static function that is called before it is declared does not compile.
 
@@ -524,7 +446,6 @@ def main():
     bad += name_gates_selftest()
     bad += repo_tests()
     bad += board_config_check()
-    bad += gate_against_snapshot()
     bad += release_manifest_check()
     bad += overlay_modes_check()
     bad += use_before_decl_check()

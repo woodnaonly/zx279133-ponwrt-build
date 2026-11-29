@@ -45,7 +45,7 @@ import sys
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 SKIP_DIRS = {".git", "__pycache__", "build_dir", "staging", "dl", "tmp"}
-ROOTS = ("kernel-overlays",)
+ROOTS = ("kernel-overlays-73",)
 
 # "static <type> <name>(" at the start of a line.  The name is the last
 # identifier before the first "(".

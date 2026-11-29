@@ -101,7 +101,7 @@ static int fixture_count;
 
 
 def build(root):
-    drv = os.path.join(root, "kernel-overlays", "drivers", "net", "ethernet", "zte")
+    drv = os.path.join(root, "kernel-overlays-73", "drivers", "net", "ethernet", "zte")
     os.makedirs(drv)
     with open(os.path.join(drv, "fixture.h"), "w") as fh:
         fh.write(HEADER)

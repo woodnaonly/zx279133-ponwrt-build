@@ -13,7 +13,7 @@ CARGO=${ZX_CARGO:-cargo}
 gcc -Wall -Wextra -Werror -DZX_CONFIG_STANDALONE -I"$SOURCE" -I"$LIB" \
 	tests/sk_pon_config.c "$SOURCE/zxpon-config.c" -o "$BUILD/config"
 "$BUILD/config"
-gcc -Wall -Wextra -Werror -Ikernel-overlays/drivers/net/ethernet/zte \
+gcc -Wall -Wextra -Werror -Ikernel-overlays-73/drivers/net/ethernet/zte \
 	tests/sk_pon_descriptor.c -o "$BUILD/descriptor"
 "$BUILD/descriptor"
 gcc -Wall -Wextra -Werror -I"$SOURCE" tests/sk_pon_transport.c "$SOURCE/zxpon-transport.c" \

@@ -4,9 +4,9 @@
 Run 293 built the kernel overlay and the compiler stopped on two errors that
 have one shape between them:
 
-    kernel-overlays/drivers/net/ethernet/zte/zx279133-pon.c:127
+    kernel-overlays-73/drivers/net/ethernet/zte/zx279133-pon.c:127
         static int zxpon_set_identity(struct sk_buff *skb, struct genl_info *info)
-    kernel-overlays/drivers/net/ethernet/zte/zxpon.h:105
+    kernel-overlays-73/drivers/net/ethernet/zte/zxpon.h:105
         void zxpon_set_identity(struct zxpon *z, const uint8_t sn[],
                                 const uint8_t regid[]);
 
@@ -36,7 +36,7 @@ import sys
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 SKIP_DIRS = {".git", "__pycache__", "build_dir", "staging", "dl", "tmp"}
-ROOTS = ("kernel-overlays",)
+ROOTS = ("kernel-overlays-73",)
 
 # A #include with quotes: the header that lives next to the file.
 QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"')

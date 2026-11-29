@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "tools/check-sk-9132-sdt-set.py"
-REFERENCE = "kernel-overlays/drivers/net/ethernet/zte/zx279133-np.c"
+REFERENCE = "reference/6.18/zx279133-np.c"
 ZTE = "drivers/net/ethernet/zte"
 NP = "zx279133-np.c"
 
