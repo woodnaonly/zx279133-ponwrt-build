@@ -1,0 +1,14 @@
+# SK-D840N: what the flash script expected to write, run 108, 2026-11-29
+#
+# This is the expectation record of tools/ubflash.sh for the run that
+# wrote the kernel partition of the board on 2026-11-29: the size and
+# the checksum of every payload after it was padded out to whole pages,
+# and the checksum of the erased partition that was checked before the
+# write.  The board's own read-back has to match this file, so the two
+# are not the same claim twice.
+#
+# source: C:\UGit\openwrt\SK-D840N\staging\ctl\ubflash-expected.txt
+flash-uImage raw=5dccd8 padded=5dd000 rawcrc=356145a9 padcrc=8123c714
+flash-dtb.bin raw=3c76 padded=4000 rawcrc=2884f96a padcrc=d770f51a
+flash-rootfs.jffs2 raw=5a0004 padded=5a0800 rawcrc=3d52938c padcrc=7bb24972
+ff4096 crc=f154670a

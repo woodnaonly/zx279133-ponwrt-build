@@ -31,16 +31,20 @@ on:
       - tools/extract-sk-np-regdesc.py
       - tools/extract-sk-uboot-ports.py
       - tools/extract-sk-9132-console.py
+      - tools/extract-sk-9132-flash-boot.py
       # the gate's own tests
       - tests/test_sk_ppu_esp_capability.py
       - tests/test_sk_ppu_dpi_capture.py
       - tests/test_sg350h_core_sdt.py
+      - tests/test_sk_9132_flash_boot.py
       # the evidence the gate reads
       - pon/np-133-ipsec-strings.txt
       - pon/uboot-port-namespace-20261129.txt
       - pon/uboot-nppt-window-20261129.txt
       - pon/np-133-register-description.txt
       - pon/sk-d840n-9132-console-20261129.txt
+      - pon/sk-d840n-flash-9132-console-r3-20261129.txt
+      - pon/sk-d840n-flash-kit-run108.txt
       - overlays-73/target/linux/zte/zx279133/firmware/zte/zx279133/mcode_intel.bin
       # where the verdict is written down
       - docs/111-ipsec-port-bringup-notes.md
@@ -63,6 +67,7 @@ jobs:
           python3 tests/test_sk_ppu_esp_capability.py -v
           python3 tests/test_sk_ppu_dpi_capture.py -v
           python3 tests/test_sg350h_core_sdt.py -v
+          python3 tests/test_sk_9132_flash_boot.py -v
 
       - name: The gate itself
         run: |

@@ -1388,3 +1388,92 @@ zeros in a running system.
    and `decrypt_sn`.
 3. On board, one RAM boot: the GCM known answer with mode byte 0x16.
 
+### The console is in the board's flash, 2026-11-29 (fourth power cycle)
+
+The console was a diagnostic until now: it lived in a RAM image that was
+never written to a partition, so every measurement it produced was one
+boot away from being lost.  It is in the board's flash now.
+
+#### What was written, and what was not
+
+Only the kernel partition was written.  The kit's device tree is
+byte-identical to the one that is already in the flash (md5
+`8a96133890981c92645ca9487594a0c5`), and the root filesystem was not
+touched at all, so writing either of them would have changed nothing and
+the 241 MiB root would have been the one irreversible step in the run.
+
+The image is the r2 production configuration (the board's own command
+line, no initramfs, `DEBUG_FS=y`) plus patch 280, so the console is the
+only difference against the image that was in the flash before.  It was
+padded out to whole pages and written:
+
+| | |
+| --- | --- |
+| payload | `staging/trial/flash-uImage.run108`, 6,147,288 bytes, md5 `40b395aa2272b36c4a44d2b885738a92` |
+| padded | 6,148,096 bytes, md5 `74177b92b8ceb5c76d8136e31e38bbf2`, crc32 `8123c714` |
+| partition | `kernel`, at 0x200000, 32 MiB |
+| rollback | `staging/trial/flash-uImage.run-r2-rollback` (the r2 image that was in the flash) |
+| dtb | not written, identical to what is already there |
+| root | not written |
+
+The loader's own checks are the record:
+
+* before the write, the first 4 KiB of the partition read back as
+  `f154670a`, which is the crc32 of 4096 bytes of `0xff` - the erase
+  check, and the same number the flashing script had in its own
+  expectation file;
+* the write wrote 6,148,096 bytes in 3002 pages;
+* the read-back of the whole padded image was `8123c714`, equal to the
+  checksum the flashing script computed locally before it started;
+* the script left `mk=DONE-kernel` behind.
+
+#### The cold boot out of that flash
+
+`run bootcmd` reads the kernel partition into RAM and boots it, so the
+boot is a real boot of what is in the flash and not of what is in a
+download buffer:
+
+```
+Image Name:   SK-D840N 7.3.4 IPsec 9132 consol
+Data Size:    6147224 Bytes = 5.9 MiB
+Verifying Checksum ... OK
+Linux version 7.3.4 (ubuntu@sk-builder) ... #13 SMP PREEMPT Sun Nov 29 04:52:49 UTC 2026
+Kernel command line: console=ttyAMA0,115200n8 root=/dev/mtdblock5 rootfstype=jffs2 ro rootwait clk_ignore_unused pd_ignore_unused zx279133_ipsec_kat.enable=1 zx279133_ipsec_kat.provider=1
+zx279133-ipsec-kat 12000000.crypto: IRQ KAT passed; registered ecb-aes-zx279133
+VFS: Mounted root (jffs2 filesystem) readonly on device 31:5.
+Run /sbin/init as init process
+```
+
+So the flashed image keeps the production command line (the root
+filesystem on `mtdblock5`, the crypto self test on, the provider on),
+the self test passes, the provider is in `/proc/crypto`, and the root
+filesystem comes up and starts the init process.
+
+#### The console, in the flashed image
+
+`/sys/kernel/debug/zx279133-9132` is on the filesystem of the booted
+image, and reading it prints the same forty-one tables the RAM
+diagnostic image printed - the same ids, the same base blocks, the same
+widths, item for item.  Two different kernels, the same switch.
+
+#### The gate
+
+The record of all of this is in
+`pon/sk-d840n-flash-9132-console-r3-20261129.txt`, cut out of the
+serial log by `tools/extract-sk-9132-flash-boot.py`, and the check is
+`tests/test_sk_9132_flash_boot.py`.
+
+The part worth pointing at is the cross-check: the board's own read-back
+is compared against `pon/sk-d840n-flash-kit-run108.txt`, which is the
+flashing script's own expectation record (`staging/ctl/ubflash-expected.txt`).
+Two different sources, so the assertion is not one claim said twice.
+The erase check is recomputed rather than believed: `f154670a` is
+computed there as the crc32 of 4096 bytes of `0xff`.
+
+The gate also runs the other way: the checker that the serial log went
+through has to accept the committed record, and it has to refuse a
+record whose read-back checksum, written length, erase check, marker,
+self test, provider count or table list has been broken.  The console
+being in the flash does not move any of the seven blockers: being able
+to read the switch is not the same as finding the AES port id field.
+

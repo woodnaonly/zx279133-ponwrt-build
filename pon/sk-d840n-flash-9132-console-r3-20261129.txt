@@ -1,0 +1,91 @@
+# SK-D840N: the 9132 console in the board's flash, 2026-11-29
+#
+# The kernel partition of the board carries the uImage that
+# has kernel-patches/7.3-local/280-sk-9132-nppt-console.patch
+# in it, so the console at /sys/kernel/debug/zx279133-9132 is
+# what the shipped image carries and not a RAM-only
+# diagnostic.  This file is the first-hand record of the
+# write, of the cold boot out of that flash, and of the
+# console the booted image puts on the filesystem.
+#
+# Cut out of a serial log by tools/extract-sk-9132-flash-boot.py.
+# source: C:\UGit\openwrt\SK-D840N\staging\flash-r3\serial-flash-boot-20261129.log
+# source sha256: 373eb4a4c427c676761c15ba8380e32e9aea5e6fb79187dfb16b52882284fe4e
+# source bytes: 3382469
+#
+# ---- the flash write ----
+flash.write_command: mtd write kernel 0x89000000 0x0 0x5dd000; setenv mk WROTE-kernel; printenv mk
+flash.written_bytes: 6148096
+flash.written_pages: 3002
+flash.erase_check_crc32: f154670a
+flash.erase_check_is_erased_flash: True
+flash.read_back_command: mtd read kernel 0x8a000000 0x0 0x5dd000
+flash.read_back_length: 6148096
+flash.read_back_crc32: 8123c714
+flash.partition_marker: DONE-kernel
+#
+# ---- what the flash script expected to write ----
+kit.source: pon\sk-d840n-flash-kit-run108.txt
+kit.image: flash-uImage
+kit.padded_bytes: 6148096
+kit.padded_crc32: 8123c714
+kit.erase_check_crc32: f154670a
+kit.matches_the_board: True
+#
+# ---- the cold boot out of that flash ----
+boot.bootcmd: mtd read kernel 0x88000000; mtd read dtb 0x88800000; bootm 0x88000000 - 0x88800000
+boot.image_name: SK-D840N 7.3.4 IPsec 9132 consol
+boot.image_data_size: 6147224
+boot.image_checksum: OK
+boot.kernel_version: Linux version 7.3.4 (ubuntu@sk-builder) (aarch64-linux-gnu-gcc (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0, GNU ld (GNU Binutils for Ubuntu) 2.38) #13 SMP PREEMPT Sun Nov 29 04:52:49 UTC 2026
+boot.cmdline: console=ttyAMA0,115200n8 root=/dev/mtdblock5 rootfstype=jffs2 ro rootwait clk_ignore_unused pd_ignore_unused zx279133_ipsec_kat.enable=1 zx279133_ipsec_kat.provider=1
+boot.kat: [    0.367984] zx279133-ipsec-kat 12000000.crypto: IRQ KAT passed; registered ecb-aes-zx279133
+boot.crypto_provider_hits: 1
+boot.rootfs: VFS: Mounted root (jffs2 filesystem) readonly on device 31:5.
+boot.init: Run /sbin/init as init process
+boot.console_file_listed: True
+boot.console_read_command: head -c 1200 /sys/kernel/debug/zx279133-9132
+#
+# ---- the console's own table list, read from the flash ----
+ERAM tables (id, base block, bits per entry)
+  0x00    25089  128
+  0x04    29185   16
+  0x06    30209  128
+  0x0a    19887   16
+  0x15    19863   16
+  0x16    19871   16
+  0x17    19879   16
+  0x18    19624    2
+  0x19    19752   32
+  0x1a    19816   16
+  0x1b    19820    1
+  0x1c    15496    2
+  0x1d    19852   16
+  0x1e    19911   64
+  0x1f    19975   32
+  0x20    19862    1
+  0x21    19943   64
+  0x22    19592  128
+  0x23    19860    1
+  0x24    19861    1
+  0x25    19903   16
+  0x26    19895   16
+  0x27    24071   16
+  0x28    24801    4
+  0x29    24207    8
+  0x2a    24209  128
+  0x2b    25057   64
+  0x6f    12288  128
+  0x70    13312  128
+  0x71    13824  128
+  0x72    14336  128
+  0x74    14848   64
+  0x75    14880  128
+  0x76    14912  128
+  0x77    14944  128
+  0x78    14976   32
+  0x79    14984  128
+  0x7a    15240  128
+  0x7b    24079  128
+  0x7c    24143  128
+  0x7d    24737  128
