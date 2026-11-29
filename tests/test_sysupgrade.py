@@ -32,7 +32,7 @@ import check_sysupgrade as firmware
 import mkgzip
 
 PLATFORM = REPO / "overlays/target/linux/zte/zx279133/base-files/lib/upgrade/platform.sh"
-WORKFLOW = REPO / ".github/workflows/build-sk-d840n.yml"
+WORKFLOW = REPO / ".github/workflows/build-sk-d840n-73.yml"
 SHELL = shutil.which("sh")
 if not SHELL and Path("C:/Program Files/Git/bin/sh.exe").is_file():
     SHELL = "C:/Program Files/Git/bin/sh.exe"
@@ -513,12 +513,34 @@ class WorkflowTests(unittest.TestCase):
         cls.workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         cls.steps = {s.get("name", ""): s for s in cls.workflow["jobs"]["build"]["steps"]}
 
+    def evaluate_if(self, expression, *, success=True, mode="flash",
+                    ipsec_kat=False, event_name="push", publish_release=True):
+        """Evaluate a workflow `if:` expression with concrete values.
+
+        The expression is read out of the workflow and its contexts are
+        replaced one by one, so the verdict comes from the workflow's own
+        text and not from a restatement of it.  GitHub's `&&` and `||`
+        become Python's `and` and `or`, and `true`/`false` become
+        Python's booleans.
+        """
+        for token, value in (("success()", repr(success)),
+                             ("failure()", "False"),
+                             ("matrix.mode", repr(mode)),
+                             ("inputs.ipsec_kat", repr(ipsec_kat)),
+                             ("github.event_name", repr(event_name)),
+                             ("inputs.publish_release", repr(publish_release))):
+            expression = expression.replace(token, value)
+        expression = (expression.replace("&&", " and ").replace("||", " or ")
+                      .replace("!= true", "!= True").replace("!= false", "!= False")
+                      .replace("== true", "== True").replace("== false", "== False"))
+        return eval(expression, {"__builtins__": {}})
+
     def test_kernel_size_choice_is_pinned_at_both_layers_and_checked_after_merge(self):
         configure = (REPO / "scripts/configure-sk-d840n.sh").read_text(encoding="utf-8")
         defconfig = configure.index("\nmake defconfig\n")
         self.assertLess(configure.index('skd840n_pin_kernel_size "$KCFG"'), defconfig)
         self.assertGreater(configure.index("skd840n_pin_kernel_size .config KERNEL_"), defconfig)
-        gate = self.steps["Assert the kernel really has the PHY driver"]["run"]
+        gate = self.steps["Gate: the merged kernel config carries the board requirements"]["run"]
         required = next(line for line in gate.splitlines() if line.startswith('required="'))
         self.assertIn("CC_OPTIMIZE_FOR_SIZE", shlex.split(required.split("=", 1)[1])[0].split())
         self.assertIn("grep -qx '# CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE is not set' \"$KC\"", gate)
@@ -529,62 +551,91 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("KERNEL_SIZE := 8192k", recipe)
         self.assertIn("$(SKD840N_HOST_PYTHON) -u", recipe)
         self.assertIn("KERNEL_INITRAMFS = kernel-bin | gzip |", recipe)
-        package = self.steps["Package flash images"]["run"]
+        package = self.steps["Validate and export the partitions"]["run"]
         self.assertIn("tools/check_sysupgrade.py", package)
         self.assertNotIn("tools/mkgzip.py", package)
         self.assertNotIn('"$MKIMAGE"', package)
-        prepare = self.steps["Prepare firmware tools and upgrade regression tests"]["run"]
+        prepare = self.steps["The firmware tools"]["run"]
         self.assertIn("zopfli==0.4.3", prepare)
         self.assertIn("SKD840N_HOST_PYTHON=$PY", prepare)
-        self.assertIn("tests/test_sysupgrade.py", prepare)
+        # The regression tests are their own step on this line, and they
+        # run under the interpreter the image stage is pinned to.
+        regression = self.steps["The user-space regression tests of the retired 6.18 line"]["run"]
+        self.assertIn("tests/test_sysupgrade.py", regression)
+        self.assertIn('"$SKD840N_HOST_PYTHON" tests/test_sysupgrade.py', regression)
 
     def test_success_selection_and_validation_gate_all_firmware_uploads(self):
-        for name in ("Upload outputs", "Upload direct sysupgrade image"):
-            condition = self.steps[name]["if"]
-            for wanted in ("flash", "initramfs", "both"):
-                for mode in ("flash", "initramfs"):
-                    for success in (False, True):
-                        for validated in (False, True):
-                            selected = wanted in (mode, "both")
-                            expression = condition.replace("success()", repr(success))
-                            values = {"steps.pick.outputs.run": "true" if selected else "false",
-                                      "github.event_name": "push",
-                                      "github.ref": "refs/heads/main",
-                                      "inputs.publish_release": True,
-                                      "matrix.mode": mode,
-                                      "steps.package_flash.outputs.validated": "true" if validated and mode == "flash" else "",
-                                      "steps.package_initramfs.outputs.validated": "true" if validated and mode == "initramfs" else ""}
-                            for key, value in values.items():
-                                expression = expression.replace(key, repr(value))
-                            expression = expression.replace("&&", " and ").replace("||", " or ")
-                            expression = expression.replace("!= false", "!= False").replace("!startsWith(", "not startsWith(")
-                            actual = eval(expression, {"__builtins__": {}, "startsWith": str.startswith})
-                            expected = success and selected and validated
-                            if name == "Upload direct sysupgrade image":
-                                expected = expected and mode == "flash"
-                            self.assertEqual(actual, expected, (name, wanted, mode, success, validated))
+        # The images are uploaded as one directory, and the one run that
+        # must not upload them is the IPsec diagnostic: it builds a RAM
+        # diagnostic, not a firmware image.
+        upload = self.steps["Upload the images"]
+        self.assertEqual(upload["uses"], "actions/upload-artifact@v4")
+        self.assertEqual(" ".join(upload["if"].split()), "inputs.ipsec_kat != true")
+        for ipsec_kat in (False, True):
+            self.assertEqual(self.evaluate_if(upload["if"], ipsec_kat=ipsec_kat),
+                             not ipsec_kat)
+        # Each release publishes one mode, and only when the run succeeded,
+        # the mode that was built is the one the step publishes, the run is
+        # not the IPsec diagnostic, and a hand-started run did not turn
+        # publishing off.
+        for name, mode in (("Publish the flash release", "flash"),
+                           ("Publish the initramfs release", "initramfs")):
+            self.assertIn(name, self.steps)
+            step = self.steps[name]
+            self.assertEqual(step["uses"], "softprops/action-gh-release@v2")
+            for success in (False, True):
+                for built in ("flash", "initramfs"):
+                    for ipsec_kat in (False, True):
+                        for event_name in ("push", "workflow_dispatch"):
+                            for publish_release in (False, True):
+                                actual = self.evaluate_if(
+                                    step["if"], success=success, mode=built,
+                                    ipsec_kat=ipsec_kat, event_name=event_name,
+                                    publish_release=publish_release)
+                                expected = (success and built == mode
+                                            and not ipsec_kat
+                                            and (event_name != "workflow_dispatch"
+                                                 or publish_release))
+                                self.assertEqual(actual, expected,
+                                                 (name, success, built, ipsec_kat,
+                                                  event_name, publish_release))
 
     def test_direct_image_and_maintenance_delivery(self):
-        upload = self.steps["Upload direct sysupgrade image"]["with"]
-        self.assertIn(firmware.MAIN_IMAGE, upload["path"].splitlines())
-        self.assertEqual(upload["compression-level"], 0)
-        # This line does not publish any more: the release line is the 7.3
-        # one.  What it still has to do is upload the firmware it built.
-        outputs = self.steps["Upload outputs"]["with"]
-        self.assertIn("flash-sysupgrade.bin", outputs["path"].splitlines())
-        self.assertIn("sysupgrade-report.json", outputs["path"].splitlines())
-        self.assertNotIn("Publish release", self.steps)
-        self.assertNotIn("Direct firmware download summary", self.steps)
-        # The 7.3 line publishes, and what it publishes carries the same
-        # direct image and says it needs no unzipping.
-        publish = yaml.load((REPO / ".github/workflows/build-sk-d840n-73.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-        steps = publish["jobs"]["build"]["steps"]
-        release = next(s for s in steps if s.get("name") == "Publish the flash release")["with"]
+        # This line is the release line: it publishes one release per mode,
+        # and what it publishes carries the direct image and says it needs
+        # no unzipping.
+        upload = self.steps["Upload the images"]
+        self.assertEqual(upload["uses"], "actions/upload-artifact@v4")
+        self.assertIn("images/", upload["with"]["path"].splitlines())
+        flash = self.steps["Publish the flash release"]
+        self.assertEqual(flash["uses"], "softprops/action-gh-release@v2")
+        release = flash["with"]
         names = [Path(line).name for line in release["files"].splitlines()]
         self.assertIn(firmware.MAIN_IMAGE, names)
+        self.assertIn("flash-sysupgrade.bin", names)
+        self.assertIn("sysupgrade-report.json", names)
+        self.assertIn("sha256sums", names)
         self.assertIn("无需解压", release["body"])
         self.assertIn("ZIP", release["body"])
         self.assertTrue(release["tag_name"].startswith("skd840n_73_"))
+        initramfs = self.steps["Publish the initramfs release"]
+        self.assertEqual(initramfs["uses"], "softprops/action-gh-release@v2")
+        initramfs_release = initramfs["with"]
+        self.assertTrue(initramfs_release["tag_name"].startswith("skd840n_73_"))
+        initramfs_names = [Path(line).name
+                           for line in initramfs_release["files"].splitlines()]
+        self.assertTrue(any(name.endswith(".itb") for name in initramfs_names),
+                        initramfs_names)
+        self.assertTrue(any(name.endswith("rootfs.cpio.gz")
+                            for name in initramfs_names), initramfs_names)
+        # The retired 6.18 line is kept as an archive, and it publishes
+        # nothing: exactly one line publishes a release.
+        archived = yaml.safe_load((REPO / ".github/workflows/build-sk-d840n.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("build", archived["jobs"])
+        for job in archived["jobs"].values():
+            for step in job.get("steps", []):
+                self.assertNotIn("action-gh-release", step.get("uses") or "")
+                self.assertNotIn("publish_release", yaml.safe_dump(step))
         triggers = self.workflow.get("on", self.workflow.get(True))
         self.assertIn("tests/test_sysupgrade.py", triggers["push"]["paths"])
 

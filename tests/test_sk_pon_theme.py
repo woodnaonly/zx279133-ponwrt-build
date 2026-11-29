@@ -109,14 +109,14 @@ def image_tests():
 def wiring_tests():
     configure = (ROOT / 'scripts/configure-sk-d840n.sh').read_text(encoding='utf-8')
     gate = (ROOT / 'scripts/check-sk-d840n-management.sh').read_text(encoding='utf-8')
-    workflow = (ROOT / '.github/workflows/build-sk-d840n.yml').read_text(encoding='utf-8')
+    workflow = (ROOT / '.github/workflows/build-sk-d840n-73.yml').read_text(encoding='utf-8')
     assert '. "$SCRIPT_DIR/sk-d840n-theme.sh"' in configure
     assert configure.index('skd840n_select_theme .\n') < configure.index('make defconfig\n')
     assert configure.index('make defconfig\n') < configure.index('skd840n_check_theme_config .config\n')
     assert '. "$SCRIPT_DIR/sk-d840n-theme.sh"' in gate
     assert 'skd840n_check_theme_image "$ROOT" "$MANIFEST"' in gate
     assert '      - scripts/sk-d840n-theme.sh\n' in workflow
-    assert 'python3 tests/test_sk_pon_theme.py &&' in workflow
+    assert 'python3 tests/test_sk_pon_theme.py\n' in workflow
     sr1010 = (ROOT / '.github/workflows/build-sr1010.yml').read_text(encoding='utf-8')
     assert 'sk-d840n-theme' not in sr1010
     print('PASS: shared configure/image policy and early regression reached by SK-D840N CI only')

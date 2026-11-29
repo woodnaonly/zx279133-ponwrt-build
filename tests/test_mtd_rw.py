@@ -178,8 +178,8 @@ class MtdRwTests(unittest.TestCase):
         self.assertIn("pin_y MODULE_UNLOAD\n", configure)
         management = (ROOT / "scripts/check-sk-d840n-management.sh").read_text(encoding="utf-8")
         self.assertIn('tools/check-sk-mtd-rw.py --tree "$TREE" --root "$ROOT" --manifest "$MANIFEST"', management)
-        workflow = (ROOT / ".github/workflows/build-sk-d840n.yml").read_text(encoding="utf-8")
-        self.assertIn('"$PY" tests/test_mtd_rw.py\n', workflow)
+        workflow = (ROOT / ".github/workflows/build-sk-d840n-73.yml").read_text(encoding="utf-8")
+        self.assertIn("python3 tests/test_mtd_rw.py\n", workflow)
         self.assertIn("- tests/test_mtd_rw.py\n", workflow)
 
 

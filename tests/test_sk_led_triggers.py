@@ -12,7 +12,14 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DRIVER = ROOT / 'kernel-overlays-73/drivers/net/ethernet/zte'
+
+# On the 6.18 line the driver was a copy in this repository, so the test
+# read it from here.  On the 7.3 line the driver is the tree's own, and the
+# tree's copy is the one the board runs - so the functions under test are
+# taken out of the tree that was just built.  The repository's own copy of
+# the PON half is not the whole story either: the LED worker lives in the
+# tree's zx279133-main.c, which this repository does not carry at all.
+DRIVER = 'drivers/net/ethernet/zte'
 
 
 def function(source, signature):
@@ -139,12 +146,15 @@ int main(void) {
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tree', required=True, type=Path,
+                        help="the prepared 7.3 tree; the driver under test is the tree's")
     parser.add_argument('--cc', default=shutil.which('cc') or shutil.which('gcc') or shutil.which('clang') or shutil.which('zig'))
     args = parser.parse_args()
     if not args.cc:
         parser.error('C compiler required; pass --cc (CI must not silently skip this test)')
-    main_c = (DRIVER / 'zx279133-main.c').read_text(encoding='utf-8')
-    pon_c = (DRIVER / 'zx279133-pon.c').read_text(encoding='utf-8')
+    driver = Path(args.tree) / DRIVER
+    main_c = (driver / 'zx279133-main.c').read_text(encoding='utf-8')
+    pon_c = (driver / 'zx279133-pon.c').read_text(encoding='utf-8')
     for source in (main_c, pon_c):
         assert 'led_set_brightness(' not in source, 'driver bypasses LED trigger ownership'
         assert 'devm_led_get(' not in source, 'driver still directly owns a lamp'

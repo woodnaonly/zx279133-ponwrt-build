@@ -46,6 +46,11 @@ on:
         description: '仅构建 IPsec 冷启动 RAM 自检工件（不发布、不刷机）'
         default: false
         type: boolean
+      bootweb:
+        description: '同时构建 bootweb native241 候选包（离线候选，不发布 Release）'
+        required: false
+        default: false
+        type: boolean
   push:
     paths:
       - .github/workflows/build-sk-d840n-73.yml
@@ -307,6 +312,32 @@ on:
       # The offload profile the shared configure script reads.  It is a
       # dependency of a script, not of a step, so nothing named it.
       - configs/sk-d840n-offload.config
+      # The user-space gates the retired 6.18 line used to run.  They were
+      # shared between the two lines, and with the 6.18 line retired this
+      # line runs them - so a change to any of them changes what this build
+      # checks, and it has to start a build.
+      - tests/test_sk_pon_contract.py
+      - tests/test_sk_pon_firstboot.py
+      - tests/test_sk_pon_theme.py
+      - tests/test_sk_lan1_phy_led.py
+      - tests/test_sk_led_probe.py
+      - tests/test_sk_serdes_diag.py
+      - tests/test_sk_led_triggers.py
+      - tests/test_sk_offload.py
+      - tests/test_sk_pon_ui.js
+      - tests/test_sk_led_ui.js
+      - tests/test_sk_pon_rpc.py
+      - tests/test_sk_pon_target.py
+      - tests/test_mtd_rw.py
+      - tests/test_sysupgrade.py
+      - tests/test_sk_pon_host.sh
+      - scripts/check-sk-d840n-ucode.sh
+      - scripts/check-sk-d840n-management.sh
+      - tools/check-sk-offload.py
+      # The bootweb candidate: the 6.18 line that used to build it is
+      # retired, so this line builds it.
+      - bootweb/**
+      - tests/test_bootweb_ci_workflow.py
       # Every markdown file in the repository, not just this line's own
       # document: the text hygiene control reads all of them, and this line
       # is the only line that runs it - the release line does not - so a
@@ -336,6 +367,14 @@ jobs:
         run: |
           sudo apt-get -qq update
           sudo apt-get -qq install --no-install-recommends device-tree-compiler libfdt-dev python3-yaml
+      # The two LuCI regression tests are JavaScript, and they run the
+      # shipped pages and trigger plugins as they are - no browser, no
+      # daemon, no network.  The runtime is pinned here so that a page
+      # that works on one node version and not on another is caught here
+      # and not on a board.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Exercise the repository's own gates
         run: |
           # The job log of a workflow run is 403 for a machine with no token,
@@ -431,6 +470,24 @@ jobs:
           # world-readable, and the control says the gate still notices
           # when one of them is not.
           python3 tests/test_sk_luci_readable.py
+          # The user-space gates the retired 6.18 line used to run.  They
+          # were shared between the two lines - the 6.18 line ran them, and
+          # so did this one - and with the 6.18 line retired they run here
+          # and only here.  A gate that nobody runs is a gate that stopped
+          # being a gate, and nothing in the build would have noticed: the
+          # 6.18 line's build job was the only place some of these ran,
+          # and that job no longer exists.
+          python3 tests/test_sk_pon_contract.py
+          python3 tests/test_sk_pon_firstboot.py
+          python3 tests/test_sk_pon_theme.py
+          python3 tests/test_sk_lan1_led.py
+          python3 tests/test_sk_lan1_phy_led.py
+          python3 tests/test_sk_led_probe.py
+          python3 tests/test_sk_serdes_diag.py --require-compiler
+          python3 tests/test_sk_offload.py
+          python3 tests/test_mtd_rw.py
+          node tests/test_sk_pon_ui.js
+          node tests/test_sk_led_ui.js
           # A file the image runs and that is not executable is not run -
           # and the image still boots, so nothing else notices.  The
           # check for that lives in the build job, half an hour after the
@@ -541,6 +598,22 @@ jobs:
           "$ZX_CARGO" --version
           echo "ZX_CARGO=$ZX_CARGO" >> "$GITHUB_ENV"
 
+      # The user-space regression tests the retired 6.18 line ran in its own
+      # build job.  They were shared between the two lines, and with the
+      # 6.18 line retired this line runs them - otherwise they would stop
+      # running at all, and a gate that nobody runs is not a gate.
+      #
+      # They run here and not in the gates job because two of them need
+      # what this job has: the firmware interpreter (the sysupgrade test
+      # unpacks an image the kernel compressed with zopfli) and the Rust
+      # engine the OMCI package compiles.
+      - name: The user-space regression tests of the retired 6.18 line
+        run: |
+          set -e
+          "$SKD840N_HOST_PYTHON" tests/test_sysupgrade.py
+          sh tests/test_sk_pon_host.sh
+          sh scripts/check-sk-d840n-ucode.sh
+
       - name: Clone the OpenWrt tree
         run: |
           git clone --depth 1 -b "$IW_BRANCH" "$IW_URL" openwrt
@@ -563,6 +636,16 @@ jobs:
             --report kernel-provenance-73.json
           test "$(make -s -C "$KERNEL_TREE" kernelversion)" = "$KVER"
           cat kernel-provenance-73.json
+
+      # The offload profile is a list of kernel symbols the shared
+      # configure script pins, and the pin is only a promise: a symbol the
+      # tree does not have is dropped by kconfig without a word, and the
+      # image then builds green and does not offload anything.  The 6.18
+      # line asked this of its own tree; with that line retired this is
+      # the tree the images ship.
+      - name: "Gate: the offload profile's symbols exist in the 7.3 tree"
+        run: |
+          python3 tools/check-sk-offload.py --kernel-tree "$KERNEL_TREE"
 
       # The board layer is the only code in this repository that is new on the
       # 7.3 line: cnjn's driver set has no Unim NAND driver and no SK-D840N
@@ -593,6 +676,17 @@ jobs:
         run: |
           python3 tools/check-sk-board-api.py post \
             --tree "$KERNEL_TREE" --report sk-board-api.json
+
+      # The panel LED trigger worker: the code that polls the optical
+      # sensor and moves the LOS lamp, and the code that moves the PON
+      # lamp with the carrier.  On the 6.18 line this lived in the
+      # repository's own copy of the driver; on this line the driver is
+      # the tree's, and the tree's copy is the one the board runs - so the
+      # functions are taken out of the tree that was just built, not out
+      # of a file in this repository.
+      - name: "Gate: the panel LED trigger worker in the 7.3 driver"
+        run: |
+          python3 tests/test_sk_led_triggers.py --tree "$KERNEL_TREE"
 
       # The 9132 LAN switch driver is this repository's own code in the 7.3
       # tree, and it cannot be compiled on the machine that pushes this
@@ -1570,6 +1664,19 @@ jobs:
       # driver in the 7.3 one (docs/101 八之五.9: a trade-off, not a gap).
       # That node is carried as an exception with its reason, and the tool
       # prints the exception rather than passing over it in silence.
+      # The same profile, asked about the merged kernel configuration
+      # instead of the tree: the symbols have to be built into the kernel
+      # the image ships, not merely present in the tree.
+      - name: 'Gate: the offload profile is in the merged kernel config'
+        run: |
+          set -e
+          KC=$( { ls -d openwrt/build_dir/target-*/linux-*/linux-$KVER/.config 2>/dev/null || true; } | head -1 )
+          [ -n "$KC" ] || {
+            echo "::error::no merged kernel .config for linux-$KVER"
+            ls -d openwrt/build_dir/target-*/linux-* 2>&1 || true
+            exit 1; }
+          python3 tools/check-sk-offload.py --kernel-config "$KC"
+
       - name: 'Gate: every compatible the device tree names has a driver'
         run: |
           set -e
@@ -1674,6 +1781,26 @@ jobs:
               exit 1; }
           done
           echo "the image carries the packages the board needs"
+
+      # The management plane of the image: the protocol daemon, the LuCI
+      # pages, the single theme with its Chinese defaults, the firewall4
+      # rule generator and its own test suite, and the optional MTD module
+      # that must not be loaded by anybody but the operator.  The 6.18
+      # line ran this against its own image; with that line retired this
+      # line's image is the only image there is, and this gate is what
+      # says it is complete.
+      - name: 'Gate: the image carries the management plane'
+        run: |
+          set -e
+          sh scripts/check-sk-d840n-management.sh openwrt 2>&1 | tee sk-management-gate.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" != 0 ]; then
+            # GitHub caps annotations per step. One escaped multi-line message
+            # preserves the actual final error instead of the first ten lines.
+            message=$(tail -n 65 sk-management-gate.log | python3 -c 'import sys; s=sys.stdin.read()[-2600:]; print(s.replace("%","%25").replace("\r","").replace("\n","%0A"))')
+            echo "::error::$message"
+          fi
+          exit "$rc"
 
       # Validate the native sysupgrade image and export its members.
       # This is the release line's own tool: it checks the fwtool metadata
@@ -2044,5 +2171,90 @@ jobs:
           path: |
             compile.log
             sk-configure.log
+            sk-management-gate.log
             kernel-provenance-73.json
           retention-days: 14
+
+  # The bootweb candidate: the public svn308776 native241 resident web UI,
+  # built offline and shipped as a candidate package.  It is not a Release
+  # and it never touches a board - the job builds it, validates the
+  # distribution and uploads the artifact, and the candidate is downloaded
+  # from the Actions artifact by whoever wants to try it.
+  #
+  # This job used to live in the 6.18 line's workflow, which is retired:
+  # it built nothing any more, so the candidate stopped being built at
+  # all.  It is here now, independent of the firmware job - it needs no
+  # kernel, no OpenWrt tree and no board - so a failure in the firmware
+  # build does not take the candidate with it, and the candidate does not
+  # hold the firmware build up.
+  #
+  # On a push it runs; by hand it runs when the bootweb input asks for it.
+  bootweb:
+    name: native241 bootweb (offline candidate)
+    if: github.event_name != 'workflow_dispatch' || inputs.bootweb == true
+    runs-on: windows-2022
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install pinned host dependencies
+        run: |
+          python -m pip install --disable-pip-version-check capstone==5.0.7 PyYAML==6.0.2
+          if ($LASTEXITCODE -ne 0) { throw 'Host dependency installation failed' }
+      - name: Check bootweb workflow contract
+        run: |
+          python -X utf8 tests/test_bootweb_ci_workflow.py
+          if ($LASTEXITCODE -ne 0) { throw 'Bootweb workflow contract failed' }
+      - name: Cache locked public dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            bootweb/.build/toolchain
+            bootweb/.build/ci-deps
+          key: bootweb-windows2022-${{ hashFiles('bootweb/tools/dependencies.lock.json') }}
+      - name: Prepare and verify public dependencies
+        run: |
+          python -X utf8 bootweb/tools/ci.py prepare
+          if ($LASTEXITCODE -ne 0) { throw 'Public dependency preparation failed' }
+      - name: Build and validate native241 candidate
+        id: package_bootweb
+        run: |
+          python -X utf8 bootweb/tools/ci.py build
+          if ($LASTEXITCODE -ne 0) { throw 'Native241 offline build failed' }
+          python -X utf8 bootweb/tools/ci.py validate-dist
+          if ($LASTEXITCODE -ne 0) { throw 'Native241 publication gate failed' }
+          $writer = [System.IO.StreamWriter]::new($env:GITHUB_OUTPUT, $true, [System.Text.UTF8Encoding]::new($false))
+          try { $writer.WriteLine('validated=true') } finally { $writer.Dispose() }
+      - name: Upload bootweb failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sk-d840n-bootweb-failure-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          path: bootweb/.build/ci-native241/reports/
+      - name: Upload validated bootweb outputs
+        if: success() && steps.package_bootweb.outputs.validated == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sk-d840n-bootweb-native241
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            bootweb/.build/ci-native241/dist/sk-d840n-bootweb-native241-candidate.tar
+            bootweb/.build/ci-native241/dist/sk-d840n-bootweb-native241-tools.tgz
+            bootweb/.build/ci-native241/dist/sha256sums-bootweb

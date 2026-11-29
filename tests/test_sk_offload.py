@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -21,7 +22,7 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 HELPER = ROOT / 'scripts/sk-d840n-offload.sh'
 SHELL = r'C:\Program Files\Git\bin\bash.exe' if os.name == 'nt' else shutil.which('sh')
-KERNEL_GIT = None
+KERNEL_TREE = None
 
 
 def quiet_call(function, *args):
@@ -181,34 +182,43 @@ class OffloadTests(unittest.TestCase):
         self.assertIn('. "$SCRIPT_DIR/sk-d840n-offload.sh"', configure)
         self.assertIn('skd840n_pin_offload_fragments . "$OFFLOAD_PROFILE"', configure)
         self.assertIn('make defconfig\nskd840n_pin_offload_build_config .config "$OFFLOAD_PROFILE"', configure)
-        workflow = (ROOT / '.github/workflows/build-sk-d840n.yml').read_text(encoding='utf-8')
+        workflow = (ROOT / '.github/workflows/build-sk-d840n-73.yml').read_text(encoding='utf-8')
         self.assertIn('python3 tests/test_sk_offload.py', workflow)
-        self.assertIn('python3 tools/check-sk-offload.py --kernel-tree "$KT"', workflow)
+        self.assertIn('python3 tools/check-sk-offload.py --kernel-tree "$KERNEL_TREE"', workflow)
         self.assertIn('python3 tools/check-sk-offload.py --kernel-config "$KC"', workflow)
-        self.assertIn('tests/*sk_offload*', workflow)
+        self.assertIn('- tests/test_sk_offload.py\n', workflow)
         image_gate = (ROOT / 'scripts/check-sk-d840n-management.sh').read_text(encoding='utf-8')
         self.assertIn('python3 tools/check-sk-offload.py --root "$ROOT" --manifest "$MANIFEST"', image_gate)
 
     def test_profile_against_real_pinned_kconfig(self):
-        if KERNEL_GIT is None:
-            self.skipTest('optional pinned-kernel checkout not supplied')
-        workflow = (ROOT / '.github/workflows/build-sk-d840n.yml').read_text(encoding='utf-8')
-        pin = re.search(r'^  KERNEL_SHA: ([0-9a-f]{40})$', workflow, re.M)[1]
-        head = subprocess.check_output(['git', '-C', str(KERNEL_GIT), 'rev-parse', 'HEAD'], text=True).strip()
-        self.assertEqual(head, pin, 'source validation must use the CI-pinned kernel')
+        if KERNEL_TREE is None:
+            self.skipTest('optional pinned kernel tree not supplied')
+        # This line's kernel is pinned by the tarball's sha256, not by a
+        # commit, so the tree under test is checked against the lock's
+        # version rather than against a revision.
+        lock = json.loads((ROOT / 'configs/sk-d840n-73.json').read_text(encoding='utf-8'))
+        makefile = (KERNEL_TREE / 'Makefile').read_text(encoding='utf-8')
+        values = []
+        for key in ('VERSION', 'PATCHLEVEL', 'SUBLEVEL'):
+            match = re.search(r'^' + key + r'[ \t]*=[ \t]*([0-9]+)', makefile, re.M)
+            self.assertIsNotNone(match, key)
+            values.append(match.group(1))
+        self.assertEqual('.'.join(values), lock['version'],
+                         'the tree under test must be the pinned kernel')
         with tempfile.TemporaryDirectory(prefix='sk-offload-pinned-') as tmp:
             tree = Path(tmp)
             for name in gate.KCONFIGS:
-                data = subprocess.check_output(['git', '-C', str(KERNEL_GIT), 'show', 'HEAD:' + name])
+                source = KERNEL_TREE / name
+                self.assertTrue(source.is_file(), name)
                 path = tree / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
+                path.write_bytes(source.read_bytes())
             quiet_call(gate.validate_kernel_tree, tree)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument('--kernel-git', type=Path)
+    parser.add_argument('--kernel-tree', type=Path)
     options, remainder = parser.parse_known_args()
-    KERNEL_GIT = options.kernel_git
+    KERNEL_TREE = options.kernel_tree
     unittest.main(argv=[sys.argv[0], *remainder])

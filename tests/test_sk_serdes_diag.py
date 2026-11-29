@@ -118,7 +118,7 @@ class SerdesDiagnosticTests(unittest.TestCase):
             body.replace("priv->rate_diag_count < ZX279133_UNI_RATE_DIAG_LIMIT", "true"), snapshot)), 0)
 
     def test_ci_requires_compiled_diagnostics(self):
-        workflow = (ROOT / ".github/workflows/build-sk-d840n.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".github/workflows/build-sk-d840n-73.yml").read_text(encoding="utf-8")
         self.assertIn("python3 tests/test_sk_serdes_diag.py --require-compiler", workflow)
 
 

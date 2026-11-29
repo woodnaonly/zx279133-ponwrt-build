@@ -49,7 +49,7 @@ PUBLISH = "build-sk-d840n-73.yml"
 # gate job.  It has no build job and no bootweb job any more - the 7.3
 # line builds the firmware and carries the bootweb candidate.
 LEGACY_JOBS = {"retired", "check-led-gates"}
-PUBLISH_JOBS = {"check-gates", "build"}
+PUBLISH_JOBS = {"check-gates", "build", "bootweb"}
 
 # The steps of the 7.3 release line that carry the whole point of the line.
 PUBLISH_STEPS = [
@@ -209,6 +209,34 @@ SHARED_GATES = [
 PUBLISH_ONLY_GATES = [
     "tests/test_sk_image_drivers.py",
     "tests/test_sk_baked_version.py",
+]
+
+# The gates the retired 6.18 line used to run and that live on the 7.3 line
+# now.  They were shared between the two lines - the 6.18 line's build job
+# was the only place some of them ran - and that job is gone.  So these are
+# exactly the gates that would have stopped running without a word when the
+# 6.18 line was retired, and a gate that nobody runs is not a gate.
+#
+# The list is the ledger of the move: every entry is checked against the
+# 7.3 line's own commands, so a gate that is taken out of that line turns
+# this check red instead of quietly disappearing.
+MIGRATED_GATES = [
+    "tests/test_sk_pon_contract.py",
+    "tests/test_sk_pon_firstboot.py",
+    "tests/test_sk_pon_theme.py",
+    "tests/test_sk_lan1_phy_led.py",
+    "tests/test_sk_led_probe.py",
+    "tests/test_sk_serdes_diag.py",
+    "tests/test_sk_offload.py",
+    "tests/test_sk_led_triggers.py",
+    "tests/test_mtd_rw.py",
+    "tests/test_sysupgrade.py",
+    "tests/test_sk_pon_ui.js",
+    "tests/test_sk_led_ui.js",
+    "tests/test_sk_pon_host.sh",
+    "scripts/check-sk-d840n-ucode.sh",
+    "scripts/check-sk-d840n-management.sh",
+    "tools/check-sk-offload.py",
 ]
 
 # The zte drivers that have to end up inside the kernel image on the 7.3
@@ -434,6 +462,40 @@ def main():
     for gate in PUBLISH_ONLY_GATES:
         failures.check(gate in bringup_gate,
                        f"the 7.3 release line runs {gate}")
+
+    # The gates the retired 6.18 line ran, and that now live here.  They are
+    # checked against both of the 7.3 line's jobs: the ones that need
+    # nothing but the repository run in the gates job, and the ones that
+    # need the tree or the image run in the build job.
+    print("\nthe gates the retired 6.18 line ran now run on the 7.3 line")
+    migrated_text = run_text(publish, "check-gates") + "\n" + run_text(publish, "build")
+    for gate in MIGRATED_GATES:
+        failures.check(gate in migrated_text,
+                       f"the 7.3 release line runs {gate}")
+
+    # The bootweb candidate moved here when the 6.18 line was retired.  It is
+    # a job of its own: it needs no kernel, no OpenWrt tree and no board, so
+    # a failure in the firmware build must not take the candidate with it,
+    # and the candidate must not hold the firmware build up.
+    print("\nthe bootweb candidate is built by a job of its own")
+    bootweb = (publish.get("jobs") or {}).get("bootweb") or {}
+    failures.check(bool(bootweb), f"{PUBLISH} has the bootweb job")
+    failures.check("needs" not in bootweb,
+                   "the bootweb job does not wait for the firmware build")
+    bootweb_condition = str(bootweb.get("if") or "")
+    failures.check("github.event_name != 'workflow_dispatch'" in bootweb_condition,
+                   "the bootweb job runs on every push")
+    failures.check("inputs.bootweb == true" in bootweb_condition,
+                   "the bootweb job runs by hand when the input asks for it")
+    bootweb_steps = bootweb.get("steps") or []
+    failures.check(any("tests/test_bootweb_ci_workflow.py" in str(step.get("run") or "")
+                       for step in bootweb_steps),
+                   "the bootweb job checks its own contract")
+    failures.check(not any("softprops/action-gh-release" in str(step.get("uses") or "")
+                            for step in bootweb_steps),
+                   "the bootweb candidate is uploaded, not published")
+    failures.check("bootweb" not in release_jobs,
+                   f"{LEGACY} has no bootweb job any more")
 
     print("\nthe path filter of the 7.3 release line")
     triggers = triggers_of(publish)
