@@ -31,12 +31,7 @@ pub struct OamConfig {
 impl Default for OamConfig {
     fn default() -> Self {
         Self {
-            // The CTC session is off unless something turns it on.  Upstream
-            // defaults the operator to "ctc", because upstream runs the
-            // session on an Ethernet OAMPDU channel in EPON mode; this board
-            // is XG-PON and has no way to carry such a frame, so a session
-            // that was on by default would only ever wait for frames that
-            // cannot arrive.
+            // The CTC session is off unless explicitly enabled via identity/oam_operator.
             operator: "ieee".to_owned(),
             ctc_oui: [0x11, 0x11, 0x11],
             ctc_versions: vec![0x21, 0x30],
@@ -49,7 +44,7 @@ impl Default for OamConfig {
             chipset_id: [0x00; 8],
             loid: Vec::new(),
             loid_password: Vec::new(),
-            ge_ports: 1,
+            ge_ports: 4,
             active_serial_number: None,
         }
     }
@@ -65,15 +60,27 @@ impl OamConfig {
     /// asks for it gets the very bytes the PLOAM SERIAL_NUMBER carries.
     pub fn from_identity(identity: &IdentityConfig) -> Self {
         let mut config = Self::default();
+        config.operator = match identity.oam_operator {
+            2 => "ctc".to_owned(),
+            _ => "ieee".to_owned(),
+        };
+        if identity.ctc_version == 0x21 {
+            config.ctc_versions = vec![0x21];
+        } else if identity.ctc_version == 0x30 {
+            config.ctc_versions = vec![0x21, 0x30];
+        }
         config.vendor_id = identity.vendor_id.clone();
+        config.model = identity.equipment_id.clone();
         config.equipment_id = identity.equipment_id.clone();
         config.hardware_version = identity.hardware_version.clone();
         config.software_version = identity.software_version.clone();
         config.firmware_version = identity.software_version.clone();
-        config.loid = identity.loid.clone();
-        config.loid_password = identity.loid_password.clone();
+        config.loid = trim_trailing_zeros(&identity.loid);
+        config.loid_password = trim_trailing_zeros(&identity.loid_password);
         config.active_serial_number = match identity.serial_number.as_slice() {
-            [a, b, c, d, e, f, g, h] => Some([*a, *b, *c, *d, *e, *f, *g, *h]),
+            [a, b, c, d, e, f, g, h] if [*a, *b, *c, *d, *e, *f, *g, *h] != [0; 8] => {
+                Some([*a, *b, *c, *d, *e, *f, *g, *h])
+            }
             _ => None,
         };
         config
@@ -97,6 +104,11 @@ impl OamConfig {
         serial[4..].copy_from_slice(&source_mac[2..]);
         serial
     }
+}
+
+fn trim_trailing_zeros(bytes: &[u8]) -> Vec<u8> {
+    let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    bytes[..end].to_vec()
 }
 
 pub fn fixed_width(value: &[u8], width: usize) -> Vec<u8> {
@@ -188,10 +200,16 @@ mod tests {
             operator_id: b"CTC".to_vec(),
             serial_number: b"HWTC1234".to_vec(),
             psk: None,
+            pon_mode: 2,
+            gpon_password: [0; 10],
+            mac_address: [0xd0, 0x45, 0x8d, 0x84, 0x09, 0x00],
+            oam_operator: 0,
+            ctc_version: 0x30,
         };
         let config = OamConfig::from_identity(&identity);
 
         assert_eq!(config.active_serial_number, Some(*b"HWTC1234"));
         assert_eq!(config.onu_serial([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]), *b"HWTC1234");
+        assert!(!config.ctc_enabled());
     }
 }

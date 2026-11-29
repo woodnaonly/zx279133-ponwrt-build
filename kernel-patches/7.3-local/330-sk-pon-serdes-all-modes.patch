@@ -1,0 +1,641 @@
+Subject: [PATCH] 330-sk-pon-serdes-all-modes: add all 6 ZX279133 PON SerDes profiles
+
+Extend phy-zx279133-pon-serdes.c with the six ZX279133 (current_cputype == 8)
+PON SerDes 49-word profiles extracted from np_133.ko (GPON, XG-PON, XGS-PON,
+EPON, 10G-EPON asymmetric, 10G-EPON symmetric), the EPON/GPON TOPCRM PLL words,
+status readback helpers, and read-only debugfs diagnostics.
+
+--- /dev/null
++++ b/include/linux/phy/phy-zx279133-pon.h
+@@ -0,0 +1,50 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_PHY_ZX279133_PON_H
++#define _LINUX_PHY_ZX279133_PON_H
++
++#include <linux/errno.h>
++#include <linux/types.h>
++
++struct phy;
++
++enum zx279133_pon_serdes_mode {
++	ZX279133_PON_SERDES_NONE = 0,
++	ZX279133_PON_SERDES_GPON = 1,
++	ZX279133_PON_SERDES_XGPON = 2,
++	ZX279133_PON_SERDES_XGSPON = 3,
++	ZX279133_PON_SERDES_EPON = 4,
++	ZX279133_PON_SERDES_10GEPON_ASYM = 5,
++	ZX279133_PON_SERDES_10GEPON_SYM = 6,
++};
++
++struct zx279133_pon_serdes_status {
++	unsigned int mode;
++	const char *profile_name;
++	bool pll_locked;
++	bool cdr_locked;
++	bool rx_los;
++	u32 pll_status;
++	u32 rx_status;
++	unsigned int diff_words;
++};
++
++#if IS_ENABLED(CONFIG_PHY_ZX279133_PON_SERDES)
++int zx279133_pon_serdes_set_pon_mode(struct phy *phy,
++				     enum zx279133_pon_serdes_mode mode);
++int zx279133_pon_serdes_get_status(struct phy *phy,
++				   struct zx279133_pon_serdes_status *out);
++#else
++static inline int zx279133_pon_serdes_set_pon_mode(struct phy *phy,
++						   enum zx279133_pon_serdes_mode mode)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int zx279133_pon_serdes_get_status(struct phy *phy,
++						 struct zx279133_pon_serdes_status *out)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
++#endif /* _LINUX_PHY_ZX279133_PON_H */
+--- a/drivers/phy/zte/phy-zx279133-pon-serdes.c
++++ b/drivers/phy/zte/phy-zx279133-pon-serdes.c
+@@ -2,6 +2,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
++#include <linux/debugfs.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/mfd/syscon.h>
+@@ -10,22 +11,29 @@
+ #include <linux/of.h>
+ #include <linux/phy.h>
+ #include <linux/phy/phy.h>
++#include <linux/phy/phy-zx279133-pon.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
++#include <linux/seq_file.h>
+ 
+ #define ZX279133_TOPCRM_PON_MUX_CTRL		0x0c
+ #define ZX279133_TOPCRM_PON_PLL_SEL		0x10
+ #define ZX279133_TOPCRM_PON_ETH_SEL		BIT(9)
+ #define ZX279133_TOPCRM_PON_MODE_MASK		GENMASK(9, 8)
+ #define ZX279133_TOPCRM_PON_PLL_SEL_MASK	GENMASK(5, 4)
++#define ZX279133_TOPCRM_PON_PLL_SEL_PON		BIT(5)
+ 
+ #define ZX279133_PON_PLL_CFG0			0x0
+ #define ZX279133_PON_PLL_CFG1			0x4
+ #define ZX279133_PON_PLL_CFG0_ETH		0x20106454
++#define ZX279133_PON_PLL_CFG0_EPON		0x20101054
++#define ZX279133_PON_PLL_CFG0_GPON		0x00202054
+ #define ZX279133_PON_PLL_CFG0_FW_BIT		BIT(30)
+ #define ZX279133_PON_PLL_CFG1_LATCH		BIT(28)
+ #define ZX279133_PON_PLL_CFG1_ETH		0x04000000
++#define ZX279133_PON_PLL_CFG1_EPON		0x04000000
++#define ZX279133_PON_PLL_CFG1_GPON		0x042673e2
+ 
+ #define ZX279133_PON_SERDES_ACTIVATE0		0x40
+ #define ZX279133_PON_SERDES_ACTIVATE0_EN	BIT(15)
+@@ -53,14 +61,18 @@
+ 	struct regmap *topcrm;
+ 	struct clk *pclk;
+ 	struct reset_control_bulk_data resets[2];
++	struct dentry *debugfs_dir;
+ 	/* Protects interface selection and the powered/configured lifecycle. */
+ 	struct mutex lock;
+ 	phy_interface_t interface;
++	enum zx279133_pon_serdes_mode pon_mode;
++	const u32 *active_profile;
+ 	u32 saved_mux;
+ 	u32 saved_pll_sel;
+ 	u32 saved_pll_cfg0;
+ 	u32 saved_pll_cfg1;
+ 	bool configured;
++	bool pclk_enabled;
+ 	bool powered;
+ };
+ 
+@@ -102,9 +114,123 @@
+ 	0x00000000,
+ };
+ 
++/*
++ * ZX279133 (current_cputype == 8) PON SerDes profiles extracted directly from
++ * this board's vendor np_133.ko (serdes_mode_set modes 0, 3, 4, 5, 6, 7).
++ */
++static const u32 zx279133_pon_serdes_gpon_profile[] = {
++	0xe0000004, 0x50a840a1, 0x013e860f, 0x0210c073,
++	0x00000048, 0x00000000, 0x00ff8000, 0x00238720,
++	0x80000300, 0x00070000, 0x0c633830, 0x00000e46,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x85a85100, 0x00000000, 0x03006b2a, 0x64002200,
++	0x34000003, 0x00000100, 0x00000080, 0x00000000,
++	0x200554a8, 0x63f48091, 0x01000000, 0x10cb3f00,
++	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
++	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
++	0x0000001c, 0x8028c000, 0x000000ff, 0x55555500,
++	0x55555500, 0x00555555, 0x30000818, 0x40002000,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++static const u32 zx279133_pon_serdes_xgpon_profile[] = {
++	0xe0000004, 0x50a840a1, 0x013e860f, 0x0210c073,
++	0x00000048, 0x00000000, 0x00ff8000, 0x00238520,
++	0x80000200, 0x00030000, 0x0c633830, 0x00000007,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x05a85100, 0x00000000, 0x0f002b2a, 0x60002200,
++	0x34000003, 0x00000100, 0x00000080, 0x00000000,
++	0x200554a8, 0x63f48091, 0x01000000, 0x10cb3f00,
++	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
++	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
++	0x0000001c, 0x802dc100, 0x000000ff, 0x55555500,
++	0x55555500, 0x00555555, 0x30000818, 0x40002000,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++static const u32 zx279133_pon_serdes_xgspon_profile[] = {
++	0xe0000004, 0x50a840a1, 0x013e860f, 0x0210c073,
++	0x00000048, 0x00000000, 0x00ff8000, 0x00238120,
++	0x80001000, 0x00020000, 0x0c633830, 0x00000e46,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x05a85100, 0x00000000, 0x0f002b2a, 0x60002200,
++	0x34000003, 0x00000100, 0x00000080, 0x00000000,
++	0x200554a8, 0x63f48091, 0x01000000, 0x10cb3f00,
++	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
++	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
++	0x0000001c, 0x802dc500, 0x000000ff, 0x55555500,
++	0x55555500, 0x00555555, 0x30000818, 0x40002000,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++static const u32 zx279133_pon_serdes_epon_profile[] = {
++	0xe0000004, 0x4fa840a1, 0x013e860f, 0x0210c073,
++	0x00000048, 0x00000000, 0x00ff8000, 0x00238720,
++	0x80000000, 0x00020000, 0x0c633830, 0x00000007,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0xc5a85100, 0x00000000, 0x01002a2a, 0x66002200,
++	0x34000003, 0x00000100, 0x00000080, 0x00000000,
++	0x200554a8, 0x00648091, 0x01000000, 0x00003700,
++	0xa9404000, 0x10640002, 0x000000da, 0xf20000c8,
++	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
++	0x0000001c, 0x80000007, 0x000000ff, 0x55555500,
++	0x55555500, 0x00555555, 0x30000818, 0x40002000,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++/* serdes_mode_set mode 3 (mode_10g_epon_nsyn_nofifo_cfg, g_up_mode=0x80). */
++static const u32 zx279133_pon_serdes_10gepon_asym_profile[] = {
++	0xe0000004, 0x50a840a1, 0x013e864f, 0x0210c073,
++	0x00000048, 0x00000000, 0x00ff8000, 0x00238720,
++	0x16000000, 0x00050000, 0x0c633830, 0x00000e46,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x05a85100, 0x01f16000, 0x4f002b2a, 0x60002200,
++	0x34000003, 0x00000100, 0x00000080, 0x00000000,
++	0x200554a8, 0x67748091, 0x01000000, 0x40003f00,
++	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
++	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
++	0x0000001c, 0x8028e100, 0x000000ff, 0x55555500,
++	0x55555500, 0x00555555, 0x30000818, 0x40002000,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++/* serdes_mode_set mode 4 (mode_10g_epon_syn_cfg, g_up_mode=0x10). */
++static const u32 zx279133_pon_serdes_10gepon_sym_profile[] = {
++	0xe0000004, 0x50a840a1, 0x013e864f, 0x0210c073,
++	0x00000048, 0x00000000, 0x00ff8000, 0x00238120,
++	0x80001000, 0x00020000, 0x0c633830, 0x00000e46,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x05a85100, 0x00000000, 0x4f002b2a, 0x60002200,
++	0x34000003, 0x00000100, 0x00000080, 0x00000000,
++	0x200554a8, 0x67748091, 0x01000000, 0x40003f00,
++	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
++	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
++	0x0000001c, 0x802dc500, 0x000000ff, 0x55555500,
++	0x55555500, 0x00555555, 0x30000818, 0x40002000,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
+ static_assert(ARRAY_SIZE(zx279133_pon_serdes_2500basex_profile) ==
+ 	      ZX279133_PON_SERDES_PROFILE_WORDS);
+ static_assert(ARRAY_SIZE(zx279133_pon_serdes_sgmii_profile) ==
++	      ZX279133_PON_SERDES_PROFILE_WORDS);
++static_assert(ARRAY_SIZE(zx279133_pon_serdes_gpon_profile) ==
++	      ZX279133_PON_SERDES_PROFILE_WORDS);
++static_assert(ARRAY_SIZE(zx279133_pon_serdes_xgpon_profile) ==
++	      ZX279133_PON_SERDES_PROFILE_WORDS);
++static_assert(ARRAY_SIZE(zx279133_pon_serdes_xgspon_profile) ==
++	      ZX279133_PON_SERDES_PROFILE_WORDS);
++static_assert(ARRAY_SIZE(zx279133_pon_serdes_epon_profile) ==
++	      ZX279133_PON_SERDES_PROFILE_WORDS);
++static_assert(ARRAY_SIZE(zx279133_pon_serdes_10gepon_asym_profile) ==
++	      ZX279133_PON_SERDES_PROFILE_WORDS);
++static_assert(ARRAY_SIZE(zx279133_pon_serdes_10gepon_sym_profile) ==
+ 	      ZX279133_PON_SERDES_PROFILE_WORDS);
+ 
+ static const u32 *zx279133_pon_serdes_profile(phy_interface_t interface)
+@@ -119,6 +245,27 @@
+ 	}
+ }
+ 
++static const u32 *
++zx279133_pon_serdes_pon_profile(enum zx279133_pon_serdes_mode mode)
++{
++	switch (mode) {
++	case ZX279133_PON_SERDES_GPON:
++		return zx279133_pon_serdes_gpon_profile;
++	case ZX279133_PON_SERDES_XGPON:
++		return zx279133_pon_serdes_xgpon_profile;
++	case ZX279133_PON_SERDES_XGSPON:
++		return zx279133_pon_serdes_xgspon_profile;
++	case ZX279133_PON_SERDES_EPON:
++		return zx279133_pon_serdes_epon_profile;
++	case ZX279133_PON_SERDES_10GEPON_ASYM:
++		return zx279133_pon_serdes_10gepon_asym_profile;
++	case ZX279133_PON_SERDES_10GEPON_SYM:
++		return zx279133_pon_serdes_10gepon_sym_profile;
++	default:
++		return NULL;
++	}
++}
++
+ static const char *zx279133_pon_serdes_mode_name(phy_interface_t interface)
+ {
+ 	switch (interface) {
+@@ -128,6 +275,27 @@
+ 		return "2.5GBASE-X";
+ 	default:
+ 		return "unknown";
++	}
++}
++
++static const char *
++zx279133_pon_serdes_pon_name(enum zx279133_pon_serdes_mode mode)
++{
++	switch (mode) {
++	case ZX279133_PON_SERDES_GPON:
++		return "gpon";
++	case ZX279133_PON_SERDES_XGPON:
++		return "xgpon";
++	case ZX279133_PON_SERDES_XGSPON:
++		return "xgspon";
++	case ZX279133_PON_SERDES_EPON:
++		return "epon";
++	case ZX279133_PON_SERDES_10GEPON_ASYM:
++		return "10gepon_asym";
++	case ZX279133_PON_SERDES_10GEPON_SYM:
++		return "10gepon_sym";
++	default:
++		return "none";
+ 	}
+ }
+ 
+@@ -150,10 +318,12 @@
+ 	       priv->serdes + ZX279133_PON_SERDES_ACTIVATE1);
+ }
+ 
+-static int zx279133_pon_serdes_configure_pll(struct zx279133_pon_serdes *priv)
+-{
+-	u32 val;
++static int zx279133_pon_serdes_save_pll(struct zx279133_pon_serdes *priv)
++{
+ 	int ret;
++
++	if (priv->configured)
++		return 0;
+ 
+ 	ret = regmap_read(priv->topcrm, ZX279133_TOPCRM_PON_MUX_CTRL,
+ 			  &priv->saved_mux);
+@@ -170,6 +340,17 @@
+ 	priv->saved_pll_cfg1 =
+ 		readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG1);
+ 	priv->configured = true;
++	return 0;
++}
++
++static int zx279133_pon_serdes_configure_pll(struct zx279133_pon_serdes *priv)
++{
++	u32 val;
++	int ret;
++
++	ret = zx279133_pon_serdes_save_pll(priv);
++	if (ret)
++		return ret;
+ 
+ 	ret = regmap_update_bits(priv->topcrm, ZX279133_TOPCRM_PON_PLL_SEL,
+ 				 ZX279133_TOPCRM_PON_PLL_SEL_MASK, 0);
+@@ -185,6 +366,41 @@
+ 	writel(val, priv->topcrm_mode + ZX279133_PON_PLL_CFG0);
+ 	writel(ZX279133_PON_PLL_CFG1_ETH,
+ 	       priv->topcrm_mode + ZX279133_PON_PLL_CFG1);
++
++	return regmap_update_bits(priv->topcrm, ZX279133_TOPCRM_PON_MUX_CTRL,
++				  ZX279133_TOPCRM_PON_MODE_MASK,
++				  ZX279133_TOPCRM_PON_ETH_SEL);
++}
++
++static int
++zx279133_pon_serdes_configure_pon_pll(struct zx279133_pon_serdes *priv,
++				      enum zx279133_pon_serdes_mode mode)
++{
++	bool is_epon;
++	u32 cfg0, cfg1;
++	int ret;
++
++	ret = zx279133_pon_serdes_save_pll(priv);
++	if (ret)
++		return ret;
++
++	is_epon = mode == ZX279133_PON_SERDES_EPON ||
++		  mode == ZX279133_PON_SERDES_10GEPON_ASYM ||
++		  mode == ZX279133_PON_SERDES_10GEPON_SYM;
++	cfg0 = is_epon ? ZX279133_PON_PLL_CFG0_EPON : ZX279133_PON_PLL_CFG0_GPON;
++	cfg1 = is_epon ? ZX279133_PON_PLL_CFG1_EPON : ZX279133_PON_PLL_CFG1_GPON;
++
++	ret = regmap_update_bits(priv->topcrm, ZX279133_TOPCRM_PON_PLL_SEL,
++				 ZX279133_TOPCRM_PON_PLL_SEL_MASK,
++				 ZX279133_TOPCRM_PON_PLL_SEL_PON);
++	if (ret)
++		return ret;
++
++	writel(readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG1) |
++	       ZX279133_PON_PLL_CFG1_LATCH,
++	       priv->topcrm_mode + ZX279133_PON_PLL_CFG1);
++	writel(cfg0, priv->topcrm_mode + ZX279133_PON_PLL_CFG0);
++	writel(cfg1, priv->topcrm_mode + ZX279133_PON_PLL_CFG1);
+ 
+ 	return regmap_update_bits(priv->topcrm, ZX279133_TOPCRM_PON_MUX_CTRL,
+ 				  ZX279133_TOPCRM_PON_MODE_MASK,
+@@ -231,6 +447,28 @@
+ 	return 0;
+ }
+ 
++static int zx279133_pon_serdes_ensure_pclk(struct zx279133_pon_serdes *priv)
++{
++	int ret;
++
++	if (priv->pclk_enabled)
++		return 0;
++
++	ret = clk_prepare_enable(priv->pclk);
++	if (!ret)
++		priv->pclk_enabled = true;
++	return ret;
++}
++
++static void zx279133_pon_serdes_drop_pclk(struct zx279133_pon_serdes *priv)
++{
++	if (!priv->pclk_enabled)
++		return;
++
++	clk_disable_unprepare(priv->pclk);
++	priv->pclk_enabled = false;
++}
++
+ static int zx279133_pon_serdes_set_mode(struct phy *phy, enum phy_mode mode,
+ 					int submode)
+ {
+@@ -245,10 +483,175 @@
+ 
+ 	mutex_lock(&priv->lock);
+ 	priv->interface = submode;
++	priv->pon_mode = ZX279133_PON_SERDES_NONE;
+ 	mutex_unlock(&priv->lock);
+ 
+ 	return 0;
+ }
++
++int zx279133_pon_serdes_set_pon_mode(struct phy *phy,
++				     enum zx279133_pon_serdes_mode mode)
++{
++	struct zx279133_pon_serdes *priv;
++	const u32 *profile;
++	u32 val;
++	int ret;
++
++	if (!phy)
++		return -ENODEV;
++
++	profile = zx279133_pon_serdes_pon_profile(mode);
++	if (!profile)
++		return -EINVAL;
++
++	priv = phy_get_drvdata(phy);
++	if (!priv)
++		return -ENODEV;
++
++	mutex_lock(&priv->lock);
++	ret = zx279133_pon_serdes_ensure_pclk(priv);
++	if (ret)
++		goto out_unlock;
++
++	ret = zx279133_pon_serdes_configure_pon_pll(priv, mode);
++	if (ret)
++		goto out_unlock;
++
++	ret = zx279133_pon_serdes_reset(priv);
++	if (ret)
++		goto out_unlock;
++
++	zx279133_pon_serdes_write_profile(priv, profile,
++					  ZX279133_PON_SERDES_PROFILE_WORDS);
++
++	ret = readl_poll_timeout(priv->serdes + ZX279133_PON_SERDES_PLL_STATUS,
++				 val, val & ZX279133_PON_SERDES_PLL_LOCK,
++				 ZX279133_PON_SERDES_POLL_US,
++				 ZX279133_PON_SERDES_LOCK_TIMEOUT_US);
++	if (ret)
++		dev_warn(priv->dev,
++			 "PON SerDes PLL did not assert in %s mode (status %#x)\n",
++			 zx279133_pon_serdes_pon_name(mode), val);
++
++	priv->pon_mode = mode;
++	priv->active_profile = profile;
++	priv->powered = true;
++	dev_info(priv->dev, "PON SerDes configured for %s, status %#x/%#x\n",
++		 zx279133_pon_serdes_pon_name(mode),
++		 readl(priv->serdes + ZX279133_PON_SERDES_PLL_STATUS),
++		 readl(priv->serdes + ZX279133_PON_SERDES_RX_STATUS));
++	ret = 0;
++
++out_unlock:
++	mutex_unlock(&priv->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zx279133_pon_serdes_set_pon_mode);
++
++static unsigned int
++zx279133_pon_serdes_count_diffs(struct zx279133_pon_serdes *priv,
++				const u32 *profile)
++{
++	unsigned int i, diffs = 0;
++
++	if (!profile)
++		return 0;
++
++	for (i = 0; i < ZX279133_PON_SERDES_PROFILE_WORDS; i++) {
++		u32 expected = profile[i];
++		u32 got = readl(priv->serdes + i * sizeof(u32));
++
++		/* Activation bits are ORed on top of offsets 0x40, 0x54, 0x90. */
++		if (i == ZX279133_PON_SERDES_ACTIVATE0 / sizeof(u32))
++			expected |= ZX279133_PON_SERDES_ACTIVATE0_EN;
++		else if (i == ZX279133_PON_SERDES_ACTIVATE1 / sizeof(u32))
++			expected |= ZX279133_PON_SERDES_ACTIVATE1_EN;
++		else if (i == ZX279133_PON_SERDES_MODE_CTRL / sizeof(u32))
++			expected = (expected & ~ZX279133_PON_SERDES_MODE_MASK) |
++				   ZX279133_PON_SERDES_MODE_EN;
++
++		if (got != expected)
++			diffs++;
++	}
++	return diffs;
++}
++
++int zx279133_pon_serdes_get_status(struct phy *phy,
++				   struct zx279133_pon_serdes_status *out)
++{
++	struct zx279133_pon_serdes *priv;
++	u32 pll_st = 0, rx_st = 0;
++
++	if (!phy || !out)
++		return -EINVAL;
++
++	priv = phy_get_drvdata(phy);
++	if (!priv)
++		return -ENODEV;
++
++	memset(out, 0, sizeof(*out));
++	mutex_lock(&priv->lock);
++	out->mode = priv->pon_mode;
++	if (priv->pon_mode != ZX279133_PON_SERDES_NONE)
++		out->profile_name = zx279133_pon_serdes_pon_name(priv->pon_mode);
++	else
++		out->profile_name = zx279133_pon_serdes_mode_name(priv->interface);
++
++	if (priv->pclk_enabled) {
++		pll_st = readl(priv->serdes + ZX279133_PON_SERDES_PLL_STATUS);
++		rx_st = readl(priv->serdes + ZX279133_PON_SERDES_RX_STATUS);
++		out->diff_words = zx279133_pon_serdes_count_diffs(priv,
++								  priv->active_profile);
++	}
++	out->pll_status = pll_st;
++	out->rx_status = rx_st;
++	out->pll_locked = !!(pll_st & ZX279133_PON_SERDES_PLL_LOCK);
++	out->rx_los = !priv->pclk_enabled || !!(rx_st & ZX279133_PON_SERDES_RX_LOS);
++	out->cdr_locked = !!(rx_st & ZX279133_PON_SERDES_CDR_LOCK);
++	mutex_unlock(&priv->lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279133_pon_serdes_get_status);
++
++static int zx279133_pon_serdes_debug_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_pon_serdes *priv = s->private;
++	unsigned int i, diffs = 0;
++	u32 pll_st = 0, rx_st = 0;
++
++	mutex_lock(&priv->lock);
++	seq_printf(s, "powered=%u pon_mode=%u (%s) eth_if=%s\n",
++		   priv->powered, priv->pon_mode,
++		   zx279133_pon_serdes_pon_name(priv->pon_mode),
++		   zx279133_pon_serdes_mode_name(priv->interface));
++	if (priv->pclk_enabled) {
++		pll_st = readl(priv->serdes + ZX279133_PON_SERDES_PLL_STATUS);
++		rx_st = readl(priv->serdes + ZX279133_PON_SERDES_RX_STATUS);
++		diffs = zx279133_pon_serdes_count_diffs(priv,
++							priv->active_profile);
++		seq_printf(s, "pll_status=0x%08x pll_lock=%u rx_status=0x%08x rx_los=%u cdr_lock=%u diff_words=%u\n",
++			   pll_st, !!(pll_st & ZX279133_PON_SERDES_PLL_LOCK),
++			   rx_st, !!(rx_st & ZX279133_PON_SERDES_RX_LOS),
++			   !!(rx_st & ZX279133_PON_SERDES_CDR_LOCK), diffs);
++		seq_printf(s, "topcrm_pll_cfg0=0x%08x topcrm_pll_cfg1=0x%08x\n",
++			   readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG0),
++			   readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG1));
++		for (i = 0; i < ZX279133_PON_SERDES_PROFILE_WORDS; i++) {
++			if ((i & 3) == 0)
++				seq_printf(s, "%03x:", i * 4);
++			seq_printf(s, " %08x",
++				   readl(priv->serdes + i * sizeof(u32)));
++			if ((i & 3) == 3 ||
++			    i + 1 == ZX279133_PON_SERDES_PROFILE_WORDS)
++				seq_putc(s, '\n');
++		}
++	} else {
++		seq_puts(s, "pclk=disabled\n");
++	}
++	mutex_unlock(&priv->lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx279133_pon_serdes_debug);
+ 
+ static int zx279133_pon_serdes_power_on(struct phy *phy)
+ {
+@@ -271,7 +674,7 @@
+ 		goto out_unlock;
+ 	}
+ 
+-	ret = clk_prepare_enable(priv->pclk);
++	ret = zx279133_pon_serdes_ensure_pclk(priv);
+ 	if (ret)
+ 		goto out_unlock;
+ 
+@@ -285,6 +688,7 @@
+ 
+ 	zx279133_pon_serdes_write_profile(priv, profile,
+ 					  ZX279133_PON_SERDES_PROFILE_WORDS);
++	priv->active_profile = profile;
+ 
+ 	ret = readl_poll_timeout(priv->serdes + ZX279133_PON_SERDES_PLL_STATUS,
+ 				 val, val & ZX279133_PON_SERDES_PLL_LOCK,
+@@ -319,7 +723,7 @@
+ 	reset_control_bulk_assert(ARRAY_SIZE(priv->resets), priv->resets);
+ err_disable_clk:
+ 	zx279133_pon_serdes_restore_pll(priv);
+-	clk_disable_unprepare(priv->pclk);
++	zx279133_pon_serdes_drop_pclk(priv);
+ out_unlock:
+ 	mutex_unlock(&priv->lock);
+ 	return ret;
+@@ -339,7 +743,7 @@
+ 		goto out_unlock;
+ 
+ 	zx279133_pon_serdes_restore_pll(priv);
+-	clk_disable_unprepare(priv->pclk);
++	zx279133_pon_serdes_drop_pclk(priv);
+ 	priv->powered = false;
+ 
+ out_unlock:
+@@ -351,11 +755,12 @@
+ {
+ 	struct zx279133_pon_serdes *priv = data;
+ 
++	debugfs_remove_recursive(priv->debugfs_dir);
+ 	mutex_lock(&priv->lock);
+ 	if (priv->powered) {
+ 		reset_control_bulk_assert(ARRAY_SIZE(priv->resets), priv->resets);
+ 		zx279133_pon_serdes_restore_pll(priv);
+-		clk_disable_unprepare(priv->pclk);
++		zx279133_pon_serdes_drop_pclk(priv);
+ 		priv->powered = false;
+ 	}
+ 	mutex_unlock(&priv->lock);
+@@ -423,6 +828,11 @@
+ 
+ 	phy_set_drvdata(phy, priv);
+ 	platform_set_drvdata(pdev, priv);
++
++	priv->debugfs_dir = debugfs_create_dir("zx279133-pon-serdes", NULL);
++	if (!IS_ERR_OR_NULL(priv->debugfs_dir))
++		debugfs_create_file("serdes", 0444, priv->debugfs_dir, priv,
++				    &zx279133_pon_serdes_debug_fops);
+ 
+ 	provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+ 	return PTR_ERR_OR_ZERO(provider);

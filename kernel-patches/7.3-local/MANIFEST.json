@@ -145,6 +145,18 @@
       "sha256": "3e0400202d4d8211bec918c64e3c84764dc19dc8990823dad582d19356deeab2",
       "bytes": 7799,
       "what": "Make ZX279133 WDT0 a reliable hardware restart handler on SK-D840N without power cycling: keep a direct MMIO mapping of CRM 0x10e10208 so both probe and atomic restart re-assert WDT0 plus global reset routing bits (0x101 | reset_mask), raise restart priority to 255 above PSCI, arm a ~125 ms hardware countdown with 3000 ms wait and 16 ms fallback retry so restart never escapes into dead PSCI SYSTEM_RESET, and keep the watchdog timer stopped at probe until userspace opens /dev/watchdog with a 60 s default timeout."
+    },
+    {
+      "file": "330-sk-pon-serdes-all-modes.patch",
+      "sha256": "8c137591e98e674ff9bd2fa35319d7e7cb2ede856c7b6dc5ea8a8e202a15e269",
+      "bytes": 20243,
+      "what": "Extend phy-zx279133-pon-serdes.c with all six ZX279133 (current_cputype == 8) PON SerDes 49-word profiles extracted from np_133.ko (GPON, XG-PON, XGS-PON, EPON, 10G-EPON asymmetric, 10G-EPON symmetric), EPON/GPON TOPCRM PLL sequences, exported mode/status API in include/linux/phy/phy-zx279133-pon.h, and read-only /sys/kernel/debug/zx279133-pon-serdes/serdes diagnostics."
+    },
+    {
+      "file": "340-sk-zx279133-bosa-optical.patch",
+      "sha256": "a233b945781de52fe218557f4850a59338472edd112eb37384b505bd5c3bbb0b",
+      "bytes": 27664,
+      "what": "Add LSP1 I2C0 clock/reset (0x14f0000c), pinctrl i2c0 mux (p0-6/p0-7), the ZX279133/ZX296718 I2C controller driver (0x14f03000), the GN28L95/96/SFF-8472 optical BOSA frontend driver (eye-safe default TX disable, live DDM hwmon telemetry and exported capability/diag API), and the disabled i2c0 node in zx279133.dtsi."
     }
   ]
 }

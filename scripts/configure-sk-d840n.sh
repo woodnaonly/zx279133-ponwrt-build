@@ -243,6 +243,14 @@ pin_y WATCHDOG_CORE
 pin_y ZX279133_WATCHDOG
 pin_y MFD_SYSCON
 
+# Optical BOSA (Semtech GN28L95/96 on I2C0 0x14f03000) and multi-mode PON SerDes.
+pin_y I2C
+pin_y I2C_CHARDEV
+pin_y I2C_ZX279133
+pin_y ZX279133_BOSA
+pin_y HWMON
+pin_y PHY_ZX279133_PON_SERDES
+
 # CONFIG_PANIC_TIMEOUT=1 (cnjn's generic config) means a panic prints and then reboots one
 # second later. Measured 2026-10-16: a ^C that killed /init in the RAM trial came back as a
 # clean-looking U-Boot banner ~30 s later with nothing left to read, because the panic text

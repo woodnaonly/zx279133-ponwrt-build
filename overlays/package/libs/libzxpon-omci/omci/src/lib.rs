@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Hardware-independent OMCI engine; platform provenance is recorded in UPSTREAM.
+// Hardware-independent OMCI + IEEE/CTC OAM engine; platform provenance is recorded in UPSTREAM.
 #![allow(dead_code)]
 
 mod config;
 pub mod oam;
+pub mod oam_ffi;
 mod mib;
 mod protocol;
 mod provisioning;
@@ -19,29 +20,26 @@ use protocol::{Request, Response};
 
 #[repr(C)]
 pub struct Identity {
-    serial: [u8; 8],
-    equipment: [u8; 20],
-    hardware: [u8; 14],
-    software: [u8; 14],
-    loid: [u8; 24],
-    password: [u8; 12],
-    operator: [u8; 4],
-    psk: [u8; 16],
-    has_psk: u8,
-    omcc_version: u8,
-    disable_enhanced_security: u8,
+    pub serial: [u8; 8],
+    pub equipment: [u8; 20],
+    pub hardware: [u8; 14],
+    pub software: [u8; 14],
+    pub loid: [u8; 24],
+    pub password: [u8; 12],
+    pub operator: [u8; 4],
+    pub psk: [u8; 16],
+    pub has_psk: u8,
+    pub omcc_version: u8,
+    pub disable_enhanced_security: u8,
+    pub pon_mode: u8,
+    pub gpon_password: [u8; 10],
+    pub mac_address: [u8; 6],
+    pub oam_operator: u8,
+    pub ctc_version: u8,
 }
 
-pub struct Agent {
-    mib: Mib,
-    led_auth: u8,
-    cache: VecDeque<(Vec<u8>, Response)>,
-    notifications: VecDeque<Vec<u8>>,
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn zxpon_omci_new(identity: &Identity) -> *mut Agent {
-    let identity = IdentityConfig {
+pub(crate) fn identity_to_config(identity: &Identity) -> IdentityConfig {
+    IdentityConfig {
         omcc_version: if identity.omcc_version == 0 { 0xb0 } else { identity.omcc_version },
         disable_enhanced_security: identity.disable_enhanced_security != 0,
         vendor_id: identity.serial[..4].to_vec(),
@@ -53,7 +51,24 @@ pub unsafe extern "C" fn zxpon_omci_new(identity: &Identity) -> *mut Agent {
         operator_id: identity.operator.to_vec(),
         serial_number: identity.serial.to_vec(),
         psk: (identity.has_psk != 0).then_some(identity.psk),
-    };
+        pon_mode: identity.pon_mode,
+        gpon_password: identity.gpon_password,
+        mac_address: identity.mac_address,
+        oam_operator: identity.oam_operator,
+        ctc_version: identity.ctc_version,
+    }
+}
+
+pub struct Agent {
+    mib: Mib,
+    led_auth: u8,
+    cache: VecDeque<(Vec<u8>, Response)>,
+    notifications: VecDeque<Vec<u8>>,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn zxpon_omci_new(identity: &Identity) -> *mut Agent {
+    let identity = identity_to_config(identity);
     Box::into_raw(Box::new(Agent {
         mib: Mib::from_identity(&identity),
         led_auth: 0,

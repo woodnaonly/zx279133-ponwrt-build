@@ -1,0 +1,987 @@
+Subject: [PATCH] 340-sk-zx279133-bosa-optical: add ZX279133 I2C0 and GN28L95/96 BOSA driver
+
+Add LSP1 I2C0 clock/reset (0x14f0000c), pinctrl i2c0 function (p0-6/p0-7),
+the ZX279133/ZX296718 I2C controller driver (0x14f03000), the SFF-8472/GN28L95
+optical BOSA frontend driver (default TX disabled, DDM telemetry via hwmon and
+zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
+
+--- a/drivers/clk/clk-zx279133.c
++++ b/drivers/clk/clk-zx279133.c
+@@ -57,6 +57,9 @@
+ #define ZX279133_PWM_CLK_FLAGS	CLK_IGNORE_UNUSED
+ #define ZX279133_MDIO0_CLK_CTRL	0x04
+ #define ZX279133_MDIO1_CLK_CTRL	0x08
++#define ZX279133_I2C0_CLK_CTRL	0x0c
++#define ZX279133_I2C_PCLK_GATE	0
++#define ZX279133_I2C_WCLK_GATE	1
+ #define ZX279133_MDIO_PCLK_GATE	0
+ #define ZX279133_MDIO_WCLK_GATE	1
+ #define ZX279133_MDIO_RESET	4
+@@ -65,7 +68,7 @@
+ #define ZX279133_MDIO_CLK_FLAGS	CLK_IGNORE_UNUSED
+ #define ZX279133_MDIO_RESET_DELAY_MIN_US	300
+ #define ZX279133_MDIO_RESET_DELAY_MAX_US	400
+-#define ZX279133_LSP1_NUM_CLKS	(ZX279133_LSP1_CLK_MDIO1_WCLK + 1)
++#define ZX279133_LSP1_NUM_CLKS	(ZX279133_LSP1_CLK_I2C0_WCLK + 1)
+ #define ZX279133_TOPCRM_PVT_PCLK_GATE_CTRL	0x30
+ #define ZX279133_TOPCRM_PVT_PCLK_GATE	12
+ #define ZX279133_TOPCRM_PVT_DIV_CTRL	0x58
+@@ -145,7 +148,7 @@
+ 	struct clk_divider mdio_dividers[2];
+ 	struct clk_gate mdio_gates[2];
+ 	struct reset_controller_dev rcdev;
+-	void __iomem *mdio_regs[2];
++	void __iomem *mdio_regs[3];
+ 	struct clk_hw_onecell_data data;
+ };
+ 
+@@ -1178,6 +1181,28 @@
+ 		priv->data.hws[clk_id + 1] = hw;
+ 	}
+ 
++	reg = base + ZX279133_I2C0_CLK_CTRL;
++	priv->mdio_regs[ZX279133_LSP1_RESET_I2C0] = reg;
++	hw = devm_clk_hw_register_gate_parent_data(dev, "i2c0_pclk",
++						   &lsp1_pclk_parent,
++						   ZX279133_MDIO_CLK_FLAGS, reg,
++						   ZX279133_I2C_PCLK_GATE, 0,
++						   &priv->lock);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "failed to register I2C0 PCLK\n");
++	priv->data.hws[ZX279133_LSP1_CLK_I2C0_PCLK] = hw;
++
++	hw = devm_clk_hw_register_gate_parent_data(dev, "i2c0_wclk",
++						   &lsp1_wclk25m_parent,
++						   ZX279133_MDIO_CLK_FLAGS, reg,
++						   ZX279133_I2C_WCLK_GATE, 0,
++						   &priv->lock);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "failed to register I2C0 WCLK\n");
++	priv->data.hws[ZX279133_LSP1_CLK_I2C0_WCLK] = hw;
++
+ 	priv->data.num = ZX279133_LSP1_NUM_CLKS;
+ 	data = &priv->data;
+ 	priv->rcdev.ops = &zx279133_lsp1_reset_ops;
+--- a/include/dt-bindings/clock/zte,zx279133-lsp.h
++++ b/include/dt-bindings/clock/zte,zx279133-lsp.h
+@@ -19,5 +19,7 @@
+ #define ZX279133_LSP1_CLK_MDIO0_WCLK	9
+ #define ZX279133_LSP1_CLK_MDIO1_PCLK	10
+ #define ZX279133_LSP1_CLK_MDIO1_WCLK	11
++#define ZX279133_LSP1_CLK_I2C0_PCLK	12
++#define ZX279133_LSP1_CLK_I2C0_WCLK	13
+ 
+ #endif
+--- a/include/dt-bindings/reset/zte,zx279133-lsp.h
++++ b/include/dt-bindings/reset/zte,zx279133-lsp.h
+@@ -7,5 +7,6 @@
+ 
+ #define ZX279133_LSP1_RESET_MDIO0	0
+ #define ZX279133_LSP1_RESET_MDIO1	1
++#define ZX279133_LSP1_RESET_I2C0	2
+ 
+ #endif
+--- a/drivers/pinctrl/pinctrl-zx279133.c
++++ b/drivers/pinctrl/pinctrl-zx279133.c
+@@ -66,10 +66,15 @@
+ 	"p0-8", "p0-9", "p0-12", "p0-13",
+ };
+ 
++static const char * const zx279133_i2c0_groups[] = {
++	"p0-6", "p0-7",
++};
++
+ enum zx279133_mux_function {
+ 	ZX279133_MUX_GPIO,
+ 	ZX279133_MUX_SPIFC,
+ 	ZX279133_MUX_PWM,
++	ZX279133_MUX_I2C0,
+ };
+ 
+ static const struct pinfunction zx279133_functions[] = {
+@@ -79,6 +84,8 @@
+ 			    ARRAY_SIZE(zx279133_spifc_groups)),
+ 	PINCTRL_PINFUNCTION("pwm", zx279133_pwm_groups,
+ 			    ARRAY_SIZE(zx279133_pwm_groups)),
++	PINCTRL_PINFUNCTION("i2c0", zx279133_i2c0_groups,
++			    ARRAY_SIZE(zx279133_i2c0_groups)),
+ };
+ 
+ static const struct zx279133_mux_range zx279133_mux_ranges[][6] = {
+@@ -218,6 +225,7 @@
+ 		return zx279133_set_pin_mux(pctldev, group,
+ 					     pinctrl->gpio_mux[group]);
+ 	case ZX279133_MUX_SPIFC:
++	case ZX279133_MUX_I2C0:
+ 		if (group < 52 || group > 57)
+ 			return -EINVAL;
+ 		return zx279133_set_pin_mux(pctldev, group, 1);
+--- a/arch/arm64/boot/dts/zte/zx279133.dtsi
++++ b/arch/arm64/boot/dts/zte/zx279133.dtsi
+@@ -446,6 +446,22 @@
+ 				 <&lsp1_clk ZX279133_LSP1_CLK_MDIO1_WCLK>;
+ 			clock-names = "pclk", "wclk";
+ 			resets = <&lsp1_clk ZX279133_LSP1_RESET_MDIO1>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		i2c0: i2c@14f03000 {
++			compatible = "zte,zx279133-i2c", "zte,zx296718-i2c";
++			reg = <0x0 0x14f03000 0x0 0x1000>;
++			interrupts = <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&lsp1_clk ZX279133_LSP1_CLK_I2C0_PCLK>,
++				 <&lsp1_clk ZX279133_LSP1_CLK_I2C0_WCLK>;
++			clock-names = "pclk", "wclk";
++			clock-frequency = <100000>;
++			resets = <&lsp1_clk ZX279133_LSP1_RESET_I2C0>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&i2c0_pins>;
+ 			#address-cells = <1>;
+ 			#size-cells = <0>;
+ 			status = "disabled";
+--- a/drivers/net/phy/Kconfig
++++ b/drivers/net/phy/Kconfig
+@@ -490,6 +490,26 @@
+ 	  The driver restores the post-reset hardware state and supports
+ 	  10/100/1000/2500BASE-T operation.
+ 
++config I2C_ZX279133
++	tristate "ZTE ZX279133 I2C controller"
++	depends on I2C && OF && HAS_IOMEM
++	help
++	  Support the ZTE ZX279133/ZX296718 I2C controller at 0x14f03000 used
++	  on SK-D840N to communicate with the optical BOSA transceiver.
++
++config ZX279133_BOSA
++	tristate "ZTE ZX279133 optical BOSA frontend (GN28L95/96/SFF-8472)"
++	depends on I2C
++	help
++	  Support the I2C-attached optical BOSA transceiver frontend (Semtech
++	  GN28L95/GN28L96/GN28L97 and generic SFF-8472 A0h/A2h modules).
++	  Keeps TX laser disabled by default and exposes DDM telemetry and
++	  optical capability masks.
++
+ config XILINX_GMII2RGMII
+ 	tristate "Xilinx GMII2RGMII converter driver"
+ 	help
+--- a/drivers/net/phy/Makefile
++++ b/drivers/net/phy/Makefile
+@@ -102,4 +102,6 @@
+ obj-$(CONFIG_TERANETICS_PHY)	+= teranetics.o
+ obj-$(CONFIG_VITESSE_PHY)	+= vitesse.o
+ obj-$(CONFIG_XILINX_GMII2RGMII) += xilinx_gmii2rgmii.o
+ obj-$(CONFIG_ZX279051_PHY)	+= zx279051.o
++obj-$(CONFIG_I2C_ZX279133)	+= zx279133-i2c.o
++obj-$(CONFIG_ZX279133_BOSA)	+= zx279133-bosa.o
+--- /dev/null
++++ b/include/linux/zx279133-bosa.h
+@@ -0,0 +1,46 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_ZX279133_BOSA_H
++#define _LINUX_ZX279133_BOSA_H
++
++#include <linux/errno.h>
++#include <linux/types.h>
++
++/* Capability bits mirror ZXPON_CAP_* in zxpon.h (bit 1..6 = modes 1..6). */
++#define ZX279133_BOSA_CAP_GPON		BIT(1)
++#define ZX279133_BOSA_CAP_XGPON		BIT(2)
++#define ZX279133_BOSA_CAP_XGSPON	BIT(3)
++#define ZX279133_BOSA_CAP_EPON		BIT(4)
++#define ZX279133_BOSA_CAP_10GEPON_ASYM	BIT(5)
++#define ZX279133_BOSA_CAP_10GEPON_SYM	BIT(6)
++
++struct zx279133_bosa_diag {
++	bool present;
++	char chip_name[32];
++	char part_number[20];
++	u8 chip_id;
++	u32 supported_modes;
++	s32 temp_mc;
++	u32 vcc_mv;
++	u32 bias_ua;
++	u32 tx_power_01uw;
++	u32 rx_power_01uw;
++	bool tx_disabled;
++	bool rx_los;
++};
++
++#if IS_ENABLED(CONFIG_ZX279133_BOSA)
++u32 zx279133_bosa_get_caps(void);
++int zx279133_bosa_get_diag(struct zx279133_bosa_diag *out);
++#else
++static inline u32 zx279133_bosa_get_caps(void)
++{
++	return 0;
++}
++
++static inline int zx279133_bosa_get_diag(struct zx279133_bosa_diag *out)
++{
++	return -ENODEV;
++}
++#endif
++
++#endif /* _LINUX_ZX279133_BOSA_H */
+--- /dev/null
++++ b/drivers/net/phy/zx279133-i2c.c
+@@ -0,0 +1,360 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ZTE ZX279133 / ZX296718 I2C controller driver (0x14f03000).
++ *
++ * Register layout verified against the SK-D840N stock kernel i2c_zx driver:
++ * 32-byte TX/RX FIFOs, single-master IRQ-driven transfers supporting both
++ * standard I2C messages and combined 1-byte register-read transactions.
++ */
++
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/err.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++
++#define ZX_I2C_CMD		0x04
++#define ZX_I2C_DEVADDR_H	0x0c
++#define ZX_I2C_DEVADDR_L	0x10
++#define ZX_I2C_CLK_DIV_FS	0x14
++#define ZX_I2C_CLK_DIV_HS	0x18
++#define ZX_I2C_WR_CTRL		0x1c
++#define ZX_I2C_RD_CTRL		0x20
++#define ZX_I2C_DATA		0x24
++#define ZX_I2C_STAT		0x28
++#define ZX_I2C_WR_FIFO_STAT	0x2c
++#define ZX_I2C_RD_FIFO_STAT	0x30
++
++#define ZX_I2C_CMD_MASTER	BIT(0)
++#define ZX_I2C_CMD_TEN_BIT	BIT(1)
++#define ZX_I2C_CMD_IRQ_MASK	BIT(3)
++#define ZX_I2C_CMD_READ		BIT(4)
++#define ZX_I2C_CMD_COMB		BIT(5)
++#define ZX_I2C_CMD_START	BIT(6)
++
++#define ZX_I2C_FIFO_RESET	BIT(7)
++#define ZX_I2C_FIFO_DEPTH	32
++
++#define ZX_I2C_STAT_DONE	BIT(0)
++#define ZX_I2C_STAT_ERR_DEV	BIT(1)
++#define ZX_I2C_STAT_ERR_DATA	BIT(2)
++#define ZX_I2C_STAT_TIMEOUT	BIT(3)
++#define ZX_I2C_STAT_IRQ_CLEAR	BIT(7)
++
++#define ZX_I2C_TIMEOUT_MS	200
++
++struct zx279133_i2c {
++	struct device *dev;
++	struct i2c_adapter adap;
++	void __iomem *base;
++	struct clk *pclk;
++	struct clk *wclk;
++	struct reset_control *rst;
++	struct completion complete;
++	u32 bus_freq;
++	int err;
++};
++
++static void zx279133_i2c_reset_fifos(struct zx279133_i2c *i2c)
++{
++	u32 rd = readl(i2c->base + ZX_I2C_RD_CTRL);
++	u32 wr = readl(i2c->base + ZX_I2C_WR_CTRL);
++
++	writel(rd | ZX_I2C_FIFO_RESET, i2c->base + ZX_I2C_RD_CTRL);
++	writel(wr | ZX_I2C_FIFO_RESET, i2c->base + ZX_I2C_WR_CTRL);
++}
++
++static irqreturn_t zx279133_i2c_isr(int irq, void *dev_id)
++{
++	struct zx279133_i2c *i2c = dev_id;
++	u32 stat;
++
++	stat = readl(i2c->base + ZX_I2C_STAT);
++	writel((stat & 0x7f) | ZX_I2C_STAT_IRQ_CLEAR, i2c->base + ZX_I2C_STAT);
++
++	if (stat & ZX_I2C_STAT_ERR_DEV)
++		i2c->err = -ENXIO;
++	else if (stat & ZX_I2C_STAT_ERR_DATA)
++		i2c->err = -EIO;
++	else if (stat & ZX_I2C_STAT_TIMEOUT)
++		i2c->err = -EBUSY;
++	else if (stat & ZX_I2C_STAT_DONE)
++		i2c->err = 0;
++	else
++		return IRQ_HANDLED;
++
++	complete(&i2c->complete);
++	return IRQ_HANDLED;
++}
++
++static void zx279133_i2c_set_addr(struct zx279133_i2c *i2c, u16 addr)
++{
++	writel(addr & 0x7f, i2c->base + ZX_I2C_DEVADDR_L);
++	writel((addr >> 7) & 0x7, i2c->base + ZX_I2C_DEVADDR_H);
++}
++
++static int zx279133_i2c_wait(struct zx279133_i2c *i2c)
++{
++	unsigned long left;
++
++	left = wait_for_completion_timeout(&i2c->complete,
++					   msecs_to_jiffies(ZX_I2C_TIMEOUT_MS));
++	writel(ZX_I2C_CMD_MASTER | ZX_I2C_CMD_IRQ_MASK,
++	       i2c->base + ZX_I2C_CMD);
++	if (!left)
++		return -ETIMEDOUT;
++	return i2c->err;
++}
++
++static int zx279133_i2c_read_fifo(struct zx279133_i2c *i2c, u8 *buf, u16 len)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(50);
++	u16 offset = 0;
++
++	while (offset < len) {
++		u32 avail = (readl(i2c->base + ZX_I2C_RD_FIFO_STAT) >> 2) & 0x3f;
++		u16 take = min_t(u16, avail, len - offset);
++		u16 i;
++
++		for (i = 0; i < take; i++)
++			buf[offset++] = readb(i2c->base + ZX_I2C_DATA);
++
++		if (offset < len && time_after(jiffies, deadline))
++			return -ETIMEDOUT;
++	}
++	return 0;
++}
++
++static int zx279133_i2c_xfer_comb(struct zx279133_i2c *i2c,
++				  struct i2c_msg *wmsg, struct i2c_msg *rmsg)
++{
++	u32 cmd = ZX_I2C_CMD_MASTER | ZX_I2C_CMD_IRQ_MASK |
++		  ZX_I2C_CMD_COMB | ZX_I2C_CMD_START;
++	u16 i;
++	int ret;
++
++	if (wmsg->len == 0 || wmsg->len > ZX_I2C_FIFO_DEPTH ||
++	    rmsg->len == 0 || rmsg->len > ZX_I2C_FIFO_DEPTH)
++		return -EINVAL;
++
++	zx279133_i2c_reset_fifos(i2c);
++	reinit_completion(&i2c->complete);
++	i2c->err = 0;
++
++	zx279133_i2c_set_addr(i2c, wmsg->addr);
++	if (wmsg->addr > 0x7f)
++		cmd |= ZX_I2C_CMD_TEN_BIT;
++
++	writel((rmsg->len - 1) & 0x1f, i2c->base + ZX_I2C_RD_CTRL);
++	for (i = 0; i < wmsg->len; i++)
++		writeb(wmsg->buf[i], i2c->base + ZX_I2C_DATA);
++
++	writel(ZX_I2C_STAT_IRQ_CLEAR, i2c->base + ZX_I2C_STAT);
++	writel(cmd, i2c->base + ZX_I2C_CMD);
++
++	ret = zx279133_i2c_wait(i2c);
++	if (ret)
++		return ret;
++
++	return zx279133_i2c_read_fifo(i2c, rmsg->buf, rmsg->len);
++}
++
++static int zx279133_i2c_xfer_one(struct zx279133_i2c *i2c, struct i2c_msg *msg)
++{
++	u32 cmd = ZX_I2C_CMD_MASTER | ZX_I2C_CMD_IRQ_MASK | ZX_I2C_CMD_START;
++	u16 i;
++	int ret;
++
++	if (msg->len == 0 || msg->len > ZX_I2C_FIFO_DEPTH)
++		return -EINVAL;
++
++	zx279133_i2c_reset_fifos(i2c);
++	reinit_completion(&i2c->complete);
++	i2c->err = 0;
++
++	zx279133_i2c_set_addr(i2c, msg->addr);
++	if (msg->addr > 0x7f)
++		cmd |= ZX_I2C_CMD_TEN_BIT;
++
++	writel(ZX_I2C_STAT_IRQ_CLEAR, i2c->base + ZX_I2C_STAT);
++
++	if (msg->flags & I2C_M_RD) {
++		writel((msg->len - 1) & 0x1f, i2c->base + ZX_I2C_RD_CTRL);
++		writel(cmd | ZX_I2C_CMD_READ, i2c->base + ZX_I2C_CMD);
++		ret = zx279133_i2c_wait(i2c);
++		if (ret)
++			return ret;
++		return zx279133_i2c_read_fifo(i2c, msg->buf, msg->len);
++	}
++
++	for (i = 0; i < msg->len; i++)
++		writeb(msg->buf[i], i2c->base + ZX_I2C_DATA);
++	writel(cmd, i2c->base + ZX_I2C_CMD);
++	return zx279133_i2c_wait(i2c);
++}
++
++static int zx279133_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
++			     int num)
++{
++	struct zx279133_i2c *i2c = i2c_get_adapdata(adap);
++	int i = 0, ret;
++
++	while (i < num) {
++		if (i + 1 < num &&
++		    !(msgs[i].flags & I2C_M_RD) &&
++		    (msgs[i + 1].flags & I2C_M_RD) &&
++		    msgs[i].addr == msgs[i + 1].addr &&
++		    msgs[i].len <= ZX_I2C_FIFO_DEPTH &&
++		    msgs[i + 1].len <= ZX_I2C_FIFO_DEPTH) {
++			ret = zx279133_i2c_xfer_comb(i2c, &msgs[i], &msgs[i + 1]);
++			if (ret)
++				return ret;
++			i += 2;
++		} else {
++			ret = zx279133_i2c_xfer_one(i2c, &msgs[i]);
++			if (ret)
++				return ret;
++			i += 1;
++		}
++	}
++
++	return num;
++}
++
++static u32 zx279133_i2c_func(struct i2c_adapter *adap)
++{
++	return I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL;
++}
++
++static const struct i2c_algorithm zx279133_i2c_algo = {
++	.xfer = zx279133_i2c_xfer,
++	.functionality = zx279133_i2c_func,
++};
++
++static const struct i2c_adapter_quirks zx279133_i2c_quirks = {
++	.max_write_len = ZX_I2C_FIFO_DEPTH,
++	.max_read_len = ZX_I2C_FIFO_DEPTH,
++};
++
++static void zx279133_i2c_del_adapter(void *data)
++{
++	i2c_del_adapter(data);
++}
++
++static int zx279133_i2c_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct zx279133_i2c *i2c;
++	unsigned long clk_rate;
++	u32 div;
++	int irq, ret;
++
++	i2c = devm_kzalloc(dev, sizeof(*i2c), GFP_KERNEL);
++	if (!i2c)
++		return -ENOMEM;
++
++	i2c->dev = dev;
++	init_completion(&i2c->complete);
++
++	i2c->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(i2c->base))
++		return PTR_ERR(i2c->base);
++
++	i2c->pclk = devm_clk_get_optional_enabled(dev, "pclk");
++	if (IS_ERR(i2c->pclk))
++		return dev_err_probe(dev, PTR_ERR(i2c->pclk),
++				     "failed to get I2C pclk\n");
++
++	i2c->wclk = devm_clk_get_enabled(dev, "wclk");
++	if (IS_ERR(i2c->wclk))
++		return dev_err_probe(dev, PTR_ERR(i2c->wclk),
++				     "failed to get I2C wclk\n");
++
++	i2c->rst = devm_reset_control_get_optional_exclusive(dev, NULL);
++	if (IS_ERR(i2c->rst))
++		return dev_err_probe(dev, PTR_ERR(i2c->rst),
++				     "failed to get I2C reset\n");
++	if (i2c->rst) {
++		ret = reset_control_reset(i2c->rst);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to reset I2C\n");
++	}
++
++	if (of_property_read_u32(dev->of_node, "clock-frequency", &i2c->bus_freq))
++		i2c->bus_freq = I2C_MAX_STANDARD_MODE_FREQ;
++	if (!i2c->bus_freq)
++		i2c->bus_freq = I2C_MAX_STANDARD_MODE_FREQ;
++
++	clk_rate = clk_get_rate(i2c->wclk);
++	if (!clk_rate)
++		clk_rate = 25000000;
++
++	div = clk_rate / (4 * i2c->bus_freq);
++	div = div > 0 ? div - 1 : 0;
++	if (div > 0xff)
++		div = 0xff;
++
++	writel(ZX_I2C_CMD_MASTER | ZX_I2C_CMD_IRQ_MASK,
++	       i2c->base + ZX_I2C_CMD);
++	writel(div, i2c->base + ZX_I2C_CLK_DIV_FS);
++	writel(div, i2c->base + ZX_I2C_CLK_DIV_HS);
++	writel(0x1f, i2c->base + ZX_I2C_WR_CTRL);
++	writel(0x1f, i2c->base + ZX_I2C_RD_CTRL);
++	zx279133_i2c_reset_fifos(i2c);
++	writel(ZX_I2C_STAT_IRQ_CLEAR, i2c->base + ZX_I2C_STAT);
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	ret = devm_request_irq(dev, irq, zx279133_i2c_isr, 0,
++			       dev_name(dev), i2c);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request IRQ %d\n", irq);
++
++	i2c->adap.owner = THIS_MODULE;
++	i2c->adap.class = I2C_CLASS_HWMON;
++	i2c->adap.algo = &zx279133_i2c_algo;
++	i2c->adap.quirks = &zx279133_i2c_quirks;
++	i2c->adap.dev.parent = dev;
++	i2c->adap.dev.of_node = dev->of_node;
++	strscpy(i2c->adap.name, "zx279133-i2c", sizeof(i2c->adap.name));
++	i2c_set_adapdata(&i2c->adap, i2c);
++
++	ret = i2c_add_adapter(&i2c->adap);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to add I2C adapter\n");
++
++	ret = devm_add_action_or_reset(dev, zx279133_i2c_del_adapter, &i2c->adap);
++	if (ret)
++		return ret;
++
++	dev_info(dev, "ZX279133 I2C bus %d ready (%lu Hz / %u Hz, div=%u)\n",
++		 i2c->adap.nr, clk_rate, i2c->bus_freq, div);
++	return 0;
++}
++
++static const struct of_device_id zx279133_i2c_of_match[] = {
++	{ .compatible = "zte,zx279133-i2c" },
++	{ .compatible = "zte,zx296718-i2c" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, zx279133_i2c_of_match);
++
++static struct platform_driver zx279133_i2c_driver = {
++	.probe = zx279133_i2c_probe,
++	.driver = {
++		.name = "zx279133-i2c",
++		.of_match_table = zx279133_i2c_of_match,
++	},
++};
++module_platform_driver(zx279133_i2c_driver);
++
++MODULE_DESCRIPTION("ZTE ZX279133 I2C controller driver");
++MODULE_LICENSE("GPL");
+--- /dev/null
++++ b/drivers/net/phy/zx279133-bosa.c
+@@ -0,0 +1,393 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ZTE ZX279133 BOSA optical transceiver frontend driver (GN28L95/96/97, UX336x,
++ * generic SFF-8472 A0h/A2h).
++ *
++ * Identifies the optical frontend IC, enforces TX laser disabled by default for
++ * fiber-free eye safety, reports real hardware mode capabilities honestly, and
++ * publishes live DDM telemetry via hwmon and zx279133_bosa_get_diag().
++ */
++
++#include <linux/ctype.h>
++#include <linux/hwmon.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/string.h>
++#include <linux/zx279133-bosa.h>
++
++#define BOSA_A0_ADDR		0x50
++#define BOSA_A0_PN_OFFSET	0x28
++#define BOSA_A0_PN_LEN		16
++
++#define BOSA_A2_TEMP		0x60
++#define BOSA_A2_VCC		0x62
++#define BOSA_A2_BIAS		0x64
++#define BOSA_A2_TX_PWR		0x66
++#define BOSA_A2_RX_PWR		0x68
++#define BOSA_A2_STATUS_CTRL	0x6e
++#define BOSA_A2_PAGE_SELECT	0x7f
++
++#define BOSA_CTRL_TX_DIS_STATE	BIT(7)
++#define BOSA_CTRL_SOFT_TX_DIS	BIT(6)
++#define BOSA_CTRL_RX_LOS	BIT(1)
++
++#define GN28L95_ID_PAGE		0xff
++#define GN28L95_ID_REG		0x80
++#define GN28L95_ID_VAL		0xa1
++
++struct zx279133_bosa {
++	struct i2c_client *a2;
++	struct i2c_client *a0;
++	struct mutex lock;
++	char chip_name[32];
++	char part_number[20];
++	u8 chip_id;
++	u32 supported_modes;
++};
++
++static DEFINE_MUTEX(zx_bosa_global_lock);
++static struct zx279133_bosa *zx_active_bosa;
++
++static int zx_bosa_read_block(struct i2c_client *client, u8 reg, u8 *buf,
++			      size_t len)
++{
++	struct i2c_msg msgs[2] = {
++		{
++			.addr = client->addr,
++			.flags = 0,
++			.len = 1,
++			.buf = &reg,
++		},
++		{
++			.addr = client->addr,
++			.flags = I2C_M_RD,
++			.len = len,
++			.buf = buf,
++		},
++	};
++	int ret;
++
++	ret = i2c_transfer(client->adapter, msgs, 2);
++	if (ret < 0)
++		return ret;
++	return ret == 2 ? 0 : -EIO;
++}
++
++static int zx_bosa_write_byte(struct i2c_client *client, u8 reg, u8 val)
++{
++	u8 buf[2] = { reg, val };
++	struct i2c_msg msg = {
++		.addr = client->addr,
++		.flags = 0,
++		.len = 2,
++		.buf = buf,
++	};
++	int ret;
++
++	ret = i2c_transfer(client->adapter, &msg, 1);
++	if (ret < 0)
++		return ret;
++	return ret == 1 ? 0 : -EIO;
++}
++
++static void zx_bosa_read_pn(struct zx279133_bosa *bosa)
++{
++	u8 raw[BOSA_A0_PN_LEN];
++	size_t i, out = 0;
++
++	bosa->part_number[0] = '\0';
++	if (!bosa->a0)
++		return;
++
++	if (zx_bosa_read_block(bosa->a0, BOSA_A0_PN_OFFSET, raw, sizeof(raw)))
++		return;
++
++	for (i = 0; i < sizeof(raw) && out + 1 < sizeof(bosa->part_number); i++) {
++		if (raw[i] == 0x00 || raw[i] == 0xff)
++			break;
++		if (isprint(raw[i]))
++			bosa->part_number[out++] = (char)raw[i];
++	}
++	while (out > 0 && bosa->part_number[out - 1] == ' ')
++		out--;
++	bosa->part_number[out] = '\0';
++}
++
++static void zx_bosa_identify(struct zx279133_bosa *bosa)
++{
++	u8 id = 0;
++
++	/* Read GN28L95 page 0xff reg 0x80 and always restore page 0x00. */
++	if (!zx_bosa_write_byte(bosa->a2, BOSA_A2_PAGE_SELECT, GN28L95_ID_PAGE)) {
++		if (!zx_bosa_read_block(bosa->a2, GN28L95_ID_REG, &id, 1))
++			bosa->chip_id = id;
++		zx_bosa_write_byte(bosa->a2, BOSA_A2_PAGE_SELECT, 0x00);
++	}
++
++	zx_bosa_read_pn(bosa);
++
++	if (bosa->chip_id == GN28L95_ID_VAL ||
++	    strstr(bosa->part_number, "GN28L95")) {
++		strscpy(bosa->chip_name, "GN28L95", sizeof(bosa->chip_name));
++		bosa->supported_modes = ZX279133_BOSA_CAP_XGPON |
++					ZX279133_BOSA_CAP_10GEPON_ASYM;
++	} else if (strstr(bosa->part_number, "GN28L96")) {
++		strscpy(bosa->chip_name, "GN28L96", sizeof(bosa->chip_name));
++		bosa->supported_modes = ZX279133_BOSA_CAP_XGPON |
++					ZX279133_BOSA_CAP_10GEPON_ASYM;
++	} else if (strstr(bosa->part_number, "GN28L97") ||
++		   strstr(bosa->part_number, "UX336")) {
++		strscpy(bosa->chip_name,
++			bosa->part_number[0] ? bosa->part_number : "UX336x",
++			sizeof(bosa->chip_name));
++		bosa->supported_modes = ZX279133_BOSA_CAP_XGPON |
++					ZX279133_BOSA_CAP_XGSPON |
++					ZX279133_BOSA_CAP_10GEPON_ASYM |
++					ZX279133_BOSA_CAP_10GEPON_SYM;
++	} else {
++		strscpy(bosa->chip_name,
++			bosa->part_number[0] ? bosa->part_number : "SFF-8472",
++			sizeof(bosa->chip_name));
++		bosa->supported_modes = 0;
++	}
++}
++
++static int zx_bosa_read_ddm_locked(struct zx279133_bosa *bosa,
++				   struct zx279133_bosa_diag *out)
++{
++	u8 ddm[10];
++	u8 ctrl = 0;
++	s16 raw_temp;
++	u16 raw_vcc, raw_bias, raw_tx, raw_rx;
++	int ret;
++
++	ret = zx_bosa_read_block(bosa->a2, BOSA_A2_TEMP, ddm, sizeof(ddm));
++	if (ret)
++		return ret;
++	ret = zx_bosa_read_block(bosa->a2, BOSA_A2_STATUS_CTRL, &ctrl, 1);
++	if (ret)
++		return ret;
++
++	raw_temp = (s16)(((u16)ddm[0] << 8) | ddm[1]);
++	raw_vcc = ((u16)ddm[2] << 8) | ddm[3];
++	raw_bias = ((u16)ddm[4] << 8) | ddm[5];
++	raw_tx = ((u16)ddm[6] << 8) | ddm[7];
++	raw_rx = ((u16)ddm[8] << 8) | ddm[9];
++
++	out->present = true;
++	strscpy(out->chip_name, bosa->chip_name, sizeof(out->chip_name));
++	strscpy(out->part_number, bosa->part_number, sizeof(out->part_number));
++	out->chip_id = bosa->chip_id;
++	out->supported_modes = bosa->supported_modes;
++	out->temp_mc = ((s32)raw_temp * 1000) / 256;
++	out->vcc_mv = raw_vcc / 10;
++	out->bias_ua = (u32)raw_bias * 2;
++	out->tx_power_01uw = raw_tx;
++	out->rx_power_01uw = raw_rx;
++	out->tx_disabled = !!(ctrl & (BOSA_CTRL_TX_DIS_STATE | BOSA_CTRL_SOFT_TX_DIS));
++	out->rx_los = !!(ctrl & BOSA_CTRL_RX_LOS);
++	return 0;
++}
++
++u32 zx279133_bosa_get_caps(void)
++{
++	u32 caps = 0;
++
++	mutex_lock(&zx_bosa_global_lock);
++	if (zx_active_bosa)
++		caps = zx_active_bosa->supported_modes;
++	mutex_unlock(&zx_bosa_global_lock);
++	return caps;
++}
++EXPORT_SYMBOL_GPL(zx279133_bosa_get_caps);
++
++int zx279133_bosa_get_diag(struct zx279133_bosa_diag *out)
++{
++	struct zx279133_bosa *bosa;
++	int ret = -ENODEV;
++
++	if (!out)
++		return -EINVAL;
++	memset(out, 0, sizeof(*out));
++
++	mutex_lock(&zx_bosa_global_lock);
++	bosa = zx_active_bosa;
++	if (bosa) {
++		mutex_lock(&bosa->lock);
++		ret = zx_bosa_read_ddm_locked(bosa, out);
++		mutex_unlock(&bosa->lock);
++	}
++	mutex_unlock(&zx_bosa_global_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zx279133_bosa_get_diag);
++
++#if IS_REACHABLE(CONFIG_HWMON)
++static umode_t zx_bosa_hwmon_is_visible(const void *data,
++					enum hwmon_sensor_types type,
++					u32 attr, int channel)
++{
++	switch (type) {
++	case hwmon_temp:
++		return attr == hwmon_temp_input ? 0444 : 0;
++	case hwmon_in:
++		return attr == hwmon_in_input ? 0444 : 0;
++	case hwmon_curr:
++		return attr == hwmon_curr_input ? 0444 : 0;
++	case hwmon_power:
++		return attr == hwmon_power_input ? 0444 : 0;
++	default:
++		return 0;
++	}
++}
++
++static int zx_bosa_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
++			      u32 attr, int channel, long *val)
++{
++	struct zx279133_bosa *bosa = dev_get_drvdata(dev);
++	struct zx279133_bosa_diag diag;
++	int ret;
++
++	mutex_lock(&bosa->lock);
++	ret = zx_bosa_read_ddm_locked(bosa, &diag);
++	mutex_unlock(&bosa->lock);
++	if (ret)
++		return ret;
++
++	switch (type) {
++	case hwmon_temp:
++		*val = diag.temp_mc;
++		return 0;
++	case hwmon_in:
++		*val = diag.vcc_mv;
++		return 0;
++	case hwmon_curr:
++		*val = diag.bias_ua / 1000;
++		return 0;
++	case hwmon_power:
++		*val = (channel == 0 ? diag.tx_power_01uw : diag.rx_power_01uw) / 10;
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static const struct hwmon_channel_info * const zx_bosa_hwmon_info[] = {
++	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
++	HWMON_CHANNEL_INFO(in, HWMON_I_INPUT),
++	HWMON_CHANNEL_INFO(curr, HWMON_C_INPUT),
++	HWMON_CHANNEL_INFO(power, HWMON_P_INPUT, HWMON_P_INPUT),
++	NULL
++};
++
++static const struct hwmon_ops zx_bosa_hwmon_ops = {
++	.is_visible = zx_bosa_hwmon_is_visible,
++	.read = zx_bosa_hwmon_read,
++};
++
++static const struct hwmon_chip_info zx_bosa_chip_info = {
++	.ops = &zx_bosa_hwmon_ops,
++	.info = zx_bosa_hwmon_info,
++};
++#endif
++
++static void zx279133_bosa_unregister(void *data)
++{
++	struct zx279133_bosa *bosa = data;
++
++	mutex_lock(&zx_bosa_global_lock);
++	if (zx_active_bosa == bosa)
++		zx_active_bosa = NULL;
++	mutex_unlock(&zx_bosa_global_lock);
++}
++
++static int zx279133_bosa_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct zx279133_bosa *bosa;
++	struct zx279133_bosa_diag diag;
++	u8 ctrl = 0;
++	int ret;
++
++	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
++		return -EOPNOTSUPP;
++
++	ret = zx_bosa_read_block(client, BOSA_A2_STATUS_CTRL, &ctrl, 1);
++	if (ret) {
++		dev_info(dev, "no optical BOSA responding at 0x%02x (%d)\n",
++			 client->addr, ret);
++		return -ENODEV;
++	}
++
++	bosa = devm_kzalloc(dev, sizeof(*bosa), GFP_KERNEL);
++	if (!bosa)
++		return -ENOMEM;
++
++	bosa->a2 = client;
++	mutex_init(&bosa->lock);
++	i2c_set_clientdata(client, bosa);
++
++	bosa->a0 = devm_i2c_new_dummy_device(dev, client->adapter, BOSA_A0_ADDR);
++	if (IS_ERR(bosa->a0))
++		bosa->a0 = NULL;
++
++	/* Eye safety: keep TX laser disabled by default without active fiber. */
++	if (!(ctrl & BOSA_CTRL_SOFT_TX_DIS))
++		zx_bosa_write_byte(client, BOSA_A2_STATUS_CTRL,
++				   ctrl | BOSA_CTRL_SOFT_TX_DIS);
++
++	zx_bosa_identify(bosa);
++
++	mutex_lock(&zx_bosa_global_lock);
++	zx_active_bosa = bosa;
++	mutex_unlock(&zx_bosa_global_lock);
++
++	ret = devm_add_action_or_reset(dev, zx279133_bosa_unregister, bosa);
++	if (ret)
++		return ret;
++
++#if IS_REACHABLE(CONFIG_HWMON)
++	devm_hwmon_device_register_with_info(dev, "zx279133_bosa", bosa,
++					     &zx_bosa_chip_info, NULL);
++#endif
++
++	memset(&diag, 0, sizeof(diag));
++	if (!zx_bosa_read_ddm_locked(bosa, &diag))
++		dev_info(dev,
++			 "BOSA %s (PN='%s' id=0x%02x caps=0x%02x) temp=%d mC vcc=%u mV tx_dis=%u rx_los=%u\n",
++			 bosa->chip_name, bosa->part_number, bosa->chip_id,
++			 bosa->supported_modes, diag.temp_mc, diag.vcc_mv,
++			 diag.tx_disabled, diag.rx_los);
++	else
++		dev_info(dev, "BOSA %s (PN='%s' id=0x%02x caps=0x%02x) ready\n",
++			 bosa->chip_name, bosa->part_number, bosa->chip_id,
++			 bosa->supported_modes);
++	return 0;
++}
++
++static const struct i2c_device_id zx279133_bosa_id[] = {
++	{ "zx279133-bosa" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, zx279133_bosa_id);
++
++static const struct of_device_id zx279133_bosa_of_match[] = {
++	{ .compatible = "zte,zx279133-bosa" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, zx279133_bosa_of_match);
++
++static struct i2c_driver zx279133_bosa_driver = {
++	.driver = {
++		.name = "zx279133-bosa",
++		.of_match_table = zx279133_bosa_of_match,
++	},
++	.probe = zx279133_bosa_probe,
++	.id_table = zx279133_bosa_id,
++};
++module_i2c_driver(zx279133_bosa_driver);
++
++MODULE_DESCRIPTION("ZTE ZX279133 optical BOSA frontend driver");
++MODULE_LICENSE("GPL");

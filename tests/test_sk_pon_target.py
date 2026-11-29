@@ -21,17 +21,28 @@ def run(root, qemu):
 
         valid = """config pon 'pon'
     option enabled '1'
-    option mode 'xgpon'
+    option pon_mode 'xgpon'
+    option oam_mode 'auto'
+    option ctc_version '30'
     option serial_number 'TEST01020304'
+    option mac_address 'd0:45:8d:84:09:00'
+    option gpon_password '1234567890'
     option registration_id_format 'text'
     option registration_id 'fixture-registration'
     option equipment_id 'SK-D840N'
     option omci_psk '000102030405060708090a0b0c0d0e0f'
 """
         check(valid, 0)
+        for mode in ('auto', 'gpon', 'xgpon', 'xgspon', 'epon', '10gepon_asym', '10gepon_sym'):
+            check(valid.replace("option pon_mode 'xgpon'", f"option pon_mode '{mode}'"), 0)
         for before, after in [
             ('TEST01020304', '5445535401020304'),
             ("option enabled '1'", "option enabled '0'"),
+            ("option oam_mode 'auto'", "option oam_mode 'ctc'"),
+            ("option oam_mode 'auto'", "option oam_mode 'ieee'"),
+            ("option oam_mode 'auto'", "option oam_mode 'off'"),
+            ("option ctc_version '30'", "option ctc_version '21'"),
+            ("option gpon_password '1234567890'", "option gpon_password '0102030405060708090a'"),
             ("option registration_id 'fixture-registration'", "option registration_id ''"),
             ("option equipment_id 'SK-D840N'", "option equipment_id '设备'"),
         ]:
@@ -40,7 +51,10 @@ def run(root, qemu):
             ('TEST01020304', 'TEST0102030x'),
             ("config pon 'pon'", "config wrong 'pon'"),
             ("option enabled '1'", "option enabled '2'"),
-            ("option mode 'xgpon'", "option mode 'epon'"),
+            ("option pon_mode 'xgpon'", "option pon_mode 'invalid_pon'"),
+            ("option oam_mode 'auto'", "option oam_mode 'bogus'"),
+            ("option ctc_version '30'", "option ctc_version '99'"),
+            ("option gpon_password '1234567890'", "option gpon_password '12345678901'"),
             ("option registration_id_format 'text'", "option registration_id_format 'hex'"),
             ('fixture-registration', 'x' * 37),
             ("option equipment_id 'SK-D840N'", "option equipment_id '设备设备设备设备'"),
@@ -48,7 +62,14 @@ def run(root, qemu):
         ]:
             check(valid.replace(before, after), 1)
         assert not (directory / 'zxpond-status.json').exists()
-    print('PASS: shipped AArch64 daemon, musl/libuci and Rust initialization, UTF-8 byte limits and invalid credentials')
+
+        # Run full offline C/Rust FFI self-test under QEMU AArch64/musl
+        selftest = subprocess.run([qemu, '-L', str(root), str(root / 'usr/sbin/zxpond'), '--self-test'],
+                                  cwd=tmp, env={**os.environ, 'QEMU_LD_PREFIX': str(root)},
+                                  capture_output=True, text=True, timeout=20)
+        assert selftest.returncode == 0, (selftest.returncode, selftest.stdout, selftest.stderr)
+        assert 'PASS:' in selftest.stdout, selftest.stdout
+    print('PASS: shipped AArch64 daemon, all 6 PON modes + auto, OMCI + IEEE/CTC OAM self-test, musl/libuci validation')
 
 
 if __name__ == '__main__':

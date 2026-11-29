@@ -34,16 +34,28 @@ function diagnostics(data) {
 	// A second allowlist protects exports even if future RPC methods grow fields.
 	if (!data) return '状态不可用';
 	var platform = data.platform || {}, capabilities = data.capabilities || {}, acceleration = data.acceleration || {}, transport = data.transport;
+	var pon = data.pon || {}, opt = pon.optical, serdes = data.serdes, oam = data.oam;
 	return JSON.stringify({schema: data.schema, queried_at: data.queried_at, platform: {model: platform.model, soc: platform.soc},
 		capabilities: {identity_configuration: capabilities.identity_configuration, generic_omci: capabilities.generic_omci,
+			oam_engine: capabilities.oam_engine, all_pon_modes: capabilities.all_pon_modes,
 			pon_transport: capabilities.pon_transport, hardware_offload_control: capabilities.hardware_offload_control,
 			cpu_frequency_control: capabilities.cpu_frequency_control}, service: data.service && {
 			live: data.service.live, enabled: data.service.enabled, configuration_valid: data.service.configuration_valid,
 			identity_configured: data.service.identity_configured, engine_ready: data.service.engine_ready,
+			omci_engine_ready: data.service.omci_engine_ready, oam_engine_ready: data.service.oam_engine_ready,
+			pon_mode: data.service.pon_mode, active_mode: data.service.active_mode, mode_error: data.service.mode_error,
 			transport_ready: data.service.transport_ready, error: data.service.error, kernel_identity_error: data.service.kernel_identity_error
 		}, transport: transport && {implemented: transport.implemented, channel_ready: transport.channel_ready,
 			rx_ready: transport.rx_ready, mic_ready: transport.mic_ready, submitted: transport.submitted, completed: transport.completed, error: transport.error},
-		pon: {software_state: data.pon && data.pon.software_state, transport_ready: false},
+		oam: oam && {engine_ready: oam.engine_ready, operator: oam.operator, discovery: oam.discovery,
+			ctc_version: oam.ctc_version, auth: oam.auth, rx_frames: oam.rx_frames, tx_frames: oam.tx_frames},
+		serdes: serdes && {profile: serdes.profile, mode: serdes.mode, pll_lock: serdes.pll_lock,
+			cdr_lock: serdes.cdr_lock, rx_los: serdes.rx_los, diff_words: serdes.diff_words},
+		pon: {software_state: pon.software_state, configured_mode: pon.configured_mode, active_mode: pon.active_mode,
+			chip_supported_modes: pon.chip_supported_modes, bosa_supported_modes: pon.bosa_supported_modes,
+			mode_compatible: pon.mode_compatible, transport_ready: false,
+			optical: opt && {chip: opt.chip, part_number: opt.part_number, temp_mc: opt.temp_mc, vcc_mv: opt.vcc_mv,
+				bias_ua: opt.bias_ua, tx_01uw: opt.tx_01uw, rx_01uw: opt.rx_01uw, tx_disabled: opt.tx_disabled, rx_los: opt.rx_los}},
 		acceleration: {firewall4: acceleration.firewall4, hardware_verified: acceleration.hardware_verified, flows: acceleration.flows}, ports: (data.ports || []).map(function(p) {
 			return {name: p.name, carrier: p.carrier, speed_mbps: p.speed_mbps, rx_packets: p.rx_packets, tx_packets: p.tx_packets, rx_errors: p.rx_errors, rx_dropped: p.rx_dropped};
 		})}, null, 2);

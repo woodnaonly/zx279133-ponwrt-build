@@ -4,7 +4,7 @@ set -eu
 TREE=${1:?OpenWrt directory}
 TREE=$(cd "$TREE" && pwd)
 ARGON="$TREE/feeds/luci-theme-argon"
-PIN=539e3e1db56b2348c3655615540e45638b797c73
+PIN=1917d2f0c02d084bf1311310d0fe55f1803ae121
 mkdir -p "$TREE/feeds"
 if [ ! -d "$ARGON/.git" ]; then git init "$ARGON"; fi
 git -C "$ARGON" diff --quiet

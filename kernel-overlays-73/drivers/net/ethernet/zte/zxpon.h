@@ -16,7 +16,15 @@
 #define ZXPON_A_OMCC		6
 #define ZXPON_A_KEY		7
 #define ZXPON_A_OMCI_FRAME	8
-#define ZXPON_A_MAX		9
+#define ZXPON_A_MODE		9
+#define ZXPON_A_ACTIVE_MODE	10
+#define ZXPON_A_CHIP_CAPS	11
+#define ZXPON_A_BOSA_CAPS	12
+#define ZXPON_A_OAM_FRAME	13
+#define ZXPON_A_OMCI_EXT_FRAME	14
+#define ZXPON_A_GPON_PWD	15
+#define ZXPON_A_ONU_MAC		16
+#define ZXPON_A_MAX		17
 
 #define ZXPON_CMD_GET_STATE	1
 #define ZXPON_CMD_SET_IDENTITY	2
@@ -24,11 +32,64 @@
 #define ZXPON_CMD_ADD_GEM	4
 #define ZXPON_CMD_MAP_GEM	5
 #define ZXPON_CMD_SET_KEY	6
-#define ZXPON_CMD_OMCI_TX		7
-#define ZXPON_CMD_MAX		8
+#define ZXPON_CMD_OMCI_TX	7
+#define ZXPON_CMD_SET_MODE	8
+#define ZXPON_CMD_GET_CAPS	9
+#define ZXPON_CMD_OAM_TX	10
+#define ZXPON_CMD_MAX		11
+
+/* Multi-protocol PON physical/link modes supported by ZX279133 silicon. */
+enum zxpon_mode {
+	ZXPON_MODE_AUTO = 0,
+	ZXPON_MODE_GPON = 1,
+	ZXPON_MODE_XGPON = 2,
+	ZXPON_MODE_XGSPON = 3,
+	ZXPON_MODE_EPON = 4,
+	ZXPON_MODE_10GEPON_ASYM = 5,
+	ZXPON_MODE_10GEPON_SYM = 6,
+	ZXPON_MODE_MAX = 7
+};
+
+#define ZXPON_CAP_GPON		(1U << ZXPON_MODE_GPON)
+#define ZXPON_CAP_XGPON		(1U << ZXPON_MODE_XGPON)
+#define ZXPON_CAP_XGSPON	(1U << ZXPON_MODE_XGSPON)
+#define ZXPON_CAP_EPON		(1U << ZXPON_MODE_EPON)
+#define ZXPON_CAP_10GEPON_ASYM	(1U << ZXPON_MODE_10GEPON_ASYM)
+#define ZXPON_CAP_10GEPON_SYM	(1U << ZXPON_MODE_10GEPON_SYM)
+#define ZXPON_CAP_ALL_CHIP	(ZXPON_CAP_GPON | ZXPON_CAP_XGPON | \
+				 ZXPON_CAP_XGSPON | ZXPON_CAP_EPON | \
+				 ZXPON_CAP_10GEPON_ASYM | ZXPON_CAP_10GEPON_SYM)
+
+static inline const char *zxpon_mode_name(enum zxpon_mode mode)
+{
+	switch (mode) {
+	case ZXPON_MODE_AUTO:		return "auto";
+	case ZXPON_MODE_GPON:		return "gpon";
+	case ZXPON_MODE_XGPON:		return "xgpon";
+	case ZXPON_MODE_XGSPON:		return "xgspon";
+	case ZXPON_MODE_EPON:		return "epon";
+	case ZXPON_MODE_10GEPON_ASYM:	return "10gepon_asym";
+	case ZXPON_MODE_10GEPON_SYM:	return "10gepon_sym";
+	default:			return "unknown";
+	}
+}
+
+static inline int zxpon_mode_is_ieee(enum zxpon_mode mode)
+{
+	return mode == ZXPON_MODE_EPON ||
+	       mode == ZXPON_MODE_10GEPON_ASYM ||
+	       mode == ZXPON_MODE_10GEPON_SYM;
+}
+
+static inline int zxpon_mode_is_itu(enum zxpon_mode mode)
+{
+	return mode == ZXPON_MODE_GPON ||
+	       mode == ZXPON_MODE_XGPON ||
+	       mode == ZXPON_MODE_XGSPON;
+}
 
 /* XG-PON activation (G.987.3) and the small G.988 MIB this ONU answers.
- * The SerDes image and the PON MAC registers are not programmed here.
+ * Hardware PON MAC registers (0x17000000) are not programmed here yet.
  */
 
 enum zxpon_state {
@@ -56,8 +117,14 @@ enum zxpon_state {
 
 #define ZXPON_PLOAM_LEN			48
 #define ZXPON_OMCI_LEN			48
+#define ZXPON_OMCI_EXT_MIN_LEN		14
+#define ZXPON_OMCI_EXT_MAX_LEN		1980
+#define ZXPON_OAM_MIN_LEN		60
+#define ZXPON_OAM_MAX_LEN		1518
 #define ZXPON_SN_LEN			8
 #define ZXPON_REGID_LEN			36
+#define ZXPON_GPON_PWD_LEN		10
+#define ZXPON_MAC_LEN			6
 #define ZXPON_KEY_LEN			16
 #define ZXPON_BCAST_ONUID		0x03ff
 #define ZXPON_ALLOC_F_OMCC		0x01

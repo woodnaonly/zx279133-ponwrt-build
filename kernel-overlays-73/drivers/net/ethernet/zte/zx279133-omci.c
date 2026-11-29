@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Raw baseline XG-PON OMCI submission through the dedicated IDM queue 0.
+/* Raw baseline and extended OMCI submission through the dedicated IDM queue 0.
  * The optical MAC activation, OMCC provisioning and integrity key lifecycle
  * are separate prerequisites, not inferred from an Ethernet carrier bit.
  */
 #include <linux/iopoll.h>
 #include "zx279133.h"
 #include "zx279133-omci-wire.h"
+#include "zxpon.h"
+
+#define ZX279133_OMCI_BUF_SIZE	2048
 
 void zx279133_omci_reclaim(struct zx279133_eth *eth)
 {
@@ -42,7 +45,8 @@ int zx279133_omci_send(struct zx279133_eth *eth, u16 gem,
 	u32 done;
 	int result;
 
-	if (length != 48 || gem >= 0xfffe)
+	if (length < ZXPON_OMCI_EXT_MIN_LEN ||
+	    length > ZXPON_OMCI_EXT_MAX_LEN || gem >= 0xfffe)
 		return -EINVAL;
 	mutex_lock(&eth->datapath_lock);
 	if (!eth->tx_prepared || eth->tx_stopping) {
@@ -55,8 +59,10 @@ int zx279133_omci_send(struct zx279133_eth *eth, u16 gem,
 		goto out;
 	}
 	if (!eth->omci_buffer) {
-		eth->omci_buffer = dmam_alloc_coherent(eth->dev, 48,
-						      &eth->omci_dma, GFP_KERNEL);
+		eth->omci_buffer = dmam_alloc_coherent(eth->dev,
+						       ZX279133_OMCI_BUF_SIZE,
+						       &eth->omci_dma,
+						       GFP_KERNEL);
 		if (!eth->omci_buffer) {
 			result = -ENOMEM;
 			goto out;
@@ -70,14 +76,14 @@ int zx279133_omci_send(struct zx279133_eth *eth, u16 gem,
 		result = -ERANGE;
 		goto out;
 	}
-	memcpy(eth->omci_buffer, frame, 48);
+	memcpy(eth->omci_buffer, frame, length);
 	/* The reserved first ring is already covered by tx_descs' coherent DMA
 	 * allocation. Do not pad to ETH_ZLEN or use LAN/PON data metadata.
 	 */
 	descriptor = eth->tx_descs + eth->omci_producer;
 	memset(descriptor, 0, sizeof(*descriptor));
 	descriptor->address = cpu_to_le32(lower_32_bits(eth->omci_dma));
-	descriptor->length_flags = cpu_to_le32(zx279133_omci_length_word(48));
+	descriptor->length_flags = cpu_to_le32(zx279133_omci_length_word(length));
 	descriptor->metadata[0] = cpu_to_le32(zx279133_omci_control_word());
 	descriptor->metadata[4] = cpu_to_le32(zx279133_omci_gem_word(gem));
 	eth->omci_pending = true;

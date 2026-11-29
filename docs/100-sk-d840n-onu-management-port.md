@@ -31,7 +31,7 @@ pages read SK-D840N interfaces rather than Realtek addresses. Internet/IPTV
 forms edit existing WAN/bridge sections only. There is no mode switch, port
 renumbering, bridge creation or frequency-control driver.
 
-Argon is pinned to `539e3e1db56b2348c3655615540e45638b797c73`. This revision
+Argon is pinned to `1917d2f0c02d084bf1311310d0fe55f1803ae121` (v3.2.0). This revision
 integrates its config app, so the build removes only the managed old LuCI feed
 symlinks and scans the theme's upstream compatibility recipe instead. The
 first-boot marker preserves later user theme choices.

@@ -79,7 +79,33 @@ def run_tests(ucode):
         assert cpu["temperature_mC"] == -5000 and cpu["cpu"]["frequency_control"] is False
         write("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq", "900000\n")
         assert call("luci.skd840n-system")["cpu"]["current_khz"] == 900000
-        print("PASS: real ucode RPCs, missing nodes, PID reuse/zombie/stale state, null values, temperature, no credentials")
+
+        # Multi-protocol PON mode, caps, SerDes, BOSA optical telemetry, and OAM status
+        write("/sys/class/net/eth0/pon_mode", "configured=10gepon_asym active=10gepon_asym family=ieee\n")
+        write("/sys/class/net/eth0/pon_caps", "chip=0x7e bosa=0x24 compatible=1\n")
+        write("/sys/class/net/eth0/pon_serdes", "profile=10gepon_asym mode=5 pll_lock=1 cdr_lock=0 rx_los=1 pll_reg=0x00000001 rx_reg=0x00000001 diff=0\n")
+        write("/sys/class/net/eth0/pon_bosa", "present=1 chip=GN28L95 pn=GN28L95 id=0xa1 caps=0x24 temp_mc=41250 vcc_mv=3310 bias_ua=0 tx_01uw=0 rx_01uw=0 tx_disable=1 rx_los=1\n")
+        write("/sys/class/net/eth0/oam_transport", "implemented=1 ready=0 rx_ready=0 submitted=0 completed=0 error=-67\n")
+        write("/var/run/zxpond-status.json", json.dumps({
+            **marker,
+            "pon_mode": "10gepon_asym", "active_mode": "10gepon_asym",
+            "omci_engine_ready": False, "oam_engine_ready": True,
+            "oam_operator": "ctc", "oam_discovery": "passive-wait", "oam_ctc_version": 48,
+            "oam_auth": "not-requested", "oam_rx_frames": 0, "oam_tx_frames": 0,
+        }))
+        write("/proc/123/stat", "123 (zxpond) S " + " ".join(["0"] * 18 + ["12345"]))
+        proto = call("luci.skd840n-pon")
+        assert proto["pon"]["configured_mode"] == "10gepon_asym"
+        assert proto["pon"]["chip_supported_modes"] == ["gpon", "xgpon", "xgspon", "epon", "10gepon_asym", "10gepon_sym"]
+        assert proto["pon"]["bosa_supported_modes"] == ["xgpon", "10gepon_asym"]
+        assert proto["pon"]["mode_compatible"] is True
+        assert proto["pon"]["optical"]["chip"] == "GN28L95"
+        assert proto["pon"]["optical"]["tx_disabled"] is True
+        assert proto["serdes"]["pll_lock"] is True and proto["serdes"]["diff_words"] == 0
+        assert proto["oam"]["engine_ready"] is True and proto["oam"]["operator"] == "ctc"
+        assert proto["oam"]["transport"]["implemented"] is True and proto["oam"]["transport"]["channel_ready"] is False
+        assert "SECRET" not in json.dumps(proto)
+        print("PASS: real ucode RPCs, all-protocol PON/BOSA/SerDes/OAM fields, missing nodes, PID reuse/zombie/stale state, null values, temperature, no credentials")
 
 
 if __name__ == "__main__":

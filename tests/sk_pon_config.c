@@ -115,6 +115,25 @@ int main(void)
 		fclose(vectors);
 	}
 
-	puts("PASS: exact SN/REGID bytes, validation, safe one-time migration, permissions, no shell/symlink following");
+	/* All 6 PON modes + auto and GPON 10-byte password validation. */
+	{
+		uint8_t mode = 99;
+		uint8_t gpwd[10];
+		assert(!zx_pon_mode("auto", &mode) && mode == 0);
+		assert(!zx_pon_mode("gpon", &mode) && mode == 1);
+		assert(!zx_pon_mode("xgpon", &mode) && mode == 2);
+		assert(!zx_pon_mode("xgspon", &mode) && mode == 3);
+		assert(!zx_pon_mode("epon", &mode) && mode == 4);
+		assert(!zx_pon_mode("10gepon_asym", &mode) && mode == 5);
+		assert(!zx_pon_mode("10gepon_sym", &mode) && mode == 6);
+		assert(!zx_pon_mode(NULL, &mode) && mode == 2);
+		assert(zx_pon_mode("bogus", &mode) == -EINVAL);
+		assert(!zx_gpon_password("", gpwd));
+		assert(!zx_gpon_password("1234567890", gpwd) && !memcmp(gpwd, "1234567890", 10));
+		assert(!zx_gpon_password("0102030405060708090a", gpwd) && gpwd[0] == 1 && gpwd[9] == 10);
+		assert(zx_gpon_password("12345678901", gpwd) == -EINVAL);
+	}
+
+	puts("PASS: exact SN/REGID bytes, all 6 PON modes, GPON password, validation, safe one-time migration, permissions, no shell/symlink following");
 	return 0;
 }

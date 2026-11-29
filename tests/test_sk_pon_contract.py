@@ -63,7 +63,7 @@ for relative in ("luci-app-sk-d840n-pon/Makefile", "libs/libzxpon-omci/Makefile"
     assert re.search(r"call (Build/DefaultTargets|BuildPackage|KernelPackage)", recipe.read_text(encoding="utf-8")), recipe
 for package in ("firewall4", "luci-app-sk-d840n-pon", "luci-theme-argon"):
     assert "CONFIG_PACKAGE_" + package + "=y" in configure
-assert "539e3e1db56b2348c3655615540e45638b797c73" in (ROOT / "scripts/prepare-sk-d840n-ui.sh").read_text(encoding="utf-8")
+assert "1917d2f0c02d084bf1311310d0fe55f1803ae121" in (ROOT / "scripts/prepare-sk-d840n-ui.sh").read_text(encoding="utf-8")
 # The OMCI engine is built by cargo, and the 7.3 line is the one that
 # builds the images: the retired 6.18 line has no toolchain step left.
 assert "1.96.1" in (ROOT / ".github/workflows/build-sk-d840n-73.yml").read_text(encoding="utf-8")

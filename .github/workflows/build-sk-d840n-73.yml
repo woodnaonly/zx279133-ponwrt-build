@@ -317,6 +317,7 @@ on:
       # line runs them - so a change to any of them changes what this build
       # checks, and it has to start a build.
       - tests/test_sk_pon_contract.py
+      - tests/test_sk_pon_protocols.py
       - tests/test_sk_pon_firstboot.py
       - tests/test_sk_pon_theme.py
       - tests/test_sk_lan1_phy_led.py
@@ -481,6 +482,7 @@ jobs:
           # 6.18 line's build job was the only place some of these ran,
           # and that job no longer exists.
           python3 tests/test_sk_pon_contract.py
+          python3 tests/test_sk_pon_protocols.py
           python3 tests/test_sk_pon_firstboot.py
           python3 tests/test_sk_pon_theme.py
           python3 tests/test_sk_lan1_led.py
@@ -996,7 +998,11 @@ jobs:
             --file drivers/net/ethernet/zte/zx279133-qos.c \
             --file drivers/net/ethernet/zte/zx279133-switch.c \
             --file drivers/net/ethernet/zte/zxpon.c \
+            --file drivers/net/phy/zx279133-bosa.c \
+            --file drivers/net/phy/zx279133-i2c.c \
+            --file drivers/phy/zte/phy-zx279133-pon-serdes.c \
             --file drivers/phy/zte/phy-zx279133-uni-serdes.c \
+            --file drivers/pinctrl/pinctrl-zx279133.c \
             --file drivers/watchdog/zx279133_wdt.c \
             --gen "$RUNNER_TEMP/kcheck-73"
 
@@ -1602,7 +1608,7 @@ jobs:
           # required: without these the board cannot be reached, read, or
           # routed at all, and a missing one looks exactly like "the kernel
           # does not boot".
-          required="CC_OPTIMIZE_FOR_SIZE REALTEK_PHY LEDS_GPIO GPIO_ZX279133 GPIO_SYSFS PSTORE PSTORE_CONSOLE PSTORE_RAM MAGIC_SYSRQ MAGIC_SYSRQ_SERIAL DYNAMIC_DEBUG DYNAMIC_DEBUG_CORE WATCHDOG WATCHDOG_CORE ZX279133_WATCHDOG MFD_SYSCON NETFILTER NF_CONNTRACK NF_CONNTRACK_MARK NF_NAT NF_TABLES NF_TABLES_INET NF_TABLES_IPV4 NF_TABLES_IPV6 NFT_CT NFT_NAT NFT_MASQ NFT_REDIR NFT_REJECT NFT_REJECT_INET NFT_REJECT_IPV4 NFT_REJECT_IPV6 NFT_FIB NFT_FIB_INET NFT_FIB_IPV4 NFT_FIB_IPV6 NFT_LOG NFT_LIMIT NFT_QUOTA NFT_NUMGEN NF_FLOW_TABLE NF_FLOW_TABLE_INET NFT_FLOW_OFFLOAD"
+          required="CC_OPTIMIZE_FOR_SIZE REALTEK_PHY LEDS_GPIO GPIO_ZX279133 GPIO_SYSFS PSTORE PSTORE_CONSOLE PSTORE_RAM MAGIC_SYSRQ MAGIC_SYSRQ_SERIAL DYNAMIC_DEBUG DYNAMIC_DEBUG_CORE WATCHDOG WATCHDOG_CORE ZX279133_WATCHDOG MFD_SYSCON I2C I2C_CHARDEV I2C_ZX279133 ZX279133_BOSA HWMON PHY_ZX279133_PON_SERDES NETFILTER NF_CONNTRACK NF_CONNTRACK_MARK NF_NAT NF_TABLES NF_TABLES_INET NF_TABLES_IPV4 NF_TABLES_IPV6 NFT_CT NFT_NAT NFT_MASQ NFT_REDIR NFT_REJECT NFT_REJECT_INET NFT_REJECT_IPV4 NFT_REJECT_IPV6 NFT_FIB NFT_FIB_INET NFT_FIB_IPV4 NFT_FIB_IPV6 NFT_LOG NFT_LIMIT NFT_QUOTA NFT_NUMGEN NF_FLOW_TABLE NF_FLOW_TABLE_INET NFT_FLOW_OFFLOAD"
           # reported: bring-up instruments.  Worth having, never worth a red
           # run - the pin is still attempted, only the blocking is dropped,
           # and the state is published either way, so nothing is hidden.
@@ -2042,6 +2048,7 @@ jobs:
           # wrote.  The 6.18 line has the same gate (build-sk-d840n.yml).
           python3 tools/dtbparts.py /tmp/sk-d840n.dtb layout=native241 root=0xf00000,0xf100000
           python3 tests/test_sk_reboot_watchdog.py --dtb /tmp/sk-d840n.dtb
+          python3 tests/test_sk_pon_protocols.py --dtb /tmp/sk-d840n.dtb
 
       # The panel LEDs are how this board says things when it has no console,
       # and the LOS lamp is one of the six readings the board trial takes:

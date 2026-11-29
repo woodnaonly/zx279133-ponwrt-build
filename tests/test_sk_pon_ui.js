@@ -119,6 +119,18 @@ assert.equal(views.length, 9);
 		if (sections.length) assert.deepEqual(sections[0].options[0].values.map(v => v[0]), Object.keys(protocols));
 	}
 	const test = fixture({pon: state}), ui = test.load('skd840n/ui');
+	const cfgTest = fixture({pon: {...state, pon: {software_state: 'O1', configured_mode: 'xgpon', active_mode: 'xgpon',
+		chip_supported_modes: ['gpon', 'xgpon', 'xgspon', 'epon', '10gepon_asym', '10gepon_sym'],
+		bosa_supported_modes: ['xgpon', '10gepon_asym'], mode_compatible: true,
+		optical: {chip: 'GN28L95', part_number: 'GN28L95', supported_modes: ['xgpon', '10gepon_asym'],
+			temp_mc: 40000, vcc_mv: 3300, bias_ua: 0, tx_01uw: 0, rx_01uw: 0, tx_disabled: true, rx_los: true}},
+		serdes: {profile: 'xgpon', mode: 2, pll_lock: true, cdr_lock: false, rx_los: true, diff_words: 0},
+		oam: {engine_ready: false, operator: 'off', discovery: 'passive-wait'}}});
+	const cfgPage = cfgTest.load('view/skd840n/config');
+	await cfgPage.render(await cfgPage.load());
+	const modeOpt = cfgTest.maps[0].sections[0].options.find(o => o.name === 'pon_mode');
+	assert.ok(modeOpt, 'pon_mode option present in config.js');
+	assert.deepEqual(modeOpt.values.map(v => v[0]), ['xgpon', 'xgspon', 'gpon', '10gepon_asym', '10gepon_sym', 'epon', 'auto']);
 	const sensitive = {...state, password: 'SECRET', registration_id: 'SECRET', psk: 'SECRET',
 		platform: {...state.platform, password: 'SECRET'}, capabilities: {password: 'SECRET'},
 		service: {...state.service, password: 'SECRET'}, acceleration: {password: 'SECRET'}, ports: [{name: 'eth0', mac: 'SECRET', regid: 'SECRET'}]};

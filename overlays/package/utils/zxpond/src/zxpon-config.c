@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "zxpon.h"
 #include "zxpon-config.h"
 
 static int nibble(unsigned char ch)
@@ -22,9 +23,11 @@ int zx_hex(const char *text, uint8_t *output, unsigned int width)
 	unsigned int i;
 	if (!text || strlen(text) != width * 2) return -EINVAL;
 	for (i = 0; i < width; i++)
-		if (nibble(text[i * 2]) < 0 || nibble(text[i * 2 + 1]) < 0) return -EINVAL;
+		if (nibble((unsigned char)text[i * 2]) < 0 ||
+		    nibble((unsigned char)text[i * 2 + 1]) < 0) return -EINVAL;
 	for (i = 0; i < width; i++)
-		output[i] = (uint8_t)((nibble(text[i * 2]) << 4) | nibble(text[i * 2 + 1]));
+		output[i] = (uint8_t)((nibble((unsigned char)text[i * 2]) << 4) |
+				      nibble((unsigned char)text[i * 2 + 1]));
 	return 0;
 }
 
@@ -109,6 +112,34 @@ int zx_registration(const char *text, const char *format, uint8_t output[36])
 	return zx_hex(text, output, 36);
 }
 
+int zx_gpon_password(const char *text, uint8_t output[10])
+{
+	size_t len;
+
+	memset(output, 0, 10);
+	if (!text || !text[0]) return 0;
+	len = strlen(text);
+	if (len == 20 && zx_hex(text, output, 10) == 0)
+		return 0;
+	return text_field(text, output, 10);
+}
+
+int zx_pon_mode(const char *text, uint8_t *output)
+{
+	if (!output) return -EINVAL;
+	if (!text || !text[0] || !strcmp(text, "xgpon")) {
+		*output = ZXPON_MODE_XGPON;
+		return 0;
+	}
+	if (!strcmp(text, "auto")) { *output = ZXPON_MODE_AUTO; return 0; }
+	if (!strcmp(text, "gpon")) { *output = ZXPON_MODE_GPON; return 0; }
+	if (!strcmp(text, "xgspon")) { *output = ZXPON_MODE_XGSPON; return 0; }
+	if (!strcmp(text, "epon")) { *output = ZXPON_MODE_EPON; return 0; }
+	if (!strcmp(text, "10gepon_asym")) { *output = ZXPON_MODE_10GEPON_ASYM; return 0; }
+	if (!strcmp(text, "10gepon_sym")) { *output = ZXPON_MODE_10GEPON_SYM; return 0; }
+	return -EINVAL;
+}
+
 /* Never source the legacy file as shell. Only exact, validated hex values enter UCI. */
 int zx_migrate(const char *destination, const char *legacy)
 {
@@ -158,7 +189,8 @@ int zx_migrate(const char *destination, const char *legacy)
 	if (descriptor < 0) return -errno;
 	output = fdopen(descriptor, "w");
 	if (!output) { result = -errno; close(descriptor); unlink(temporary); return result; }
-	if (fprintf(output, "config pon 'pon'\n\toption enabled '%d'\n\toption mode 'xgpon'\n"
+	if (fprintf(output, "config pon 'pon'\n\toption enabled '%d'\n\toption pon_mode 'xgpon'\n"
+		"\toption mode 'xgpon'\n\toption oam_mode 'auto'\n\toption ctc_version '30'\n"
 		"\toption serial_number '%s'\n\toption registration_id_format 'hex'\n"
 		"\toption registration_id '%s'\n\toption omcc_version '0xb0'\n"
 		"\toption disable_enhanced_security '0'\n", serial[0] && registration[0] ? 1 : 0,
@@ -184,7 +216,7 @@ int zx_config_load(struct zx_config *config, const char *directory)
 	struct uci_context *ctx = uci_alloc_context();
 	struct uci_package *package = NULL;
 	struct uci_section *section;
-	const char *value;
+	const char *value, *mode_val;
 	int result = -EINVAL;
 	memset(config, 0, sizeof(*config));
 	if (!ctx) return -ENOMEM;
@@ -194,33 +226,78 @@ int zx_config_load(struct zx_config *config, const char *directory)
 	value = option(ctx, section, "enabled");
 	if (value && strcmp(value, "0") && strcmp(value, "1")) goto done;
 	config->enabled = value && !strcmp(value, "1");
-	value = option(ctx, section, "mode");
-	if (value && strcmp(value, "xgpon")) goto done;
+
+	mode_val = option(ctx, section, "pon_mode");
+	if (!mode_val || !mode_val[0])
+		mode_val = option(ctx, section, "mode");
+	if (zx_pon_mode(mode_val, &config->pon_mode)) goto done;
+	config->identity.pon_mode = config->pon_mode;
+
 	value = option(ctx, section, "vendor_id");
 	if (zx_vendor(value && value[0] ? value : "OWRT", config->vendor)) goto done;
+
+	value = option(ctx, section, "mac_address");
+	if (value && value[0]) {
+		if (zx_mac_address(value, config->identity.mac_address)) goto done;
+		config->has_mac = 1;
+	}
+
 	value = option(ctx, section, "serial_number");
 	if (value && value[0]) {
 		if (zx_serial(value, config->identity.serial)) goto done;
 		config->has_identity = 1;
-	} else {
-		/* No serial number of its own: the station takes the one the
-		 * upstream rule derives from the vendor id and its own MAC. */
-		value = option(ctx, section, "mac_address");
-		if (value && value[0]) {
-			uint8_t mac[6];
-			if (zx_mac_address(value, mac)) goto done;
-			if (zx_onu_serial(NULL, config->vendor, mac, config->identity.serial)) goto done;
-			config->has_identity = 1;
-		}
+	} else if (config->has_mac) {
+		/* No serial number of its own: derive from vendor id + last 4 bytes of MAC. */
+		if (zx_onu_serial(NULL, config->vendor, config->identity.mac_address,
+				  config->identity.serial)) goto done;
+		config->has_identity = 1;
 	}
-	if (zx_registration(option(ctx, section, "registration_id"), option(ctx, section, "registration_id_format"), config->regid)) goto done;
+
+	if (zx_registration(option(ctx, section, "registration_id"),
+			    option(ctx, section, "registration_id_format"),
+			    config->regid)) goto done;
+	if (zx_gpon_password(option(ctx, section, "gpon_password"),
+			     config->identity.gpon_password)) goto done;
+
 	config->identity.omcc_version = 0xb0;
 	value = option(ctx, section, "omcc_version");
-	if (value && strcmp(value, "0xb0") && strcmp(value, "0x86")) goto done;
+	if (value && value[0] && strcmp(value, "0xb0") && strcmp(value, "0x86")) goto done;
 	if (value && !strcmp(value, "0x86")) config->identity.omcc_version = 0x86;
+
 	value = option(ctx, section, "disable_enhanced_security");
 	if (value && strcmp(value, "0") && strcmp(value, "1")) goto done;
 	config->identity.disable_enhanced_security = value && !strcmp(value, "1");
+
+	value = option(ctx, section, "oam_mode");
+	if (!value || !value[0] || !strcmp(value, "auto")) {
+		if (zxpon_mode_is_ieee((enum zxpon_mode)config->pon_mode) ||
+		    config->pon_mode == ZXPON_MODE_AUTO)
+			config->oam_operator = ZXPON_OAM_OP_CTC;
+		else
+			config->oam_operator = ZXPON_OAM_OP_OFF;
+	} else if (!strcmp(value, "off")) {
+		config->oam_operator = ZXPON_OAM_OP_OFF;
+	} else if (!strcmp(value, "ieee")) {
+		config->oam_operator = ZXPON_OAM_OP_IEEE;
+	} else if (!strcmp(value, "ctc")) {
+		config->oam_operator = ZXPON_OAM_OP_CTC;
+	} else {
+		goto done;
+	}
+	config->identity.oam_operator = config->oam_operator;
+
+	config->ctc_version = 0x30;
+	value = option(ctx, section, "ctc_version");
+	if (value && value[0]) {
+		if (!strcmp(value, "30") || !strcmp(value, "0x30"))
+			config->ctc_version = 0x30;
+		else if (!strcmp(value, "21") || !strcmp(value, "0x21"))
+			config->ctc_version = 0x21;
+		else
+			goto done;
+	}
+	config->identity.ctc_version = config->ctc_version;
+
 #define FIELD(key, member, fallback) do { \
 	value = option(ctx, section, key); \
 	if (text_field(value && value[0] ? value : fallback, config->identity.member, sizeof(config->identity.member))) goto done; \

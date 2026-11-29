@@ -3,6 +3,15 @@
 'use strict';
 import { readfile } from 'fs';
 
+const MODE_BITS = [
+	[1, 'gpon'],
+	[2, 'xgpon'],
+	[3, 'xgspon'],
+	[4, 'epon'],
+	[5, '10gepon_asym'],
+	[6, '10gepon_sym']
+];
+
 function text(path) {
 	let value = readfile(path);
 	return value == null ? null : trim(value);
@@ -11,17 +20,75 @@ function number(path) {
 	let value = text(path);
 	return value != null && match(value, /^[0-9]+$/) ? +value : null;
 }
-function transport() {
-	let raw = text('/sys/class/net/eth0/omci_transport');
+function kv(raw) {
 	if (raw == null) return null;
 	let fields = {};
 	for (let word in split(raw, /\s+/)) {
-		let pair = split(word, '=');
-		if (length(pair) == 2 && match(pair[1], /^-?[0-9]+$/)) fields[pair[0]] = +pair[1];
+		let idx = index(word, '=');
+		if (idx > 0) fields[substr(word, 0, idx)] = substr(word, idx + 1);
 	}
-	return { implemented: fields.implemented == 1, channel_ready: fields.ready == 1,
-		rx_ready: fields.rx_ready == 1, mic_ready: fields.mic_ready == 1,
-		submitted: fields.submitted, completed: fields.completed, error: fields.error };
+	return fields;
+}
+function int_val(raw) {
+	if (raw == null) return null;
+	if (match(raw, /^-?[0-9]+$/)) return +raw;
+	if (match(raw, /^0x[0-9a-fA-F]+$/)) return hex(substr(raw, 2));
+	return null;
+}
+function decode_caps(mask) {
+	if (mask == null) return null;
+	let out = [];
+	for (let entry in MODE_BITS) {
+		if ((mask & (1 << entry[0])) != 0) push(out, entry[1]);
+	}
+	return out;
+}
+function transport_file(path) {
+	let fields = kv(text(path));
+	if (fields == null) return null;
+	return {
+		implemented: int_val(fields.implemented) == 1,
+		channel_ready: int_val(fields.ready) == 1,
+		rx_ready: int_val(fields.rx_ready) == 1,
+		mic_ready: fields.mic_ready == null ? false : int_val(fields.mic_ready) == 1,
+		submitted: int_val(fields.submitted),
+		completed: int_val(fields.completed),
+		error: int_val(fields.error)
+	};
+}
+function serdes_info() {
+	let fields = kv(text('/sys/class/net/eth0/pon_serdes'));
+	if (fields == null) return null;
+	return {
+		profile: fields.profile || 'unknown',
+		mode: int_val(fields.mode),
+		pll_lock: int_val(fields.pll_lock) == 1,
+		cdr_lock: int_val(fields.cdr_lock) == 1,
+		rx_los: int_val(fields.rx_los) == 1,
+		pll_reg: fields.pll_reg || null,
+		rx_reg: fields.rx_reg || null,
+		diff_words: int_val(fields.diff)
+	};
+}
+function bosa_info() {
+	let fields = kv(text('/sys/class/net/eth0/pon_bosa'));
+	if (fields == null || int_val(fields.present) != 1) return null;
+	let caps = int_val(fields.caps);
+	return {
+		present: true,
+		chip: fields.chip || 'unknown',
+		part_number: fields.pn || null,
+		chip_id: fields.id || null,
+		caps_mask: caps,
+		supported_modes: decode_caps(caps),
+		temp_mc: int_val(fields.temp_mc),
+		vcc_mv: int_val(fields.vcc_mv),
+		bias_ua: int_val(fields.bias_ua),
+		tx_01uw: int_val(fields.tx_01uw),
+		rx_01uw: int_val(fields.rx_01uw),
+		tx_disabled: int_val(fields.tx_disable) == 1,
+		rx_los: int_val(fields.rx_los) == 1
+	};
 }
 function service(now) {
 	let raw = readfile('/var/run/zxpond-status.json'), state;
@@ -36,12 +103,27 @@ function service(now) {
 	let fields = split(trim(substr(process, end + 1)), /\s+/);
 	if (length(fields) <= 19 || fields[0] == 'Z' || fields[0] == 'X' || fields[19] != state.process_start) return null;
 	// Explicit allowlist: never forward arbitrary daemon fields into diagnostics.
-	return { live: true, enabled: state.enabled == true,
+	return {
+		live: true,
+		enabled: state.enabled == true,
 		configuration_valid: state.configuration_valid == true,
 		identity_configured: state.identity_configured == true,
-		engine_ready: state.engine_ready == true, transport_ready: false,
+		engine_ready: state.engine_ready == true,
+		omci_engine_ready: state.omci_engine_ready == true,
+		oam_engine_ready: state.oam_engine_ready == true,
+		transport_ready: false,
+		pon_mode: type(state.pon_mode) == 'string' ? state.pon_mode : null,
+		active_mode: type(state.active_mode) == 'string' ? state.active_mode : null,
+		mode_error: type(state.mode_error) == 'int' ? state.mode_error : null,
+		oam_operator: type(state.oam_operator) == 'string' ? state.oam_operator : null,
+		oam_discovery: type(state.oam_discovery) == 'string' ? state.oam_discovery : null,
+		oam_ctc_version: type(state.oam_ctc_version) == 'int' ? state.oam_ctc_version : null,
+		oam_auth: type(state.oam_auth) == 'string' ? state.oam_auth : null,
+		oam_rx_frames: type(state.oam_rx_frames) == 'int' ? state.oam_rx_frames : null,
+		oam_tx_frames: type(state.oam_tx_frames) == 'int' ? state.oam_tx_frames : null,
 		error: type(state.error) == 'int' ? state.error : null,
-		kernel_identity_error: type(state.kernel_identity_error) == 'int' ? state.kernel_identity_error : null };
+		kernel_identity_error: type(state.kernel_identity_error) == 'int' ? state.kernel_identity_error : null
+	};
 }
 function status() {
 	let uptime = text('/proc/uptime');
@@ -57,12 +139,53 @@ function status() {
 			tx_packets: number(root + 'statistics/tx_packets'), rx_errors: number(root + 'statistics/rx_errors'),
 			rx_dropped: number(root + 'statistics/rx_dropped') });
 	}
-	return { schema: 1, queried_at: time(), platform: { model: 'SK-D840N', soc: 'ZX279133' },
-		capabilities: { identity_configuration: true, generic_omci: true, pon_transport: false,
-			hardware_offload_control: false, cpu_frequency_control: false },
-		service: service(now), transport: transport(), pon: { software_state: text('/sys/class/net/eth0/pon_state'),
-			transport_ready: false, optical: null, registered: null },
+	let svc = service(now);
+	let mode_kv = kv(text('/sys/class/net/eth0/pon_mode'));
+	let caps_kv = kv(text('/sys/class/net/eth0/pon_caps'));
+	let chip_mask = caps_kv ? int_val(caps_kv.chip) : null;
+	let bosa_mask = caps_kv ? int_val(caps_kv.bosa) : null;
+	let optical = bosa_info();
+	let oam_tx = transport_file('/sys/class/net/eth0/oam_transport');
+	return {
+		schema: 1,
+		queried_at: time(),
+		platform: { model: 'SK-D840N', soc: 'ZX279133' },
+		capabilities: {
+			identity_configuration: true,
+			generic_omci: true,
+			oam_engine: true,
+			all_pon_modes: true,
+			pon_transport: false,
+			hardware_offload_control: false,
+			cpu_frequency_control: false
+		},
+		service: svc,
+		transport: transport_file('/sys/class/net/eth0/omci_transport'),
+		oam: {
+			engine_ready: svc ? svc.oam_engine_ready : false,
+			operator: svc ? svc.oam_operator : null,
+			discovery: svc ? svc.oam_discovery : null,
+			ctc_version: svc ? svc.oam_ctc_version : null,
+			auth: svc ? svc.oam_auth : null,
+			rx_frames: svc ? svc.oam_rx_frames : null,
+			tx_frames: svc ? svc.oam_tx_frames : null,
+			transport: oam_tx
+		},
+		serdes: serdes_info(),
+		pon: {
+			software_state: text('/sys/class/net/eth0/pon_state'),
+			configured_mode: mode_kv ? mode_kv.configured : (svc ? svc.pon_mode : null),
+			active_mode: mode_kv ? mode_kv.active : (svc ? svc.active_mode : null),
+			family: mode_kv ? mode_kv.family : null,
+			chip_supported_modes: decode_caps(chip_mask),
+			bosa_supported_modes: decode_caps(bosa_mask),
+			mode_compatible: caps_kv ? int_val(caps_kv.compatible) == 1 : null,
+			transport_ready: false,
+			optical: optical,
+			registered: null
+		},
 		acceleration: { firewall4: readfile('/sbin/fw4') != null, hardware_verified: false, flows: null },
-		ports };
+		ports
+	};
 }
 return { 'luci.skd840n-pon': { status: { call: status } } };

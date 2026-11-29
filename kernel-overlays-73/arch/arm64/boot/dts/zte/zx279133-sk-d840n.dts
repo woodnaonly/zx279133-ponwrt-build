@@ -814,6 +814,15 @@
 	status = "okay";
 };
 
+&i2c0 {
+	status = "okay";
+
+	pon_bosa: bosa@51 {
+		compatible = "zte,zx279133-bosa";
+		reg = <0x51>;
+	};
+};
+
 &mdio1 {
 	status = "okay";
 
