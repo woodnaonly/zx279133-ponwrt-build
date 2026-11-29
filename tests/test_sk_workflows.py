@@ -45,9 +45,10 @@ TESTS = ROOT / "tests"
 LEGACY = "build-sk-d840n.yml"
 PUBLISH = "build-sk-d840n-73.yml"
 
-# The steps the 6.18 line cannot lose: the gates, the build and the
-# bootweb job that produces the offline candidate.
-LEGACY_JOBS = {"check-led-gates", "build", "bootweb"}
+# The steps the retired 6.18 line keeps: the retired marker and the
+# gate job.  It has no build job and no bootweb job any more - the 7.3
+# line builds the firmware and carries the bootweb candidate.
+LEGACY_JOBS = {"retired", "check-led-gates"}
 PUBLISH_JOBS = {"check-gates", "build"}
 
 # The steps of the 7.3 release line that carry the whole point of the line.
@@ -89,6 +90,15 @@ PUBLISH_STEPS = [
 PUBLISH_TRIGGERS = [
     "kernel-patches/**",
     "kernel-overlays-73/**",
+    # The frozen 6.18 generation's np.c: the switch table set gate reads it
+    # as the vendor's own, so a change to it changes what that gate accepts.
+    "reference/**",
+    # The publish conditions of this line, and the retired line's silence.
+    "tests/test_sk_publish_conditions.py",
+    # The release line gate reads every workflow file in the repository,
+    # because it has to know which of them publish - so a change to any of
+    # them has to start a build.
+    ".github/workflows/**",
     "overlays-73/**",
     "tools/prepare-sk-kernel-73.py",
     # The control that says the prepare step's content check still bites.
@@ -181,7 +191,6 @@ PUBLISH_TRIGGERS = [
 
 # The gates both lines run before they build anything.
 SHARED_GATES = [
-    "tests/test_sk_kernel.py",
     "tests/test_sk_led_dts_gate.py",
     "tests/test_sk_layout.py",
     "tests/test_sk_uboot.py",
@@ -262,6 +271,17 @@ def triggers_of(doc):
     push = node.get("push") or {}
     paths = push.get("paths") or []
     return [str(path) for path in paths]
+
+
+def has_push_trigger(doc):
+    """Whether a change to the repository can start this workflow.
+
+    YAML 1.1 reads the key "on" as the boolean True.
+    """
+    node = doc.get("on", doc.get(True))
+    if not isinstance(node, dict):
+        return False
+    return "push" in node
 
 
 def steps_of(doc, job_name):
@@ -364,7 +384,7 @@ def main():
     if legacy is None or publish is None:
         return failures.report("workflows")
 
-    print("\nthe 6.18 line")
+    print("\nthe retired 6.18 line")
     release_jobs = set((legacy.get("jobs") or {}).keys())
     for job in sorted(LEGACY_JOBS):
         failures.check(job in release_jobs, f"{LEGACY} has the job {job}")
@@ -376,6 +396,28 @@ def main():
     for gate in SHARED_GATES:
         failures.check(gate in release_gate,
                        f"the 6.18 line runs {gate}")
+
+    # The retirement itself is checked here, because "the 6.18 line is
+    # retired" is a statement about this file and not about the code.  A
+    # push trigger put back into it would start a build on every change to
+    # the repository - which is the thing the retirement is for - and a
+    # publish step put back into it would put a second line's build on the
+    # Releases page.
+    failures.check(not has_push_trigger(legacy),
+                   f"{LEGACY} is not started by a push")
+    failures.check("workflow_dispatch" in (legacy.get("on", legacy.get(True)) or {}),
+                   f"{LEGACY} can still be run by hand")
+    legacy_release = any(
+        "softprops/action-gh-release" in str(step.get("uses") or "")
+        for job in (legacy.get("jobs") or {}).values()
+        for step in (job.get("steps") or []))
+    failures.check(not legacy_release,
+                   f"{LEGACY} publishes nothing")
+    pushing = [name for name in (LEGACY, PUBLISH)
+               if has_push_trigger(docs[name])]
+    failures.check(pushing == [PUBLISH],
+                   "the 7.3 line is the only SK-D840N line a push starts "
+                   f"({pushing})")
 
     print("\nthe 7.3 release line")
     bringup_jobs = set((publish.get("jobs") or {}).keys())
@@ -415,7 +457,7 @@ def main():
     # release line shipped a gate that had been reading a field that was
     # never written.
     print("\nthe release names the kernel it ships, and the image agrees")
-    for workflow, doc in ((LEGACY, legacy), (PUBLISH, publish)):
+    for workflow, doc in ((PUBLISH, publish),):
         text = run_text(doc, "build")
         export_at = text.find("check_sysupgrade.py")
         gate_at = text.find("check-release-kernel-version.py")
@@ -437,14 +479,11 @@ def main():
     failures.check("sysupgrade-report.json" in release_files(publish),
                    "the 7.3 release line ships the report with the images")
     failures.check("tests/test_release_kernel_version.py" in
-                   run_text(legacy, "build"),
-                   "the 6.18 line runs the release version controls")
-    failures.check("tests/test_release_kernel_version.py" in
                    run_text(publish, "check-gates"),
                    "the 7.3 release line runs the release version controls")
 
-    print("\nthe OMCI engine's toolchain is installed on both lines")
-    for workflow, doc in ((LEGACY, legacy), (PUBLISH, publish)):
+    print("\nthe OMCI engine's toolchain is installed on the release line")
+    for workflow, doc in ((PUBLISH, publish),):
         text = run_text(doc, "build")
         failures.check("rustup toolchain install" in text,
                        f"{workflow} installs the Rust toolchain")
@@ -528,21 +567,9 @@ def main():
                    "the board requirements gate does not read the fragment that was pinned")
     failures.check('grep -qx "CONFIG_$s=y"' in board_gate,
                    "the board requirements gate asserts the value is =y, not merely present")
-    release_gate = run_text(legacy, "build")
-    release_required = shell_list(release_gate, "required")
     bringup_required = shell_list(board_gate, "required")
-    failures.check(bool(release_required),
-                   "the 6.18 line's required list was found")
-    failures.check(release_required == bringup_required,
-                   "the 7.3 release line asserts exactly the symbols the 6.18 line asserts"
-                   f" ({len(release_required)} symbols)")
-    if release_required and release_required != bringup_required:
-        missing = sorted(set(release_required) - set(bringup_required))
-        extra = sorted(set(bringup_required) - set(release_required))
-        if missing:
-            print(f"        missing on the 7.3 release line: {' '.join(missing)}")
-        if extra:
-            print(f"        extra on the 7.3 release line: {' '.join(extra)}")
+    failures.check(bool(bringup_required),
+                   "the 7.3 release line's required list was found")
     for symbol in ("REALTEK_PHY", "NF_FLOW_TABLE", "NFT_FLOW_OFFLOAD",
                    "CC_OPTIMIZE_FOR_SIZE"):
         failures.check(symbol in bringup_required,
@@ -655,7 +682,6 @@ def main():
     release_cache = [step for step in steps_of(legacy, "build")
                      if str(step.get("name") or "") == "Cache dl/"]
     failures.check(bool(bringup_cache), "the 7.3 release line has a download cache")
-    failures.check(bool(release_cache), "the 6.18 line has a download cache")
     if bringup_cache and release_cache:
         bringup_with = bringup_cache[0].get("with") or {}
         release_with = release_cache[0].get("with") or {}
@@ -1134,27 +1160,25 @@ def main():
             "a missing conduit driver fails the 7.3 release line instead of skipping "
             "the gate")
 
-    overlay_steps = [step for step in steps_of(legacy, "build")
-                     if str(step.get("name") or "") == "Apply SK-D840N overlays"]
-    failures.check(bool(overlay_steps),
-                   "the 6.18 line still applies the overlays")
-    if overlay_steps:
-        commands = run_body(overlay_steps[0])
-        calls = re.findall(
-            r"tools/check-conduit-netdev-name\.py[ \t]+--source[ \t]+(\S+)",
-            commands)
-        failures.check(
-            calls == ['"$DRV"'],
-            "the 6.18 line resolves the name of the conduit driver")
-        failures.check(
-            re.findall(r"^DRV=\"([^\"]+)\"$", commands, re.MULTILINE) ==
-            ["$KT/drivers/net/ethernet/zte/zx279133-lan-conduit.c"],
-            "the 6.18 line points the gate at the driver in its own tree")
-        failures.check(
-            re.search(r"\[ ! -f \"\$DRV\" \]", commands) is not None
-            and "exit 1" in commands,
-            "a missing conduit driver fails the 6.18 line instead of "
-            "skipping the gate")
+    # The other board has a kernel version of its own, and its keeper was
+    # tests/test_sk_kernel.py, which went with the 6.18 line it belonged
+    # to.  The keeper moves here: the SR1010 still builds its own 6.18
+    # kernel, and nothing else in this repository watches that number.
+    #
+    # The version is written down here on purpose.  It is the other board's
+    # fact and not a decision of this one; a decision that carries a
+    # version number is right for one board and wrong for every other one.
+    print("\nthe other board's kernel version still has a keeper")
+    sr1010 = ROOT / ".github" / "workflows" / "build-sr1010.yml"
+    failures.check(sr1010.is_file(),
+                   "the SR1010 workflow is in the repository")
+    if sr1010.is_file():
+        sr_text = sr1010.read_text(encoding="utf-8")
+        match = re.search(r"^\s*KVER:\s*['\"]?([^'\"\s]+)", sr_text, re.MULTILINE)
+        failures.check(match is not None,
+                       "the SR1010 workflow pins a kernel version")
+        failures.check(match is not None and match.group(1) == "6.18.38",
+                       "the SR1010 still builds the 6.18.38 kernel")
 
     # The migration note's increment table is the measured one, and the
     # workflow contract test parses that table and adds the numbers up.

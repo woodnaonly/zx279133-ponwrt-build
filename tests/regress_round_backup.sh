@@ -55,8 +55,6 @@ for f in ci-build-repo/templates/flash-sk-d840n.sh \
          $d/test_dts_content_gate.sh \
          $d/test_gate_ships_what_it_checks.sh \
          $d/test_release_body_claims.sh \
-         $d/test_kernel_version_single_source.sh \
-         $d/test_kernel_version_single_source.py \
          $d/test_workflow_shell_parses.sh \
          $d/test_workflow_shell_parses.py \
          $d/round29_real_compat_scan.py \
@@ -115,7 +113,6 @@ for t in $d/test_platform_sh.sh \
          $d/test_phy_gate_symbols.sh \
          $d/test_gate_ships_what_it_checks.sh \
          $d/test_release_body_claims.sh \
-         $d/test_kernel_version_single_source.sh \
          $d/test_workflow_shell_parses.sh \
          $d/test_readme_refs.sh \
          $d/test_lineage_default_paths.sh \

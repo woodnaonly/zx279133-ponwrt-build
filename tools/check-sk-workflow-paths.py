@@ -54,6 +54,16 @@ NAMED = re.compile(
     r"bootweb|trial-files|docs)/[A-Za-z0-9_./-]+)")
 
 PATH_ENTRY = re.compile(r"^\s*-\s+(\S+)\s*$")
+
+# A push trigger, at the indentation the "on:" block uses.  A workflow
+# without one is not started by a change to the repository, so a paths:
+# list would mean nothing to it.
+PUSH_TRIGGER = re.compile(r"^  push:\s*$", re.M)
+
+
+def has_push_trigger(text):
+    """Whether a change to the repository can start this workflow."""
+    return bool(PUSH_TRIGGER.search(text))
 GLOB_CHARS = ("*", "?", "[")
 
 # Files the build reads without the workflow naming them.  .gitattributes
@@ -255,16 +265,26 @@ def check_workflow(path, root, report):
     name = path.as_posix().split("/")[-1]
     entries, blocks = parse_paths(text)
 
+    invocations = parse_invocations(text)
+    report.require(bool(invocations),
+                   f"{name}: the workflow runs at least one file of this repository",
+                   "the gate found nothing to check, so it cannot say anything")
+
+    if not has_push_trigger(text):
+        # A workflow no push starts has no paths: list, and a paths: list
+        # would mean nothing to it: nothing in the repository can start
+        # it, so a file it names is not a file whose change has to start
+        # it.  The retired 6.18 line is such a workflow - it is run by hand
+        # only - so its paths are not checked here.
+        print(f"  [note] {name}: no push trigger - the paths: list is not "
+              "checked, because nothing in the repository can start it")
+        return
+
     report.require(blocks > 0,
                    f"{name}: the workflow has a paths: block",
                    "a workflow without paths never starts a build on a change")
     report.require(bool(entries),
                    f"{name}: the paths: block is not empty")
-
-    invocations = parse_invocations(text)
-    report.require(bool(invocations),
-                   f"{name}: the workflow runs at least one file of this repository",
-                   "the gate found nothing to check, so it cannot say anything")
 
     named = parse_named(text)
     required = required_files(text)

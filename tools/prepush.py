@@ -13,23 +13,19 @@ not have to:
      mistake in another shape.
   3. an unbalanced brace, bracket or parenthesis.
   4. a ZX279133_* macro that is used but never defined.
-  5. the CI's own macro gate being wrong.  Runs 124, 125 and 126 each died
-     on that gate, in three different ways, and each of those ways was a
-     bug in the gate rather than in the driver - so the gate's own test
-     runs here too.
-  6. the release publishing less than its own manifest names.  The manifest
+  5. the release publishing less than its own manifest names.  The manifest
      is made over the staging directory and names the flasher as well as
      the images; the release's file list is a second, hand-written list, and
      run 181's release published four of the five files its manifest names.
-  7. the board's first-boot network default.  Which panel jack is a LAN port
+  6. the board's first-boot network default.  Which panel jack is a LAN port
      and which one the WAN takes is decided by a shell file that only ever
      runs on the board, so nothing here would notice if it took a LAN jack
      away again; tests/test_net_config_reach.sh runs it and is called.
-  8. a static function whose name one of the overlay's own headers has
+  7. a static function whose name one of the overlay's own headers has
      already taken.  C keeps one namespace for both, so the compiler reads
      the two as one function and stops with "conflicting types" and "too many
      arguments" - which is what run 293 built.
-  9. a name used above the line that declares it.  A static object defined
+  8. a name used above the line that declares it.  A static object defined
      further down the file than its first use is "'name' undeclared" to the
      compiler, which is the other half of what run 293 built.
 
@@ -95,21 +91,6 @@ def c_files():
             for n in names:
                 if n.endswith(('.c', '.h')):
                     yield os.path.join(dirpath, n)
-
-
-def gate_selftest():
-    """The CI's macro gate has to be right before the build can trust it."""
-    t = os.path.join(REPO, "tools", "test-macrocheck.py")
-    if not os.path.exists(t):
-        return 0
-    r = subprocess.run([sys.executable, t], capture_output=True, text=True)
-    if r.returncode != 0:
-        print("prepush: the macro gate's own test failed")
-        print(r.stdout)
-        print(r.stderr)
-        return 1
-    print(r.stdout.strip())
-    return 0
 
 
 def repo_tests():
@@ -442,7 +423,6 @@ def main():
     # The CI's own gate, and the gate's own test, before anything else: a
     # gate that says "no" to a good build costs an hour, and a gate that
     # says "yes" to a bad one costs the same.
-    bad += gate_selftest()
     bad += name_gates_selftest()
     bad += repo_tests()
     bad += board_config_check()

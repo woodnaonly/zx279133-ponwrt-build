@@ -112,6 +112,7 @@ def main():
         text = source.read_text(encoding="utf-8")
         name = source.name
 
+        pushes = GATE_MODULE.has_push_trigger(text)
         entries, _blocks = GATE_MODULE.parse_paths(text)
         invocations = GATE_MODULE.parse_invocations(text)
         named = GATE_MODULE.parse_named(text)
@@ -125,6 +126,51 @@ def main():
             names, rc = failed_checks(good, ROOT)
             check(rc == 0, "%s: the workflow as it is passes the gate" % name,
                   ", ".join(sorted(names)[:3]))
+
+            if not pushes:
+                # Nothing in the repository can start this workflow, so a
+                # file it names is not a file whose change has to start
+                # it, and the gate does not ask about its paths: list.
+                # The controls below are all about the paths: list, so
+                # there is nothing for them to break here - and a control
+                # that breaks nothing proves nothing, which is what this
+                # file exists to avoid.
+                #
+                # The control that says the skip is a decision and not a
+                # hole: give the workflow a push trigger, and the gate has
+                # to start asking - and turn red, because the file has no
+                # paths: block at all.
+                broken = copy_as(
+                    text.replace('on:\n',
+                                 'on:\n  push:\n    branches: [main]\n', 1),
+                    work, 'push', name)
+                names, rc = failed_checks(broken, ROOT)
+                expected = '%s: the workflow has a paths: block' % name
+                check(expected in names,
+                      '%s: giving it a push trigger -> red on %r'
+                      % (name, expected),
+                      ', '.join(sorted(names)[:3]))
+                # A control must not publish a verdict.  The gate writes
+                # its report to GITHUB_STEP_SUMMARY, and a control runs
+                # the gate on a broken copy: if that run publishes, the
+                # broken copy's verdict is the one the run page shows,
+                # and a green job reads as red.
+                with tempfile.TemporaryDirectory(prefix="sk-wf-summary-") as tmp:
+                    summary = Path(tmp) / "summary.md"
+                    previous = os.environ.get("GITHUB_STEP_SUMMARY")
+                    os.environ["GITHUB_STEP_SUMMARY"] = str(summary)
+                    try:
+                        failed_checks(source, ROOT)
+                    finally:
+                        if previous is None:
+                            os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                        else:
+                            os.environ["GITHUB_STEP_SUMMARY"] = previous
+                    check(not summary.exists(),
+                          "%s: a control does not publish a verdict to the run "
+                          "page" % name,
+                          "the control's gate run wrote %s" % summary)
+                continue
 
             # 1. An entry that names a file the workflow uses is dropped.
             target = None

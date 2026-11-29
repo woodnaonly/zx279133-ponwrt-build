@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Check that one line publishes, and that it is the 7.3 one.
 
-Two lines build this board.  The 6.18 line (build-sk-d840n.yml) and the 7.3
-line (build-sk-d840n-73.yml) both compile the firmware, and the 7.3 line
-is the release line: it publishes the release, and the 6.18 line only
-builds and uploads its artifacts.
+One line builds this board and publishes it: the 7.3 line
+(build-sk-d840n-73.yml).  The 6.18 line (build-sk-d840n.yml) is retired -
+it is run by hand only, it builds nothing and it publishes nothing - and
+this gate says so, so that a publish step put back into it is noticed.
 
 That split is a decision, and a decision nobody wrote down is a decision
 that can be undone by accident.  A publish step added to the 6.18 line
@@ -60,7 +60,6 @@ FIXTURE = "tests/fixtures/sk-73-artifact-files.txt"
 # written into a decision is right for one line and wrong for every other
 # one, and the lint over this repository says so.
 LOCK_SEVEN = "configs/sk-d840n-73.json"
-LOCK_LEGACY = "configs/sk-d840n-stable.json"
 
 # The GitHub expressions, written out in pieces so that this file's own
 # text does not look like a template to the tools that read it.
@@ -68,7 +67,6 @@ DOLLAR = "$"
 MODE_FIELD = DOLLAR + "{{ matrix.mode }}"
 RUN_NUMBER_FIELD = DOLLAR + "{{ github.run_number }}"
 RUN_ID_FIELD = DOLLAR + "{{ github.run_id }}"
-LEGACY_ARTIFACT = "sk-d840n-" + MODE_FIELD
 
 # The files only the 6.18 line builds.  A 7.3 release that names one of
 # them names a file its own build never produced - and the 6.18 names are
@@ -284,18 +282,33 @@ def locked_version(root, relative, report):
     """The version a line pins, out of the file that pins it."""
     path = Path(root) / relative
     if not path.is_file():
-        report.require(False, "the version locks are in the tree",
+        report.require(False, "the version lock is in the tree",
                        f"{relative} is not there")
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
-        report.require(False, "the version locks are in the tree", str(error))
+        report.require(False, "the version lock is in the tree", str(error))
         return None
     version = str(data.get("version") or "")
-    report.require(bool(version), "the version locks say which version",
+    report.require(bool(version), "the version lock says which version",
                    f"{relative} names no version")
     return version or None
+
+
+def retired_kernel_version(doc):
+    """The retired line's kernel version, out of its own workflow file.
+
+    The version is not written here.  A version written into a decision is
+    right for one line and wrong for every other one, and the lint over
+    this repository says so.  The retired line names its own version in
+    its own env block, and that is where this gate reads it from - the
+    check that the 7.3 release body does not mention the other line's
+    kernel needs the other line's kernel, and the file that knows it is
+    the file that was building it.
+    """
+    env = doc.get("env") or {}
+    return str(env.get("KVER") or "")
 
 
 def analyse(texts, fixture_text, root):
@@ -319,8 +332,11 @@ def analyse(texts, fixture_text, root):
                    f"the listing has these sections: {sorted(produced)}")
 
     version = locked_version(root, LOCK_SEVEN, report)
-    other = locked_version(root, LOCK_LEGACY, report)
-    if version is None or other is None:
+    other = retired_kernel_version(legacy)
+    report.require(bool(other),
+                   "the retired line says which kernel version it was",
+                   "its own workflow file has no KVER in its env block")
+    if version is None or not other:
         return report
 
     publishing = sorted(name for name, doc in docs.items() if publish_steps(doc))
@@ -391,13 +407,6 @@ def analyse(texts, fixture_text, root):
     report.require("publish_release" not in dispatch_inputs(legacy),
                    "the 6.18 line has no publish switch",
                    "it publishes nothing, so a switch would be a lie")
-
-    legacy_uploads = {str((step.get("with") or {}).get("name") or "")
-                      for job, step in steps_of(legacy)
-                      if "upload-artifact" in str(step.get("uses") or "")}
-    report.require(LEGACY_ARTIFACT in legacy_uploads,
-                   "the 6.18 line still uploads its firmware",
-                   f"it uploads {sorted(legacy_uploads)}")
 
     export_text = step_run_text(publish, "build", "Validate and export the partitions")
     exported = [name for name in FLASH_FILES if name in export_text]

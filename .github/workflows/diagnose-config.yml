@@ -1,18 +1,15 @@
 name: ZX279133 Diagnose Config
 
-# Fast, build-free answers to the two things that broke the flash packaging job:
-#   1. which CONFIG_TARGET_ROOTFS_* symbols actually survive `make defconfig`,
-#      and what pins them (cnjn's target.mk vs the seed config);
-#   2. whether any feed here provides a kexec binary for the serial-free trial.
-# Runs in minutes because it never compiles OpenWrt.
+# This line is retired with the 6.18 generation it diagnosed.  It read
+# the 6.18 kernel tree, prepared it with the 6.18 version lock and
+# overlaid the 6.18 driver tree; all of those are gone, and a diagnosis
+# that cannot reproduce the tree it is about is not a diagnosis.
+#
+# It is triggered by hand only, and it reports what the 6.18 line was.
+# The 7.3 line's own diagnosis lives in build-sk-d840n-73.yml.
 
 on:
   workflow_dispatch:
-  # pushing this file runs it once, so a diagnosis does not need an interactive
-  # dispatch click
-  push:
-    paths:
-      - .github/workflows/diagnose-config.yml
 
 env:
   IW_URL: https://github.com/cnjn/ImmortalWrt
@@ -25,88 +22,21 @@ env:
   KVER: '6.18.60'
 
 jobs:
-  probe:
-    name: config
+  retired:
+    name: retired (6.18)
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-
-      - name: Build essentials only
-        env:
-          DEBIAN_FRONTEND: noninteractive
+      - name: What this line is now
         run: |
-          sudo -E apt-get -qq update
-          sudo -E apt-get -qq install -y --no-install-recommends \
-            build-essential libncurses-dev libssl-dev zlib1g-dev bzip2 unzip \
-            subversion git curl rsync time file cpio libelf-dev
-
-      - name: Clone sources
+          echo "The 6.18 line is retired: no longer maintained, no longer"
+          echo "built, no longer published.  The release line is"
+          echo "build-sk-d840n-73.yml (Linux 7.3.4); the last 6.18 releases"
+          echo "are on the Releases page, kept as an archive."
+      - name: The gates that still apply to it
         run: |
-          git clone --depth 1 -b "$IW_BRANCH" "$IW_URL" openwrt
-          git -C openwrt fetch --depth 1 origin "$IW_SHA"
-          git -C openwrt checkout --detach "$IW_SHA"
-          test "$(git -C openwrt rev-parse HEAD)" = "$IW_SHA"
-          git clone --branch "$KERNEL_BRANCH" --recurse-submodules "$KERNEL_URL" linux-mainline-zte-zxslc-sr1010
-          git -C "$KERNEL_SOURCE_DIR" checkout --detach "$KERNEL_SHA"
-          test "$(git -C "$KERNEL_SOURCE_DIR" rev-parse HEAD)" = "$KERNEL_SHA"
-
-      - name: Apply checksum-pinned official stable updates
-        run: |
-          python3 tools/prepare-sk-kernel.py --tree "$KERNEL_SOURCE_DIR" --version "$KVER" --openwrt openwrt
-          test "$(make -s -C "$KERNEL_SOURCE_DIR" kernelversion)" = "$KVER"
-
-      - name: Apply overlays
-        run: |
-          cp -a kernel-overlays/. "$KERNEL_SOURCE_DIR"/
-          cp -a overlays/. openwrt/
-
-      - name: What pins the rootfs symbols
-        working-directory: openwrt
-        run: |
-          echo "### who declares TARGET_ROOTFS_*"
-          grep -rn --include=Config.in --include=Config.in.* -E 'config TARGET_ROOTFS_(JFFS2|SQUASHFS|INITRAMFS|TARGZ)' . || echo none
-          echo "### zte target files"
-          ls target/linux/zte target/linux/zte/zx279133 2>/dev/null
-          echo "### target.mk"
-          cat target/linux/zte/zx279133/target.mk 2>/dev/null || true
-          echo "### any rootfs/FEATURES forcing"
-          grep -rn -E 'ROOTFS|FEATURES|JFFS2' target/linux/zte/ | grep -v image/Makefile || true
-          echo "### seed config rootfs lines"
-          grep -nE 'ROOTFS|JFFS2|SQUASHFS' configs/zte_zx279133_sr1010_initramfs.config || echo "seed has none"
-
-      - name: Is there a kexec package anywhere
-        run: |
-          cd openwrt
-          ./scripts/feeds update -a >/dev/null
-          ./scripts/feeds install -a >/dev/null
-          echo "### feed dirs holding kexec"
-          find feeds -maxdepth 4 -iname 'kexec*' -not -path '*/.git/*' || true
-          echo "### feeds search"
-          ./scripts/feeds search kexec 2>/dev/null | head -20 || true
-          echo "### any PROVIDER lines"
-          grep -rn 'Package/kexec' feeds/*/admin feeds/*/utils 2>/dev/null | head -10 || true
-
-      # Match the real build: feed install alone does not install our pinned
-      # Argon recipe, whose compatibility package the ONU UI depends on.
-      - name: Prepare pinned management UI
-        run: sh scripts/prepare-sk-d840n-ui.sh "$GITHUB_WORKSPACE/openwrt"
-
-      - name: defconfig in flash mode
-        run: |
-          sh scripts/configure-sk-d840n.sh \
-            "$GITHUB_WORKSPACE/openwrt" \
-            "$GITHUB_WORKSPACE/$KERNEL_SOURCE_DIR" flash
-          cd openwrt
-          echo "### resolved rootfs symbols (flash)"
-          grep -nE 'CONFIG_TARGET_ROOTFS|CONFIG_TARGET_IMAGES|JFFS2' .config || echo "NO rootfs symbols at all"
-
-      - name: defconfig in initramfs mode
-        run: |
-          sh scripts/configure-sk-d840n.sh \
-            "$GITHUB_WORKSPACE/openwrt" \
-            "$GITHUB_WORKSPACE/$KERNEL_SOURCE_DIR" initramfs
-          cd openwrt
-          echo "### resolved rootfs symbols (initramfs)"
-          grep -nE 'CONFIG_TARGET_ROOTFS|CONFIG_TARGET_IMAGES|JFFS2' .config || echo "NO rootfs symbols at all"
-          echo "### filesystem list the image build will use"
-          grep -rn 'fs-types-' include/image.mk | head
+          trap 'echo "::error::the gate that failed: ${BASH_COMMAND}"' ERR
+          python3 tools/check-sk-release-line.py --tree "$GITHUB_WORKSPACE"
+          python3 tests/test_sk_workflows.py
+          python3 tests/test_sk_release_line.py --tree "$GITHUB_WORKSPACE"

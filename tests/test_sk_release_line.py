@@ -98,9 +98,10 @@ class ReleaseLineControl(unittest.TestCase):
 
     def test_a_publish_step_in_the_6_18_line_is_noticed(self):
         texts = dict(self.texts)
-        self.assertIn("\n  bootweb:\n", texts[LEGACY])
-        texts[LEGACY] = texts[LEGACY].replace("\n  bootweb:\n",
-                                              "\n" + PUBLISH_STEP + "\n  bootweb:\n", 1)
+        self.assertIn("\n      - uses: actions/checkout@v4\n", texts[LEGACY])
+        texts[LEGACY] = texts[LEGACY].replace(
+            "\n      - uses: actions/checkout@v4\n",
+            "\n" + PUBLISH_STEP + "      - uses: actions/checkout@v4\n", 1)
         failures = self.run_gate(texts)
         self.assertIn("the 6.18 line publishes nothing", failures)
         self.assertIn("the 7.3 line is the only line that publishes", failures)
@@ -139,9 +140,15 @@ class ReleaseLineControl(unittest.TestCase):
         self.assertIn("the 7.3 release body does not name the other line's kernel",
                       failures)
 
-    def test_the_6_18_line_that_stopped_uploading_is_noticed(self):
-        texts = self.mutate(LEGACY, "name: sk-d840n-" + MODE, "name: sk-d840n-nothing")
-        self.assertIn("the 6.18 line still uploads its firmware",
+    def test_a_publish_switch_in_the_6_18_line_is_noticed(self):
+        # The retired line publishes nothing, so a switch on it would be a
+        # lie - and a lie that looks like the release line's own switch.
+        texts = dict(self.texts)
+        self.assertIn("\n  workflow_dispatch:\n", texts[LEGACY])
+        texts[LEGACY] = texts[LEGACY].replace(
+            "\n  workflow_dispatch:\n",
+            "\n  workflow_dispatch:\n    inputs:\n" + PUBLISH_INPUT, 1)
+        self.assertIn("the 6.18 line has no publish switch",
                       self.run_gate(texts))
 
     def test_a_gate_called_with_an_option_it_does_not_take_is_noticed(self):

@@ -57,6 +57,10 @@ on:
       # gate reads this line's workflow - is why a broken publish
       # condition survived a commit without anything noticing.
       - .github/workflows/build-sk-d840n.yml
+      # The release line gate reads every workflow file in the repository,
+      # because it has to know which of them publish.  So a change to any
+      # of them changes what that gate says, and it has to start a build.
+      - .github/workflows/**
       # The checkout rules decide the bytes of every file below, so a change
       # to them is a change to what the build reads - and it has to start a
       # build, or the image is built from a checkout a fresh clone would not
@@ -219,7 +223,7 @@ on:
       # a file the workflow runs changes what the build checks, so it has to
       # start a build - and these ones did not, so a fix to the LED gate or
       # to the partition export would have been pushed and never run.
-      - tests/test_sk_kernel.py
+      - tests/test_sk_publish_conditions.py
       - tests/test_sk_led_dts_gate.py
       - tests/test_sk_layout.py
       - tests/test_sk_uboot.py
@@ -339,7 +343,7 @@ jobs:
           # that machine can read.  The annotations of a check run are
           # public, and this is what says it.
           trap 'echo "::error::the gate that failed: ${BASH_COMMAND}"' ERR
-          python3 tests/test_sk_kernel.py
+          python3 tests/test_sk_publish_conditions.py
           python3 tests/test_sk_kcheck.py
           python3 tests/test_sk_led_dts_gate.py
           python3 tests/test_sk_layout.py
@@ -868,6 +872,9 @@ jobs:
             --config openwrt/target/linux/zte/zx279133/config-7.3 \
             --file drivers/clk/clk-zx279133.c \
             --file drivers/crypto/zx279133-ipsec-kat.c \
+            # The Unim SPI-NAND driver: the board's own, and the 7.3 tree
+            # has no driver for this flash, so the board layer carries it.
+            --file drivers/mtd/nand/spi/unim.c \
             --file drivers/net/ethernet/zte/zx279133-idm.c \
             --file drivers/net/ethernet/zte/zx279133-mac.c \
             --file drivers/net/ethernet/zte/zx279133-main.c \
@@ -877,6 +884,11 @@ jobs:
             --file drivers/net/ethernet/zte/zx279133-pon.c \
             --file drivers/net/ethernet/zte/zx279133-switch.c \
             --file drivers/net/ethernet/zte/zxpon.c \
+            # The Uni SerDes PHY: this repository's copy, not the tree's.
+            # The tree's own 7.3 PHY carries only the vendor's 10G profile,
+            # and this one carries the 1G profile measured off the board -
+            # the copper side of the board hangs on the UNI SerDes.
+            --file drivers/phy/zte/phy-zx279133-uni-serdes.c \
             --gen "$RUNNER_TEMP/kcheck-73"
 
       # The gate that reads the machine code of the conduit's open runs at the
