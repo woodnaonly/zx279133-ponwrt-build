@@ -154,8 +154,8 @@
     },
     {
       "file": "340-sk-zx279133-bosa-optical.patch",
-      "sha256": "ea49f0a667d495cf130c6f4934403cc99d5b4e7e3b1db540283684a8079582cb",
-      "bytes": 27735,
+      "sha256": "3c86964957120e489e09512f95e07d640703dd5cf667b2c5a932c0ff1fef031d",
+      "bytes": 27983,
       "what": "Add LSP1 I2C0 clock/reset (0x14f0000c), pinctrl i2c0 mux (p0-6/p0-7), the ZX279133/ZX296718 I2C controller driver (0x14f03000), the GN28L95/96/SFF-8472 optical BOSA frontend driver (eye-safe default TX disable, live DDM hwmon telemetry and exported capability/diag API), and the disabled i2c0 node in zx279133.dtsi."
     }
   ]

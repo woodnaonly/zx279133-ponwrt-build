@@ -83,6 +83,8 @@ def check_repo():
     for tok in (
         "ZX279133_I2C0_CLK_CTRL", "0x0c", "i2c@14f03000", "zte,zx279133-i2c",
         "zte,zx279133-bosa", "BOSA_CTRL_SOFT_TX_DIS", "GN28L95",
+        "i2c0_pins: i2c0-pins {", "case ZX279133_MUX_I2C0:",
+        "zx279133_set_pin_mux(pctldev, group, 0);",
         "EXPORT_SYMBOL_GPL(zx279133_bosa_get_caps)",
         "EXPORT_SYMBOL_GPL(zx279133_bosa_get_diag)",
     ):

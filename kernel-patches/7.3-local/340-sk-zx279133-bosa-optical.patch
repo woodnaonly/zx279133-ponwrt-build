@@ -110,17 +110,32 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
  };
  
  static const struct zx279133_mux_range zx279133_mux_ranges[][6] = {
-@@ -218,6 +225,7 @@
- 		return zx279133_set_pin_mux(pctldev, group,
- 					     pinctrl->gpio_mux[group]);
- 	case ZX279133_MUX_SPIFC:
+@@ -227,6 +234,10 @@
+ 		if (group == 12 || group == 13)
+ 			return zx279133_set_pin_mux(pctldev, group, 2);
+ 		return -EINVAL;
 +	case ZX279133_MUX_I2C0:
- 		if (group < 52 || group > 57)
- 			return -EINVAL;
- 		return zx279133_set_pin_mux(pctldev, group, 1);
++		if (group != 6 && group != 7)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
+ 	default:
+ 		return -EINVAL;
+ 	}
 --- a/arch/arm64/boot/dts/zte/zx279133.dtsi
 +++ b/arch/arm64/boot/dts/zte/zx279133.dtsi
-@@ -446,6 +446,22 @@
+@@ -268,6 +268,11 @@
+ 				function = "pwm";
+ 				pins = "p0-8", "p0-9", "p0-12", "p0-13";
+ 			};
++
++			i2c0_pins: i2c0-pins {
++				function = "i2c0";
++				pins = "p0-6", "p0-7";
++			};
+ 		};
+ 
+ 		gpio0: gpio@10d10000 {
+@@ -446,6 +451,22 @@
  				 <&lsp1_clk ZX279133_LSP1_CLK_MDIO1_WCLK>;
  			clock-names = "pclk", "wclk";
  			resets = <&lsp1_clk ZX279133_LSP1_RESET_MDIO1>;
