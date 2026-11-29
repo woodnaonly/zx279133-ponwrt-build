@@ -68,6 +68,7 @@ class Model:
         self.writes = []
         self.btll_writes = []
         self.reads = []
+        self.pd_status = []
         self.now = 0
         self.u.mem_map(0x10000, 0x40000)
         self.u.mem_map(STACK, 0x10000)
@@ -117,6 +118,8 @@ class Model:
         assert self.u.mem_read(self.dma + 0x80000, 16) == self.key
         self.write32(QC + count, 2 if self.scenario == "count" else 1)
         self.write32(QC + complete, self.dma + (0x40 if self.scenario == "address" else 0))
+        if self.scenario == "status":
+            uc.mem_write(self.dma + 0x1e, bytes.fromhex("1102"))
         if self.scenario != "data":
             uc.mem_write(self.dma + 0x1f0040, self.output)
 
@@ -138,6 +141,10 @@ class Model:
         elif name == "ktime_get":
             result = self.now
             self.now += 5_000_000
+        elif name == "_dev_info":
+            prefix = b"%s: PD completion status %"
+            if bytes(uc.mem_read(x1, len(prefix))) == prefix:
+                self.pd_status.append(uc.reg_read(UC_ARM64_REG_X3))
         uc.reg_write(UC_ARM64_REG_X0, result)
         uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
 
@@ -187,16 +194,17 @@ def check(elf, ko):
         _, request, submit, complete, credit = QUEUES[decrypt]
         submission = [(request, 1), (submit, DDR)]
         cases = (("ok", 0), ("stale", -16), ("pending", -16), ("timeout", -110), ("cancel", -125),
-                 ("count", -5), ("address", -5), ("data", -74))
+                 ("count", -5), ("address", -5), ("data", -74), ("status", 0))
         for scenario, ret in cases:
             m = Model(elf, decrypt, scenario)
             m.run(decrypt, ret)
             no_submit = scenario in ("stale", "pending")
             writes = [] if no_submit else list(submission)
-            if scenario in ("ok", "data"):
+            if scenario in ("ok", "data", "status"):
                 writes.append((credit, 1))
             assert m.writes == writes, (scenario, m.writes)
-            assert (complete in m.reads) == (scenario in ("ok", "address", "data"))
+            assert (complete in m.reads) == (scenario in ("ok", "address", "data", "status"))
+            assert m.pd_status == {"status": [0x1102], "ok": [0], "data": [0]}.get(scenario, [])
             if no_submit:
                 assert m.u.mem_read(DDR, 128) == b"\xa5" * 128
             if scenario == "ok":
@@ -209,11 +217,12 @@ def check(elf, ko):
             print(f"{vendor['direction']}: {scenario}: OK")
 
         dma = 0x9a300000
-        m = Model(elf, decrypt, "ok", dma=dma)
+        m = Model(elf, decrypt, "status", dma=dma)
         m.call("zx_init", 0, BTLL, SEC, QC, dma)
         assert m.result() == 0 and (0x1c0, dma >> 16) in m.writes
         m.writes.clear()
         m.run(decrypt, 0, coherent=True)
+        assert m.pd_status == [0x1102]
         assert m.writes == [(request, 1), (submit, dma), (credit, 1)]
         assert struct.unpack(">I", m.u.mem_read(dma + 0x24, 4))[0] == dma + 0x40
         for field, off in ((0x08, 0x1f0000), (0x30, 0x80000), (0x34, 0x120000), (0x38, 0x1f0040)):

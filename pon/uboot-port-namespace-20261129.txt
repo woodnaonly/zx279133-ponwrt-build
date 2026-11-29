@@ -1,0 +1,315 @@
+# SK-D840N: the board's own U-Boot session, read out of the board.
+#
+# Source log:  ..\staging\ctl\serial.log
+# Log size:    3019241 bytes
+# Log sha256:  f07f39b1ee17f3415f6c5043fb6d71e8292ff33f61816527446d8c4e429a322e
+# Loader:      U-Boot 2021.01-svn308776 (Apr 17 2025 - 16:09:35 +0800)
+#
+# The lines below are the board's own output.  The relay's own
+# bookkeeping markers are removed; nothing else is edited.  The
+# commands that were sent, in order:
+#   help
+#   spa_port_attr_op
+#   idm_tx_outport
+#   pvt_133
+#   spa_port_attr_op help
+#   md.l 0x192802c8 2
+#   md.l 0x19280000 8
+#   md.l 0x19000084 2
+#   zxvid getall
+#   spa_port_attr_op get_port_attr 5 5
+#   spa_port_attr_op get_port_attr 15 5
+#   fpga -r 2 0x2802c8 1
+#   fpga -r 2 0x2c8 1
+#
+# Reproduce with:
+#   python tools/extract-sk-uboot-ports.py <this log>
+#       -o pon/uboot-port-namespace-20261129.txt
+#
+help
+
+?         - alias for 'help'
+
+base      - print or set address offset
+
+bdinfo    - print Board Info structure
+
+bootm     - boot application image from memory
+
+bootp     - boot image via network using BOOTP/TFTP protocol
+
+cmp       - memory compare
+
+cp        - memory copy
+
+crc32     - checksum calculation
+
+dcache    - enable or disable data cache
+
+dm        - Driver model low level access
+
+downver   - upgrade images for chip
+
+editenv   - edit environment variable
+
+env       - environment
+
+handling commands
+
+fdt       - flattened device tree utility commands
+
+fpga      - help   fpga -r [module 0:pon 1:pps 2:nppt 3:rgmii 4:xpcs 5:uniserdes 6:ponserdes 7:top_crm 8:sys_ctrl][reg - %%x] [number - %%d]  fpga -w [module 0:pon 1:pps 2:nppt 3:rgmii 4:xpcs 5:uniserdes 6:ponserdes 7:top_crm 8:sys_ctrl][reg - %%x] [data - %%x]
+
+help      - print command description/usage
+
+icache    - enable or disable instruction cache
+
+idm_rx_debug- set idm rx debug
+
+idm_tx_debug- set idm tx debug
+
+idm_tx_outport- set idm tx outport
+
+loadb     - load binary file over serial line (kermit mode)
+
+loads     - load S-Record file over serial line
+
+loadx     - load binary file over serial line (xmodem mode)
+
+loady     - load binary file over serial line (ymodem mode)
+
+loop      - infinite loop on address range
+
+mcupg     -  multicast upgrade
+
+md        - memory display
+
+memtester - do memory test
+
+mii       - MII utility commands
+
+mm        - memory modify (auto-incrementing address)
+
+mtd       - MTD utils
+
+mw        - memory write (fill)
+
+nand      - NAND sub-system
+
+nboot     - boot from NAND device
+
+netdebug  - set net debug count
+
+nm        - memory modify (constant address)
+
+np_init   - set net debug count
+
+panic     - Panic with optional message
+
+ping      - send ICMP ECHO_REQUEST to network host
+
+printenv  - print environment variables
+
+pserdes   - pserdes init_change [mode]
+
+pserdes_133- pserdes init_change [mode]
+
+pvt_133   - PVT utility commands for 133
+
+pwm       - PWM utility commands
+
+reset     - Perform RESET of the CPU
+
+run       - run commands in an environment variable
+
+saveenv   - save environment variables to persistent storage
+
+setenv    - set environment variables
+
+sky_bakeup_info- sky bake up all the info
+
+smac_check_phy- smac check phy
+
+smhload   - load a file using semihosting
+
+spa_port_attr_op- help spa_port_attr_op set_port_attr [data] [mem_id] [port_attr_id]spa_port_attr_op get_port_attr [mem_id] [port_attr_id]
+
+submpasswd- Set uboot menu password for safe boot mode
+
+swsfmd    - Manually switch to safe boot mode
+
+tftpboot  - boot image via network using TFTP protocol
+
+up_mode   - up_mode  - up_mode set/get
+
+
+
+userdes   - help userdes init_change [uni][mode], MODE_SGMII 0, MODE_HSGMII 1,MODE_USXGMII_2P5G 2,MODE_5GBASE_R 3,MODE_USXGMII_5G 4,MODE_10GBASE_R 5,MODE_USXGMII_10G 6
+
+userdes_133- userdes_133 init_change [mode]
+
+version   - print monitor, compiler and linker version
+
+xmac_test - help xmac_test set_ponserdes_to_xmac1 [en]xmac_test xmac_work_mode_set [xmac_id] [work_mode]
+
+zxboot    - boot zx soc images
+
+zxvid     - zxvid get|set|getall
+
+=>
+
+
+
+spa_port_attr_op
+
+error
+
+=>
+
+
+
+
+
+idm_tx_outport
+
+current idm tx outport is 4
+
+=>
+
+
+
+
+
+pvt_133
+
+pvt_133 - PVT utility commands for 133
+
+
+
+Usage:
+
+pvt_133 get                  - display all sensor info
+
+
+
+=>
+
+
+
+
+
+spa_port_attr_op help
+
+
+
+-----------MEMID------------------
+
+PON0_MEMID=0
+
+SMAC0_MEMID=1
+
+SMAC1_MEMID=2
+
+SMAC2_MEMID=3
+
+SMAC3_MEMID=4
+
+XMAC0_MEMID=5
+
+XMAC1_MEMID=6
+
+RGMII1_MEMID=7
+
+LOOP_SOPC_MEMID=8
+
+XMAC_B_MEMID=10
+
+PON_PTL_MEMID=12
+
+PON1_MEMID=14
+
+CPU_MEMID=15
+
+WIFI0_MEMID=16
+
+WIFI33_MEMID=48
+
+WOE0_MEMID=49
+
+WOE1_MEMID=50
+
+WOE2_MEMID=51
+
+WOE3_MEMID=52
+
+WOE4_MEMID=53
+
+WOE5_MEMID=54
+
+VIR_ERR_PORT=63
+
+PKT_TYPE_TABLE_MEMID=64
+
+
+
+------------port_attr_id------------------
+
+TLB_VLD=0
+
+PC=1NPPU_DIR_EN=2FLOWNUM=3COS=4OUTPUT_PORT=5RSV0=6CRC_ADD_EN=7ICU_COS_GET_EN=8ICU_PRI_CFG=9VLAN_FILTER_MOD=10QUEUE_ID=11BPDU_TRAP_EN=12PAE_TRAP_EN=13DFT_PRI=14RSV1=15PORT_PVID_UNTAG=16PORT_DMAC_OFFSET=17PORT_TPID_SEL_CFG0_1=18UDF_RULE_OFFSET_TYPE0_7=19UDF_RULE0_1_REG=20UDF_RULE2_3_REG=21UDF_RULE4_5_REG=22UDF_RULE6_7_REG=23IP_LMT_CFG_TAG_FILTER=24IP_LMT_V4SIP_EN=25IP_LMT_V4SIP_IN_CFG=26IP_LMT_V4SIP_OUT_CFG=27IP_LMT_V4SIP_RANGE_SEL=28IP_LMT_V4DIP_EN=29IP_LMT_V4DIP_IN_CFG=30IP_LMT_V4DIP_OUT_CFG=31IP_LMT_V4DIP_RANGE_SEL=32IP_LMT_V6SIP_EN=33IP_LMT_V6SIP_IN_CFG=34IP_LMT_V6SIP_OUT_CFG=35IP_LMT_V6SIP_RANGE_SEL=36IP_LMT_V6DIP_EN=37IP_LMT_V6DIP_IN_CFG=38IP_LMT_V6DIP_OUT_CFG=39IP_LMT_V6DIP_RANGE_SEL=40TAG_FILTER=41PKTLEN_FILTER=42COLOR=43IP_SPEED_LIMIT_MODE=44IP_SPEED_LIMIT_VLD0=45IP_SPEED_LIMIT_VLD1=46MAC_INFO=471_TPID_SEL0=481_TPID_SEL1=491_TPID_SEL2=501_TPID_SEL3=512_TPID_SEL0=522_TPID_SEL1=532_TPID_SEL2=542_TPID_SEL3=553_TPID_SEL0=563_TPID_SEL1=573_TPID_SEL2=583_TPID_SEL3=594_TPID_SEL0=604_TPID_SEL1=614_TPID_SEL2=624_TPID_SEL3=635_TPID_SEL0=645_TPID_SEL1=655_TPID_SEL2=665_TPID_SEL3=67USER_DEF_AREA0=68USER_DEF_AREA1=69USER_DEF_AREA2=70USER_DEF_AREA3=71LLID=72LLC_EN=73=>
+
+=>
+
+=>
+
+
+
+md.l 0x192802c8 2
+
+192802c8: 00112233 06304922                      3".."I0.
+
+=>
+
+md.l 0x19280000 8
+
+19280000: 03c30007 00000000 00000000 04000000    ................
+
+19280010: 00000020 00010001 00010001 00010001     ...............
+
+=>
+
+md.l 0x19000084 2
+
+19000084: 00000000 00000071                      ....q...
+
+=>
+
+zxvid getall
+
+[soft vid:0x00000001]----boardtype:
+
+=>
+
+spa_port_attr_op get_port_attr 5 5
+
+port = 5, port_attr_id = 5, data =0
+
+=>
+
+spa_port_attr_op get_port_attr 15 5
+
+port = 15, port_attr_id = 5, data =0
+
+=>
+
+fpga -r 2 0x2802c8 1
+
+fpga read:module:2 reg=0x002802c8, value=0x00000000
+
+=>
+
+fpga -r 2 0x2c8 1
+
+fpga read:module:2 reg=0x000002c8, value=0x00000000
+
+=>

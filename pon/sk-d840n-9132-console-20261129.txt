@@ -1,0 +1,308 @@
+# SK-D840N: the 9132 console read on the board, 2026-11-29
+#
+# The console is /sys/kernel/debug/zx279133-9132.  It is in the
+# 7.3 line because of
+# kernel-patches/7.3-local/280-sk-9132-nppt-console.patch, and
+# the session below is the one of the RAM-only diagnostic image
+# r7, with the switch's tables programmed by the driver.
+#
+# Cut out of a serial log by tools/extract-sk-9132-console.py.
+# source: C:\UGit\openwrt\SK-D840N\staging\ctl\serial.log
+# source sha256: c309122a6e10c67af9db347ec5abff411ff484e730ff8f38e6d78c186d28b917
+# source bytes: 3302196
+#
+# The commands that were written to the file:
+#   echo 'regs 0x1000 16' > /sys/kernel/debug/zx279133-9132
+#   echo 'eg 0x27 0 8' > /sys/kernel/debug/zx279133-9132
+#   echo 'reg 0x0' > /sys/kernel/debug/zx279133-9132
+#   mount | grep -i debug; ls -ld /sys/kernel/debug /sys/kernel/debug/zx279133-9132; ls -l /sys/kernel/debug/ | head -6
+#   cat /sys/kernel/debug/zx279133-9132
+#   busybox mkdir -p /sys/kernel/debug; busybox mount -t debugfs none /sys/kernel/debug; busybox ls /sys/kernel/debug | busybox grep 9132; busybox cat /sys/kernel/debug/zx279133-9132
+#   busybox echo 'reg 0x1000' > /sys/kernel/debug/zx279133-9132; busybox echo 'reg 0x2000' > /sys/kernel/debug/zx279133-9132; busybox echo 'regs 0x1000 16' > /sys/kernel/debug/zx279133-9132; busybox echo 'regs 0x2000 16' > /sys/kernel/debug/zx279133-9132;
+#   busybox echo 'r 1 19' > /sys/kernel/debug/zx279133-9132; busybox echo 'r 15 19' > /sys/kernel/debug/zx279133-9132; busybox echo 'r 32 0x10000' > /sys/kernel/debug/zx279133-9132; busybox echo 'r 32 0' > /sys/kernel/debug/zx279133-9132; busybox echo 'r 0 0x1000' > /sys/kernel/debug/zx279133-9132;
+#   busybox echo 'regs 0x1000 96' > /sys/kernel/debug/zx279133-9132; busybox echo 'regs 0x1180 96' > /sys/kernel/debug/zx279133-9132;
+#   busybox echo 'r 1 0x100' > /sys/kernel/debug/zx279133-9132; busybox echo 'r 1 32' > /sys/kernel/debug/zx279133-9132; busybox echo 'r 1 33' > /sys/kernel/debug/zx279133-9132; busybox echo 'r 33 0' > /sys/kernel/debug/zx279133-9132; busybox echo 'r 40 0' > /sys/kernel/debug/zx279133-9132; busybox echo 'r 8 0' > /sys/kernel/debug/zx279133-9132;
+#   for m in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do busybox echo "r $m 19" > /sys/kernel/debug/zx279133-9132; done; busybox echo 'eg 31 0 32' > /sys/kernel/debug/zx279133-9132; busybox echo 'eg 31 1 32' > /sys/kernel/debug/zx279133-9132; busybox echo 'eg 31 2 32' > /sys/kernel/debug/zx279133-9132; busybox echo 'eg 24 0 2' > /sys/kernel/debug/zx279133-9132; busybox echo 'eg 24 128 2' > /sys/kernel/debug/zx279133-9132; busybox echo 'eg 27 0 16' > /sys/kernel/debug/zx279133-9132;
+
+ERAM tables (id, base block, bits per entry)
+  0x00    25089  128
+  0x04    29185   16
+  0x06    30209  128
+  0x0a    19887   16
+  0x15    19863   16
+  0x16    19871   16
+  0x17    19879   16
+  0x18    19624    2
+  0x19    19752   32
+  0x1a    19816   16
+  0x1b    19820    1
+  0x1c    15496    2
+  0x1d    19852   16
+  0x1e    19911   64
+  0x1f    19975   32
+  0x20    19862    1
+  0x21    19943   64
+  0x22    19592  128
+  0x23    19860    1
+  0x24    19861    1
+  0x25    19903   16
+  0x26    19895   16
+  0x27    24071   16
+  0x28    24801    4
+  0x29    24207    8
+  0x2a    24209  128
+  0x2b    25057   64
+  0x6f    12288  128
+  0x70    13312  128
+  0x71    13824  128
+  0x72    14336  128
+  0x74    14848   64
+  0x75    14880  128
+  0x76    14912  128
+  0x77    14944  128
+  0x78    14976   32
+  0x79    14984  128
+  0x7a    15240  128
+  0x7b    24079  128
+  0x7c    24143  128
+  0x7d    24737  128
+
+soc reg 0x19001000 (nppt +0x001000) = 0x000000ff
+soc reg 0x19002000 (nppt +0x002000) = 0x00000000
+soc reg 0x19001000 (nppt +0x001000) = 0x00000008
+soc reg 0x19001004 (nppt +0x001004) = 0xffffffff
+soc reg 0x19001008 (nppt +0x001008) = 0x00002400
+soc reg 0x1900100c (nppt +0x00100c) = 0xffffffff
+soc reg 0x19001010 (nppt +0x001010) = 0x000f0146
+soc reg 0x19001014 (nppt +0x001014) = 0x00201000
+soc reg 0x19001018 (nppt +0x001018) = 0x00201000
+soc reg 0x1900101c (nppt +0x00101c) = 0x00201000
+soc reg 0x19001020 (nppt +0x001020) = 0x00201000
+soc reg 0x19001024 (nppt +0x001024) = 0x00a01000
+soc reg 0x19001028 (nppt +0x001028) = 0x00101000
+soc reg 0x1900102c (nppt +0x00102c) = 0x00101000
+soc reg 0x19001030 (nppt +0x001030) = 0x000001a0
+soc reg 0x19001034 (nppt +0x001034) = 0x00040000
+soc reg 0x19001038 (nppt +0x001038) = 0x00040000
+soc reg 0x1900103c (nppt +0x00103c) = 0x00040000
+soc reg 0x19002004 (nppt +0x002004) = 0x00000000
+soc reg 0x19002008 (nppt +0x002008) = 0x00000000
+soc reg 0x1900200c (nppt +0x00200c) = 0x00000000
+soc reg 0x19002010 (nppt +0x002010) = 0x00000000
+soc reg 0x19002014 (nppt +0x002014) = 0x00000000
+soc reg 0x19002018 (nppt +0x002018) = 0x00000000
+soc reg 0x1900201c (nppt +0x00201c) = 0x00000000
+soc reg 0x19002020 (nppt +0x002020) = 0x00000000
+soc reg 0x19002024 (nppt +0x002024) = 0x00000000
+soc reg 0x19002028 (nppt +0x002028) = 0x00000000
+soc reg 0x1900202c (nppt +0x00202c) = 0x00000000
+soc reg 0x19002030 (nppt +0x002030) = 0x00000000
+soc reg 0x19002034 (nppt +0x002034) = 0x00000000
+soc reg 0x19002038 (nppt +0x002038) = 0x00000000
+soc reg 0x1900203c (nppt +0x00203c) = 0x00000000
+9132 spa: mem 1 addr 19 = 0x96040001
+9132 spa: mem 15 addr 19 = 0x00000000
+9132 spa: mem 32 addr 65536 = 0x0000a6a5
+9132 spa: mem 32 addr 0 = 0x0000a6a5
+9132 spa: mem 0 addr 4096 = 0x0000a6a5
+soc reg 0x19001040 (nppt +0x001040) = 0x00040000
+soc reg 0x19001044 (nppt +0x001044) = 0x00000000
+soc reg 0x19001048 (nppt +0x001048) = 0x00000000
+soc reg 0x1900104c (nppt +0x00104c) = 0x00010000
+soc reg 0x19001050 (nppt +0x001050) = 0x56009000
+soc reg 0x19001054 (nppt +0x001054) = 0x9c200000
+soc reg 0x19001058 (nppt +0x001058) = 0x9c210000
+soc reg 0x1900105c (nppt +0x00105c) = 0x9cecc000
+soc reg 0x19001060 (nppt +0x001060) = 0x9c220000
+soc reg 0x19001064 (nppt +0x001064) = 0x9ce80000
+soc reg 0x19001068 (nppt +0x001068) = 0x26000840
+soc reg 0x1900106c (nppt +0x00106c) = 0x00000781
+soc reg 0x19001070 (nppt +0x001070) = 0x00000000
+soc reg 0x19001074 (nppt +0x001074) = 0x00000000
+soc reg 0x19001078 (nppt +0x001078) = 0x00000000
+soc reg 0x1900107c (nppt +0x00107c) = 0x00000000
+soc reg 0x19001080 (nppt +0x001080) = 0x000001fd
+soc reg 0x19001084 (nppt +0x001084) = 0x00000001
+soc reg 0x19001088 (nppt +0x001088) = 0x00000670
+soc reg 0x1900108c (nppt +0x00108c) = 0x00000071
+soc reg 0x19001090 (nppt +0x001090) = 0x00002c03
+soc reg 0x19001094 (nppt +0x001094) = 0x0000380b
+soc reg 0x19001098 (nppt +0x001098) = 0x0000069b
+soc reg 0x1900109c (nppt +0x00109c) = 0x0000069b
+soc reg 0x190010a0 (nppt +0x0010a0) = 0x00000000
+soc reg 0x190010a4 (nppt +0x0010a4) = 0x00000000
+soc reg 0x190010a8 (nppt +0x0010a8) = 0x00210fff
+soc reg 0x190010ac (nppt +0x0010ac) = 0x0000000f
+soc reg 0x190010b0 (nppt +0x0010b0) = 0x000000ff
+soc reg 0x190010b4 (nppt +0x0010b4) = 0x00000fff
+soc reg 0x190010b8 (nppt +0x0010b8) = 0x00000000
+soc reg 0x190010bc (nppt +0x0010bc) = 0x00000000
+soc reg 0x190010c0 (nppt +0x0010c0) = 0x00008000
+soc reg 0x190010c4 (nppt +0x0010c4) = 0x00000400
+soc reg 0x190010c8 (nppt +0x0010c8) = 0x00000000
+soc reg 0x190010cc (nppt +0x0010cc) = 0x00000000
+soc reg 0x190010d0 (nppt +0x0010d0) = 0x00000410
+soc reg 0x190010d4 (nppt +0x0010d4) = 0x00000410
+soc reg 0x190010d8 (nppt +0x0010d8) = 0x00020000
+soc reg 0x190010dc (nppt +0x0010dc) = 0x08280a19
+soc reg 0x190010e0 (nppt +0x0010e0) = 0x08280a19
+soc reg 0x190010e4 (nppt +0x0010e4) = 0x00000000
+soc reg 0x190010e8 (nppt +0x0010e8) = 0x000f4240
+soc reg 0x190010ec (nppt +0x0010ec) = 0x000f4240
+soc reg 0x190010f0 (nppt +0x0010f0) = 0x00000000
+soc reg 0x190010f4 (nppt +0x0010f4) = 0x00000000
+soc reg 0x190010f8 (nppt +0x0010f8) = 0x00030000
+soc reg 0x190010fc (nppt +0x0010fc) = 0x00000000
+soc reg 0x19001100 (nppt +0x001100) = 0x00000000
+soc reg 0x19001104 (nppt +0x001104) = 0x00000000
+soc reg 0x19001108 (nppt +0x001108) = 0x00000000
+soc reg 0x1900110c (nppt +0x00110c) = 0x00000000
+soc reg 0x19001110 (nppt +0x001110) = 0x00000000
+soc reg 0x19001114 (nppt +0x001114) = 0x00000000
+soc reg 0x19001118 (nppt +0x001118) = 0x00000000
+soc reg 0x1900111c (nppt +0x00111c) = 0x00000000
+soc reg 0x19001120 (nppt +0x001120) = 0x00000000
+soc reg 0x19001124 (nppt +0x001124) = 0x00000000
+soc reg 0x19001128 (nppt +0x001128) = 0x00000000
+soc reg 0x1900112c (nppt +0x00112c) = 0x00000000
+soc reg 0x19001130 (nppt +0x001130) = 0x00000000
+soc reg 0x19001134 (nppt +0x001134) = 0x00000000
+soc reg 0x19001138 (nppt +0x001138) = 0x00000000
+soc reg 0x1900113c (nppt +0x00113c) = 0x00000000
+soc reg 0x19001140 (nppt +0x001140) = 0x00000000
+soc reg 0x19001144 (nppt +0x001144) = 0x00000000
+soc reg 0x19001148 (nppt +0x001148) = 0x00000000
+soc reg 0x1900114c (nppt +0x00114c) = 0x00000000
+soc reg 0x19001150 (nppt +0x001150) = 0x00000000
+soc reg 0x19001154 (nppt +0x001154) = 0x00000000
+soc reg 0x19001158 (nppt +0x001158) = 0x00000000
+soc reg 0x1900115c (nppt +0x00115c) = 0x00000000
+soc reg 0x19001160 (nppt +0x001160) = 0x00000000
+soc reg 0x19001164 (nppt +0x001164) = 0x00000000
+soc reg 0x19001168 (nppt +0x001168) = 0x00000000
+soc reg 0x1900116c (nppt +0x00116c) = 0x00000000
+soc reg 0x19001170 (nppt +0x001170) = 0x00000000
+soc reg 0x19001174 (nppt +0x001174) = 0x00000000
+soc reg 0x19001178 (nppt +0x001178) = 0x00000000
+soc reg 0x1900117c (nppt +0x00117c) = 0x00000000
+soc reg 0x19001180 (nppt +0x001180) = 0x00000000
+soc reg 0x19001184 (nppt +0x001184) = 0x00000d55
+soc reg 0x19001188 (nppt +0x001188) = 0x0000000c
+soc reg 0x1900118c (nppt +0x00118c) = 0x00000001
+soc reg 0x19001190 (nppt +0x001190) = 0x00000000
+soc reg 0x19001194 (nppt +0x001194) = 0x00000000
+soc reg 0x19001198 (nppt +0x001198) = 0x00000000
+soc reg 0x1900119c (nppt +0x00119c) = 0x00000001
+soc reg 0x190011a0 (nppt +0x0011a0) = 0x00000001
+soc reg 0x190011a4 (nppt +0x0011a4) = 0x00000000
+soc reg 0x190011a8 (nppt +0x0011a8) = 0x00000000
+soc reg 0x190011ac (nppt +0x0011ac) = 0x00000000
+soc reg 0x190011b0 (nppt +0x0011b0) = 0x00000000
+soc reg 0x190011b4 (nppt +0x0011b4) = 0x00000000
+soc reg 0x190011b8 (nppt +0x0011b8) = 0x00000000
+soc reg 0x190011bc (nppt +0x0011bc) = 0x00000000
+soc reg 0x190011c0 (nppt +0x0011c0) = 0x00000000
+soc reg 0x190011c4 (nppt +0x0011c4) = 0x00000000
+soc reg 0x190011c8 (nppt +0x0011c8) = 0x00000000
+soc reg 0x190011cc (nppt +0x0011cc) = 0x00000000
+soc reg 0x190011d0 (nppt +0x0011d0) = 0x00000000
+soc reg 0x190011d4 (nppt +0x0011d4) = 0x00000000
+soc reg 0x190011d8 (nppt +0x0011d8) = 0x00000000
+soc reg 0x190011dc (nppt +0x0011dc) = 0x00000000
+soc reg 0x190011e0 (nppt +0x0011e0) = 0x00000000
+soc reg 0x190011e4 (nppt +0x0011e4) = 0x00000000
+soc reg 0x190011e8 (nppt +0x0011e8) = 0x00000000
+soc reg 0x190011ec (nppt +0x0011ec) = 0x00000000
+soc reg 0x190011f0 (nppt +0x0011f0) = 0x00000000
+soc reg 0x190011f4 (nppt +0x0011f4) = 0x00000000
+soc reg 0x190011f8 (nppt +0x0011f8) = 0x00000000
+soc reg 0x190011fc (nppt +0x0011fc) = 0x00000000
+soc reg 0x19001200 (nppt +0x001200) = 0x00000000
+soc reg 0x19001204 (nppt +0x001204) = 0x00000000
+soc reg 0x19001208 (nppt +0x001208) = 0x00000000
+soc reg 0x1900120c (nppt +0x00120c) = 0x00000000
+soc reg 0x19001210 (nppt +0x001210) = 0x00000000
+soc reg 0x19001214 (nppt +0x001214) = 0x00000000
+soc reg 0x19001218 (nppt +0x001218) = 0x00000000
+soc reg 0x1900121c (nppt +0x00121c) = 0x00000000
+soc reg 0x19001220 (nppt +0x001220) = 0x00000000
+soc reg 0x19001224 (nppt +0x001224) = 0x00000000
+soc reg 0x19001228 (nppt +0x001228) = 0x00000000
+soc reg 0x1900122c (nppt +0x00122c) = 0x00000000
+soc reg 0x19001230 (nppt +0x001230) = 0x00000000
+soc reg 0x19001234 (nppt +0x001234) = 0x00000000
+soc reg 0x19001238 (nppt +0x001238) = 0x00000000
+soc reg 0x1900123c (nppt +0x00123c) = 0x00000000
+soc reg 0x19001240 (nppt +0x001240) = 0x00000000
+soc reg 0x19001244 (nppt +0x001244) = 0x00000000
+soc reg 0x19001248 (nppt +0x001248) = 0x00000000
+soc reg 0x1900124c (nppt +0x00124c) = 0x00000000
+soc reg 0x19001250 (nppt +0x001250) = 0x00000000
+soc reg 0x19001254 (nppt +0x001254) = 0x00000000
+soc reg 0x19001258 (nppt +0x001258) = 0x00000000
+soc reg 0x1900125c (nppt +0x00125c) = 0x00000000
+soc reg 0x19001260 (nppt +0x001260) = 0x00000000
+soc reg 0x19001264 (nppt +0x001264) = 0x00000000
+soc reg 0x19001268 (nppt +0x001268) = 0x00000000
+soc reg 0x1900126c (nppt +0x00126c) = 0x00000000
+soc reg 0x19001270 (nppt +0x001270) = 0x00000000
+soc reg 0x19001274 (nppt +0x001274) = 0x00000000
+soc reg 0x19001278 (nppt +0x001278) = 0x00000000
+soc reg 0x1900127c (nppt +0x00127c) = 0x00000000
+soc reg 0x19001280 (nppt +0x001280) = 0x00000000
+soc reg 0x19001284 (nppt +0x001284) = 0x00000000
+soc reg 0x19001288 (nppt +0x001288) = 0x00000000
+soc reg 0x1900128c (nppt +0x00128c) = 0x00000000
+soc reg 0x19001290 (nppt +0x001290) = 0x00000000
+soc reg 0x19001294 (nppt +0x001294) = 0x00000000
+soc reg 0x19001298 (nppt +0x001298) = 0x00000000
+soc reg 0x1900129c (nppt +0x00129c) = 0x00000000
+soc reg 0x190012a0 (nppt +0x0012a0) = 0x00000000
+soc reg 0x190012a4 (nppt +0x0012a4) = 0x00000000
+soc reg 0x190012a8 (nppt +0x0012a8) = 0x00000000
+soc reg 0x190012ac (nppt +0x0012ac) = 0x00000000
+soc reg 0x190012b0 (nppt +0x0012b0) = 0x00000000
+soc reg 0x190012b4 (nppt +0x0012b4) = 0x00000000
+soc reg 0x190012b8 (nppt +0x0012b8) = 0x00000000
+soc reg 0x190012bc (nppt +0x0012bc) = 0x00000000
+soc reg 0x190012c0 (nppt +0x0012c0) = 0x00000000
+soc reg 0x190012c4 (nppt +0x0012c4) = 0x00000000
+soc reg 0x190012c8 (nppt +0x0012c8) = 0x00000000
+soc reg 0x190012cc (nppt +0x0012cc) = 0x00000000
+soc reg 0x190012d0 (nppt +0x0012d0) = 0x00000000
+soc reg 0x190012d4 (nppt +0x0012d4) = 0x00000000
+soc reg 0x190012d8 (nppt +0x0012d8) = 0x00000000
+soc reg 0x190012dc (nppt +0x0012dc) = 0x00000000
+soc reg 0x190012e0 (nppt +0x0012e0) = 0x00000000
+soc reg 0x190012e4 (nppt +0x0012e4) = 0x00000000
+soc reg 0x190012e8 (nppt +0x0012e8) = 0x00000000
+soc reg 0x190012ec (nppt +0x0012ec) = 0x00000000
+soc reg 0x190012f0 (nppt +0x0012f0) = 0x00000000
+soc reg 0x190012f4 (nppt +0x0012f4) = 0x00000000
+soc reg 0x190012f8 (nppt +0x0012f8) = 0x00000000
+soc reg 0x190012fc (nppt +0x0012fc) = 0x00000000
+9132 spa: mem 1 addr 256 = 0x0000a6a5
+9132 spa: mem 1 addr 32 = 0x00000000
+9132 spa: mem 1 addr 33 = 0x00000000
+9132 spa: mem 33 addr 0 = 0x0000a6a5
+9132 spa: mem 40 addr 0 = 0x0000a6a5
+9132 spa: mem 8 addr 0 = 0x00039b11
+9132 spa: mem 0 addr 19 = 0x00060000
+9132 spa: mem 2 addr 19 = 0x96040001
+9132 spa: mem 3 addr 19 = 0x96040001
+9132 spa: mem 4 addr 19 = 0x96040001
+9132 spa: mem 5 addr 19 = 0x96040001
+9132 spa: mem 6 addr 19 = 0x00000000
+9132 spa: mem 7 addr 19 = 0x00000000
+9132 spa: mem 8 addr 19 = 0x00000000
+9132 spa: mem 9 addr 19 = 0x00000000
+9132 spa: mem 10 addr 19 = 0x00042000
+9132 spa: mem 11 addr 19 = 0x00000000
+9132 spa: mem 12 addr 19 = 0x00000000
+9132 spa: mem 13 addr 19 = 0x00000000
+9132 spa: mem 14 addr 19 = 0x00060000
+eram table 0x1f entry 0 width 32 = 0x0
+eram table 0x1f entry 1 width 32 = 0x0
+eram table 0x1f entry 2 width 32 = 0x0
+eram table 0x18 entry 0 width 2 = 0x2
+eram table 0x18 entry 128 width 2 = 0x2

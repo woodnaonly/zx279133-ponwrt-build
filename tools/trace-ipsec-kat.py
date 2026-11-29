@@ -2,8 +2,8 @@
 """Trace factory synchronous and asynchronous IPsec requests in Unicorn.
 
 This is a probe of CPU-side encoding and ordering, not an engine emulator.
-Synchronous completion is synthesized; async runs stop at submission.
-It never performs encryption.
+Completions are synthesized. The optional IRQ trace runs the factory CPU
+handler with mock FIFO values and work allocation; it never performs crypto.
 """
 
 import argparse
@@ -28,6 +28,7 @@ MASK64 = (1 << 64) - 1
 SECTIONS = (".text", ".rodata", ".rodata.str1.1", ".data", ".bss")
 SUBMIT = {0x180000: (0x1000E0, 0x180020), 0x180010: (0x1000F0, 0x180030)}
 MODES = ("ecb", "cbc", "ctr")
+IRQ_SCENARIOS = ("empty", "valid", "bad-index", "no-memory")
 
 
 def cipher_opcode(ko, mode):
@@ -47,6 +48,8 @@ class Trace:
         self.extern = {}
         self.unmapped = {}
         self.mmio = []
+        self.work_items = []
+        self.allocate_work = False
         self.opcodes = {mode: cipher_opcode(ko, mode) for mode in MODES}
         self.synchronous = True
         for name in SECTIONS:
@@ -84,7 +87,7 @@ class Trace:
             s = names[info >> 32]
             op = info & 0xFFFFFFFF
             site = self.base[".text"] + off
-            if 0x12D8D4 <= off < 0x13396C:
+            if 0x12D8D4 <= off < 0x13396C or 0x13C298 <= off < 0x13C6EC:
                 if s["sec"] in self.base:
                     target = self.base[s["sec"]] + s["value"] + addend
                 elif s["sec"] == "UND" and s["name"]:
@@ -135,6 +138,19 @@ class Trace:
         elif name == "__ll_sc_atomic64_add":
             current, = struct.unpack("<Q", uc.mem_read(x1, 8))
             self.write64(x1, current + x0)
+        elif name == "kmem_cache_alloc":
+            uc.reg_write(UC_ARM64_REG_X0, WORK + 0x400 if self.allocate_work else 0)
+        elif name == "__ll_sc___cmpxchg_case_acq_4":
+            current = self.read32(x0)
+            if current == x1:
+                self.write32(x0, x2)
+            uc.reg_write(UC_ARM64_REG_X0, current)
+        elif name == "queue_work_on":
+            callback, = struct.unpack("<Q", uc.mem_read(x2 + 0x18, 8))
+            self.work_items.append({"cpu_argument": x0, "index": self.read32(x2 - 8),
+                                    "callback_offset": callback - self.base[".text"],
+                                    "mmio_before_queue": len(self.mmio)})
+            uc.reg_write(UC_ARM64_REG_X0, 1)
         else:
             raise RuntimeError(f"unexpected external call: {name} at {addr:#x}")
         uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
@@ -159,6 +175,7 @@ class Trace:
         self.u.emu_start(self.addr(sym), end, count=20000)
         if self.u.reg_read(UC_ARM64_REG_PC) != end:
             raise RuntimeError(f"instruction limit in {sym}")
+        return self.u.reg_read(UC_ARM64_REG_X0)
 
     def request(self, decrypt, mode="ecb", key_bytes=16, length=16, queue=None):
         self.synchronous = queue is None
@@ -211,6 +228,44 @@ class Trace:
                 "pd": dump(pd, 64), "khb": dump(khb, 64),
                 "key_context": dump(key, 32), "dynamic_context": dump(dyn, 32)}
 
+    def irq(self, decrypt, queue, scenario):
+        submitted = self.request(decrypt, queue=queue)
+        pd = submitted["addresses"]["pd"]
+        delta = 0x10 if decrypt else 0
+        count = ENGINE + 0x1000E0 + delta + 4 * queue
+        fifo = ENGINE + 0x180020 + delta + 4 * queue
+        ack = ENGINE + 0x1000A0 + delta + 4 * queue
+        fifo_value = 0xFFFFFFFF if scenario == "bad-index" else pd
+        if scenario != "empty":
+            self.write32(count, 1)
+            self.write32(fifo, fifo_value)
+        self.allocate_work = scenario != "no-memory"
+        self.mmio = []
+        result = self.run("crypt_irqcb", queue) & 0xFFFFFFFF
+        accesses = [(op, int(addr, 16), int(value, 16)) for op, addr, value in self.mmio]
+        expected = [("read", ENGINE + 0x1000F0 + 4 * queue, int(decrypt and scenario != "empty")),
+                    ("read", ENGINE + 0x1000E0 + 4 * queue, int(not decrypt and scenario != "empty"))]
+        if scenario != "empty":
+            expected.append(("read", fifo, fifo_value))
+        if scenario == "valid":
+            expected.append(("write", ack, 1))
+        if accesses != expected:
+            raise RuntimeError(f"unexpected IRQ MMIO for {scenario}: {self.mmio}")
+        if scenario == "valid":
+            if (len(self.work_items) != 1 or self.work_items[0]["callback_offset"] != 0x13CA68
+                    or self.work_items[0]["index"] != queue
+                    or self.work_items[0]["mmio_before_queue"] != 3):
+                raise RuntimeError(f"IRQ did not enqueue CPU work before ACK: {self.work_items}")
+        elif self.work_items:
+            raise RuntimeError(f"unexpected CPU work for {scenario}: {self.work_items}")
+        expected_result = 0 if scenario in ("valid", "empty") else 0xFFFFFFFF
+        if result != expected_result:
+            raise RuntimeError(f"unexpected IRQ return for {scenario}: {result:#x}")
+        return {"direction": submitted["direction"], "queue": queue, "scenario": scenario,
+                "completion_is_synthetic": True, "submit_mmio": submitted["mmio"],
+                "irq_mmio": self.mmio, "cpu_work": self.work_items,
+                "return": 0 if result == 0 else -1}
+
 
 def request_matrix(ko):
     lengths = {"ecb": (16, 32), "cbc": (16, 32), "ctr": (16, 31)}
@@ -225,12 +280,17 @@ def request_matrix(ko):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("module", type=Path, help="original SK-D840N np_133.ko")
-    parser.add_argument("--matrix", action="store_true", help="trace AES modes, key sizes and async queues")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--matrix", action="store_true", help="trace AES modes, key sizes and async queues")
+    modes.add_argument("--irq", action="store_true", help="trace factory CPU handling of mock completions")
     args = parser.parse_args()
     ko = Ko(args.module)
     if ko.machine != 183 or hashlib.sha256(ko.d).hexdigest() != FACTORY_SHA256:
         parser.error("unexpected vendor module; the trace is pinned to one build")
-    if args.matrix:
+    if args.irq:
+        result = [Trace(ko).irq(direction, queue, scenario) for direction in (False, True)
+                  for queue in (0, 1) for scenario in IRQ_SCENARIOS]
+    elif args.matrix:
         result = list(request_matrix(ko))
     else:
         result = [Trace(ko).request(direction) for direction in (False, True)]

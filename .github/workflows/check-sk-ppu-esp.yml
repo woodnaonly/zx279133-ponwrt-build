@@ -1,0 +1,101 @@
+name: Check the SK-D840N ESP capability gate
+
+# A fast gate for the NP ESP capability gate, for the same reason
+# check-zrec.yml exists: the verdict of this gate is what the whole ESP
+# line rests on, it costs seconds to run, and it is expensive to be wrong
+# about in either direction.
+#
+# The gate reads only what this repository carries: the microcode blob of
+# the board, the strings extracted from the factory driver, and the
+# board's own U-Boot session.  The parts that need the pinned decoder or
+# the SG350H baseline are not run here; they run where those files are.
+#
+# The paths below are the gate's surface: every file this job reads, and
+# every file that records what it found, is listed.  A change to any of
+# them has to run this gate again.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/check-sk-ppu-esp.yml
+      # the checkout rules decide the bytes of every file below
+      - .gitattributes
+      # the tools the gate runs or loads
+      - tools/check-sk-ppu-esp-capability.py
+      - tools/check-sk-ppu-replay.py
+      - tools/check-sk-ppu-dpi-capture.py
+      - tools/extract-sg350h-core-sdt.py
+      # the extractors that produced the evidence files
+      - tools/extract-sk-np-ipsec-strings.py
+      - tools/extract-sk-np-regdesc.py
+      - tools/extract-sk-uboot-ports.py
+      - tools/extract-sk-9132-console.py
+      # the gate's own tests
+      - tests/test_sk_ppu_esp_capability.py
+      - tests/test_sk_ppu_dpi_capture.py
+      - tests/test_sg350h_core_sdt.py
+      # the evidence the gate reads
+      - pon/np-133-ipsec-strings.txt
+      - pon/uboot-port-namespace-20261129.txt
+      - pon/uboot-nppt-window-20261129.txt
+      - pon/np-133-register-description.txt
+      - pon/sk-d840n-9132-console-20261129.txt
+      - overlays-73/target/linux/zte/zx279133/firmware/zte/zx279133/mcode_intel.bin
+      # where the verdict is written down
+      - docs/111-ipsec-port-bringup-notes.md
+      - docs/111-sk-d840n-npu-esp-handoff-20261129.md
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: the offline ESP capability gate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The gate's own tests
+        run: |
+          set -e
+          python3 tests/test_sk_ppu_esp_capability.py -v
+          python3 tests/test_sk_ppu_dpi_capture.py -v
+          python3 tests/test_sg350h_core_sdt.py -v
+
+      - name: The gate itself
+        run: |
+          set -e
+          python3 tools/check-sk-ppu-esp-capability.py \
+            overlays-73/target/linux/zte/zx279133/firmware/zte/zx279133/mcode_intel.bin \
+            --factory-strings pon/np-133-ipsec-strings.txt \
+            --board-ports pon/uboot-port-namespace-20261129.txt \
+            --register-description pon/np-133-register-description.txt \
+            --nppt-window pon/uboot-nppt-window-20261129.txt \
+            --console-session pon/sk-d840n-9132-console-20261129.txt \
+            > capability.json
+
+      - name: The verdict has to be the one that is written down
+        run: |
+          set -e
+          python3 - <<'PY'
+          import json
+
+          report = json.load(open("capability.json"))
+          verdict = report["verdict"]
+          print("%d blockers" % len(verdict["blockers"]))
+          for line in verdict["blockers"]:
+              print("  - %s" % line)
+          print("%d open leads" % len(verdict["open_leads"]))
+          for line in verdict["open_leads"]:
+              print("  - %s" % line)
+          # The counts are the assertion: a blocker that is gone has to
+          # be taken out of the documents in the same commit.
+          assert verdict["np_can_carry_esp"] is False, verdict
+          assert len(verdict["blockers"]) == 7, verdict["blockers"]
+          assert len(verdict["open_leads"]) == 3, verdict["open_leads"]
+          PY
+
+      - name: The replay model
+        run: python3 tools/check-sk-ppu-replay.py

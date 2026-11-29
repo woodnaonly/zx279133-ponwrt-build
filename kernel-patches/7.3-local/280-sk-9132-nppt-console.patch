@@ -1,0 +1,413 @@
+Subject: [PATCH] 280-sk-9132-nppt-console: the 9132's own registers, at runtime
+
+The 7.3 tree can program the 9132 but it cannot read it back.  That is
+not a small gap: the switch's tables are the hardware's own, the port
+attribute words are written by the driver and read by the hardware, and
+every question about the switch that cannot be answered by reading its
+registers is a question this repository keeps answering with the factory
+module instead.
+
+This patch brings the 6.18 generation's console over, word for word in
+what it can do, and gives it the two things it needs from the 7.3 tree:
+
+  * The ERAM table bookkeeping.  150-sk-9132-switch-programming.patch
+    brought the write side and the table ledger over; nothing in the tree
+    ever read a table back, because nothing in the tree reads tables.
+    zx279133_eram_table_get_bits() is the read side of the same helper,
+    with the same address arithmetic: the hardware reads an entry at
+    (base << 7) + (width * index & ~0x7f), and an entry that is read with
+    the wrong width is read in the wrong place.
+
+  * The NPPT window's bounds.  The device tree maps the network
+    processing block at 0x19000000 with a size of 16 MiB, and the driver's
+    own mapping is that window, so every offset in it is reachable - but
+    the console has to know where the window ends, or a mistyped offset
+    reads outside the mapping.  This bus does not read an unmapped address
+    as zero: it faults, and the board does not come back without a power
+    cycle.
+
+The console is one file, /sys/kernel/debug/zx279133-9132, written with
+the factory driver's own vocabulary so that the two can be compared word
+by word:
+
+  "r 1 0x40"                 read one register of the switch's memory 1
+  "w 1 0x40 0x1234"          write that register and read it back
+  "reg 0x140010"             read one word of the NPPT window
+  "regw 0x140010 0x3e8000c6" write one word and read it back
+  "regs 0x140000 8"          dump a range of words
+  "eg 18 128 2"              read entry 128 of table 0x18, 2 bits wide
+  "es 18 128 2 2"            write that entry and read it back
+
+Reading the file prints the tables the console can reach: the id, the
+base block the allocator gave the table and the width of one of its
+entries.  The width is not a constant, so a table that is read with the
+wrong width is read in the wrong place; the list is what says which
+width is the right one.
+
+Not in this patch:
+
+  * The factory driver's own console.  The 4.19 driver puts the same
+    thing on /proc/pon/tm_debug, and that file is not in this image, so
+    there is nothing to compare against on the board - only the words of
+    the commands, which this patch keeps.
+
+  * The factory driver's register descriptions.  The block of generated
+    register names in np_133.ko - the one that carries DN_PORTID_TABLE
+    and PORT_ID_AES_EN - is not read by any code in that module, so
+    there is nothing in it to read on the board either.  What the
+    hardware's own port namespace says is on the other side of the switch,
+    and that is what the port attribute words and the ERAM tables are
+    for.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -9,6 +9,7 @@
+ #include <linux/firmware.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/kstrtox.h>
+ #include <linux/mdio.h>
+ #include <linux/mii.h>
+ #include <linux/module.h>
+@@ -16,6 +17,7 @@
+ #include <linux/of_mdio.h>
+ #include <linux/regmap.h>
+ #include <linux/seq_file.h>
++#include <linux/string.h>
+ #include <linux/unaligned.h>
+ 
+ #include "zx279133-9132.h"
+@@ -617,6 +619,42 @@
+ 	return zx279133_smmu0_write(eth, addr, window, ZX279133_SMMU0_WORDS,
+ 				     ZX279133_SMMU0_CMD_WRITE);
+ }
++/*
++ * The same table read back, one entry.
++ *
++ * The 6.18 generation of this repository has this; the 7.3 generation has
++ * the write side only, because nothing in the tree ever read a table back.
++ * The console below needs it: a table the hardware owns can only be looked
++ * at, never written, and the ERAM tables of the 9132 are hardware's.
++ */
++static int zx279133_eram_table_get_bits(struct zx279133_eth *eth, u32 sdt_id,
++									u32 index, u32 width, u32 *value)
++{
++				u32 base = zx279133_eram_base_of(sdt_id);
++				u32 bit_len = zx279133_eram_bit_len_of(sdt_id);
++				u32 bit_off, addr, word_idx, bit_pos, mask;
++				u32 window[ZX279133_SMMU0_WORDS];
++				int ret;
++
++				if (!base || !bit_len)
++							return -EINVAL;
++				if (width > bit_len || width > 32)
++							return -EINVAL;
++				bit_off = bit_len * index;
++				addr = (base << 7) + (bit_off & ~0x7fu);
++				word_idx = (bit_off >> 5) & (ZX279133_SMMU0_WORDS - 1);
++				bit_pos = bit_off & 0x1f;
++
++				ret = zx279133_smmu0_read(eth, addr, window, ZX279133_SMMU0_WORDS,
++				  ZX279133_SMMU0_CMD_READ);
++				if (ret)
++							return ret;
++
++				mask = (width >= 32) ? 0xffffffffu : ((1u << width) - 1);
++				*value = (window[word_idx] >> bit_pos) & mask;
++
++				return 0;
++}
+ 
+ /*
+  * Patch one field of one word of the 128-bit window an entry lives in.
+@@ -1009,6 +1047,245 @@
+ 				     &zx279133_wanid_fops);
+ 	return devm_add_action_or_reset(eth->dev,
+ 					zx279133_wanid_debugfs_remove, dentry);
++}
++/*
++ * The 9132 console.
++ *
++ * The 6.18 generation of this repository already has this console, and the
++ * 7.3 generation has never had it: the factory driver put the same thing on
++ * /proc/pon/tm_debug, and that file is not in this image.  The words are the
++ * factory driver's own vocabulary - "reg" for a register, "eg" for an ERAM
++ * entry - so the two can be compared word by word.
++ *
++ *	"r 1 0x40"				read one register of the switch's memory 1
++ *	"w 1 0x40 0x1234"			write that register and read it back
++ *	"reg 0x140010"					read one word of the NPPT window
++ *	"regw 0x140010 0x3e8000c6"		write one word and read it back
++ *	"regs 0x140000 8"					dump a range of words
++ *	"eg 18 128 2"						read entry 128 of table 0x18, 2 bits wide
++ *	"es 18 128 2 2"					write that entry and read it back
++ *
++ * The NPPT offsets are relative to the network processing block's base,
++ * 0x19000000 on this board, and are read with kstrtou32(tok, 0, ...), so
++ * "0x140010" is hexadecimal and "140010" is decimal.
++ *
++ * Every offset ends up in a readl() or a writel() on device memory, and an
++ * unaligned access there is an alignment fault that takes the kernel down
++ * with it.  An offset that is not four-byte aligned is refused here, and so
++ * is one that leaves the window: this bus does not read an unmapped address
++ * as zero, it faults.
++ */
++static char *zx279133_9132_next_token(char **pp)
++{
++		char *s = *pp;
++		char *start;
++
++		while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
++				s++;
++		if (!*s) {
++				*pp = s;
++				return NULL;
++		}
++		start = s;
++		while (*s && *s != ' ' && *s != '\t' && *s != '\r' && *s != '\n')
++				s++;
++		if (*s) {
++				*s = '\0';
++				s++;
++		}
++		*pp = s;
++		return start;
++}
++
++/*
++ * The tables this console can reach: the id, the base block the allocator
++ * gave the table, and the width of one of its entries.  The width is not a
++ * constant - the allocator hands the blocks out in order - so a table that
++ * is read with the wrong width is read in the wrong place.
++ */
++static int zx279133_9132_show(struct seq_file *s, void *unused)
++{
++			unsigned int m;
++
++		seq_puts(s, "\nERAM tables (id, base block, bits per entry)\n");
++		for (m = 0; m < ZX279133_SDT_ID_MAX; m++) {
++				if (!zx279133_eram[m].base)
++							continue;
++				seq_printf(s, "  0x%02x  %6u  %3u\n", m,
++								   zx279133_eram[m].base,
++								   zx279133_eram[m].bit_len);
++		}
++		return 0;
++}
++
++static ssize_t zx279133_9132_write(struct file *file, const char __user *ubuf,
++				   size_t count, loff_t *ppos)
++{
++		struct seq_file *m = file->private_data;
++		struct zx279133_eth *eth = m ? m->private : NULL;
++		char buf[256];
++		char *p, *tok;
++		u32 mem, addr, val = 0;
++		int ret;
++
++		if (!eth)
++				return -ENODEV;
++		if (count >= sizeof(buf))
++				return -EINVAL;
++		if (copy_from_user(buf, ubuf, count))
++				return -EFAULT;
++		buf[count] = '\0';
++
++		p = buf;
++		tok = zx279133_9132_next_token(&p);
++		if (!tok)
++				return -EINVAL;
++
++		/*
++		 * The switch's own memory, reached through the SPA's indirect window.
++		 * The memory id picks the block and the address is inside it.
++		 */
++		if (!strcmp(tok, "r") || !strcmp(tok, "w")) {
++				bool is_write = tok[0] == 'w';
++
++				tok = zx279133_9132_next_token(&p);
++				if (!tok || kstrtou32(tok, 0, &mem))
++							return -EINVAL;
++				tok = zx279133_9132_next_token(&p);
++				if (!tok || kstrtou32(tok, 0, &addr))
++							return -EINVAL;
++				if (is_write) {
++						tok = zx279133_9132_next_token(&p);
++						if (!tok || kstrtou32(tok, 0, &val))
++								return -EINVAL;
++						ret = zx279133_spa_indirect_write(eth, mem, addr,
++									   val);
++						if (ret)
++							return ret;
++				}
++				ret = zx279133_spa_indirect_read(eth, mem, addr, &val);
++				if (ret)
++							return ret;
++				pr_info("9132 spa: mem %u addr %u = 0x%08x\n", mem, addr,
++			val);
++				return count;
++		}
++
++		/*
++		 * The SoC's own registers, read and written directly.
++		 *
++		 * The offset is relative to the network processing block's base
++		 * (0x19000000 on this board), which is the base every other offset in
++		 * this file is relative to as well: the SPA window is at +0x8000, the
++		 * XMAC0 at +0x140000, the XMAC1 at +0x180000 and the IDM at
++		 * +0x280000.
++		 */
++		if (!strcmp(tok, "reg") || !strcmp(tok, "regw") ||
++				!strcmp(tok, "regs")) {
++				bool is_write = !strcmp(tok, "regw");
++				bool is_dump = !strcmp(tok, "regs");
++				u32 off, n = 1, i;
++
++				tok = zx279133_9132_next_token(&p);
++				if (!tok || kstrtou32(tok, 0, &off))
++							return -EINVAL;
++				if (off & 3)
++							return -EINVAL;
++				if (off >= ZX279133_NPPT_WINDOW_SIZE)
++							return -EINVAL;
++				if (is_dump) {
++						tok = zx279133_9132_next_token(&p);
++							if (!tok || kstrtou32(tok, 0, &n))
++								return -EINVAL;
++						if (!n || n > 256)
++								return -EINVAL;
++						if (off + 4 * n > ZX279133_NPPT_WINDOW_SIZE)
++								return -EINVAL;
++				}
++				if (is_write) {
++						tok = zx279133_9132_next_token(&p);
++						if (!tok || kstrtou32(tok, 0, &val))
++								return -EINVAL;
++						writel(val, eth->base + off);
++				}
++				for (i = 0; i < n; i++) {
++						u32 at = off + 4 * i;
++
++						val = readl(eth->base + at);
++						pr_info("soc reg 0x%08x (nppt +0x%06x) = 0x%08x\n",
++							ZX279133_NPPT_BASE + at, at, val);
++				}
++				return count;
++		}
++
++		/*
++		 * One entry of one ERAM table, by the table's id rather than by its
++		 * base block, so that a table can be read and written the way the
++		 * factory driver's own code does it - the entry is merged into the
++		 * 128-bit window it lives in, bit by bit.
++		 */
++		if (!strcmp(tok, "es") || !strcmp(tok, "eg")) {
++				u32 sdt_id, index, width, value = 0;
++				bool is_write = tok[1] == 's';
++
++				tok = zx279133_9132_next_token(&p);
++				if (!tok || kstrtou32(tok, 0, &sdt_id))
++							return -EINVAL;
++				tok = zx279133_9132_next_token(&p);
++				if (!tok || kstrtou32(tok, 0, &index))
++							return -EINVAL;
++				tok = zx279133_9132_next_token(&p);
++				if (!tok || kstrtou32(tok, 0, &width))
++							return -EINVAL;
++				if (is_write) {
++						tok = zx279133_9132_next_token(&p);
++						if (!tok || kstrtou32(tok, 0, &value))
++								return -EINVAL;
++						ret = zx279133_eram_table_set_bits(eth, sdt_id,
++									   index, width,
++									   value);
++						if (ret)
++							return ret;
++				}
++				ret = zx279133_eram_table_get_bits(eth, sdt_id, index, width,
++									   &value);
++				if (ret)
++							return ret;
++				pr_info("eram table 0x%02x entry %u width %u = 0x%x\n",
++							sdt_id, index, width, value);
++				return count;
++		}
++
++		return -EINVAL;
++}
++
++static int zx279133_9132_open(struct inode *inode, struct file *file)
++{
++		return single_open(file, zx279133_9132_show, inode->i_private);
++}
++
++static const struct file_operations zx279133_9132_fops = {
++		.owner		= THIS_MODULE,
++		.open		= zx279133_9132_open,
++		.read		= seq_read,
++		.write		= zx279133_9132_write,
++		.llseek		= seq_lseek,
++		.release		= single_release,
++};
++
++static void zx279133_9132_debugfs_remove(void *data)
++{
++	debugfs_remove(data);
++}
++
++int zx279133_9132_debugfs_init(struct zx279133_eth *eth)
++{
++		struct dentry *dentry;
++
++		dentry = debugfs_create_file("zx279133-9132", 0600, NULL, eth,
++							&zx279133_9132_fops);
++		return devm_add_action_or_reset(eth->dev,
++					zx279133_9132_debugfs_remove, dentry);
+ }
+ #endif
+ 
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -455,6 +455,16 @@
+  * the vendor's PPU takes its hash from the SE hardware hash table.
+  */
+ #define ZX279133_MCODE_RX_HASH_CRC	0xef1d7647
++
++/*
++ * The whole network processing block: the device tree maps it at
++ * 0x19000000 with a size of 16 MiB, and every block in it is reachable
++ * from the driver's own mapping - the SPA window at +0x8000, the XMAC0
++ * at +0x140000, the XMAC1 at +0x180000, the IDM at +0x280000.  The
++ * console's "reg" command uses this as its bound.
++ */
++#define ZX279133_NPPT_BASE		0x19000000
++#define ZX279133_NPPT_WINDOW_SIZE	0x1000000
+ 
+ #define ZX279133_IDM_BASE		0x280000
+ #define ZX279133_IDM_TX_BASE		0x0004
+@@ -1028,8 +1038,13 @@
+ void zx279133_wanid_put(struct zx279133_eth *eth, u8 wanid, bool snat);
+ #ifdef CONFIG_DEBUG_FS
+ int zx279133_wanid_debugfs_init(struct zx279133_eth *eth);
++int zx279133_9132_debugfs_init(struct zx279133_eth *eth);
+ #else
+ static inline int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
++{
++	return 0;
++}
++static inline int zx279133_9132_debugfs_init(struct zx279133_eth *eth)
+ {
+ 	return 0;
+ }
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -630,6 +630,9 @@
+ 	ret = zx279133_wanid_debugfs_init(eth);
+ 	if (ret)
+ 		return ret;
++	ret = zx279133_9132_debugfs_init(eth);
++	if (ret)
++		return ret;
+ 	ret = zx279133_ptp_init(eth);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to register PHC\n");

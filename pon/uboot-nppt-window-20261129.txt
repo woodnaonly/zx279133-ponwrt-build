@@ -1,0 +1,574 @@
+# SK-D840N: the board's own U-Boot session, read out of the board.
+#
+# Source log:  ..\staging\ctl\serial.log
+# Log size:    3110529 bytes
+# Log sha256:  e550f9072e19b6b3773f11c14c6b7439a3b7af3f19b06b993c7be0e6115e053d
+# Loader:      U-Boot 2021.01-svn308776 (Apr 17 2025 - 16:09:35 +0800)
+#
+# The lines below are the board's own output.  The relay's own
+# bookkeeping markers are removed; nothing else is edited.  The
+# commands that were sent, in order:
+#   md.l 0x19001000 16; md.l 0x19008000 4; md.l 0x19018000 4
+#   md.l 0x19002000 8; md.l 0x19001100 8
+#
+# Reproduce with:
+#   python tools/extract-sk-uboot-ports.py <this log>
+#       -o pon/uboot-port-namespace-20261129.txt
+#
+vid is [5]
+
+leds DTS probe by vid, successed
+
+Disable watchdog.
+
+el=3
+
+NAND:  zs->cs_regmap 0000000000000000
+
+zx_sfc_probe: enter
+
+zx_sfc_probe: done
+
+spi_nand spi-flash@0: READ ID data: ef-aa-22, Winbond SPI NAND was found.
+
+spi_nand spi-flash@0: 256 MiB, block size: 128 KiB, page size: 2048, OOB size: 128
+
+spinand name:spi-nand0
+
+Creating 15 MTD partitions on "spi-nand0":
+
+0 MiB
+
+Loading Environment from NAND... OK
+
+In:    serial
+
+Out:   serial
+
+Err:   serial
+
+clk_pll env is not setted, core clk won't change
+
+Net:   rx data disable
+
+The initial value of mdio_8226_id is 1.
+
+innerGeLedPolarSet 1
+
+innerGeLedPolarSet 1
+
+innerGeLedPolarSet 1
+
+innerGeLedPolarSet 1
+
+mdio_miiphy_initialize ok
+
+enter gpon pon pll cfg
+
+mode_xgpon_nsyn_cfg_133
+
+com_pll_lock_ready
+
+rx los =0 rx data in
+
+cdr_lock_ready
+
+pon serdes init succeed
+
+eth0
+
+Hit any key to stop autoboot:  1  0
+
+=>  u
+
+
+=>        u
+
+
+=>
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+
+
+=>
+
+
+
+
+
+md.l 0x19001000 16; md.l 0x19008000 4; md.l 0x19018000 4
+
+19001000: 000000ff ffffffff 00002000 ffffffff    ......... ......
+
+19001010: 00004146 00201000 00201000 00201000    FA.... ... ... .
+
+19001020: 00201000 00a01000 00101000 00101000    .. .............
+
+19001030: 000001a0 00000000 00000000 00000000    ................
+
+19001040: 00000000 00000000 00000000 00000000    ................
+
+19001050: 56009000 50000000                      ...V...P
+
+19008000: 68000000 00000000 00000000 00000000    ...h
+
+............
+
+19018000: ffffffff 0000003c 00000000 000000ff    ....<...........
+
+=>
+
+19018010: 00000000 00000001 00000000 00000000    ................
+
+19018020: 00000000 00000000 00000000 00000000    ................
+
+19018030: 00000000 00000000 00000000 00000000    ................
+
+=>
+
+
+
+md.l 0x19002000 8; md.l 0x19001100 8
+
+19002000: 00000000 00000000 00000000 00000000    ................
+
+19002010: 00000000 00000000 00000000 00000000    ................
+
+19001100: 00000000 00000000 00000000 00000000    ................
+
+19001110: 00000000 00000000 00000000 00000000    ................
+
+=>

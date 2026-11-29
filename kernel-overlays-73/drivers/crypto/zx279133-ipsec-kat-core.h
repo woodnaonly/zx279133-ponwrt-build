@@ -15,6 +15,7 @@
 #define ZX_BTLL_TOP_CTRL	0x04
 #define ZX_BTLL_TOP_ENABLE	0x08010000
 #define ZX_PD			0x000000
+#define ZX_PD_STATUS		0x1e
 #define ZX_KHB			0x000040
 #define ZX_KEY			0x080000
 #define ZX_DYN			0x120000
@@ -173,7 +174,7 @@ static int zx_kat(struct device *dev, void __iomem *qc, const struct zx_kat_mem 
 	const struct zx_queue *q = decrypt ? &zx_dec : &zx_enc;
 	const char *dir = decrypt ? "decrypt" : "encrypt";
 	const u8 *key = decrypt ? zx_decrypt_key : zx_key;
-	u8 pd[ZX_DESC_SIZE], khb[ZX_DESC_SIZE], out[ZX_BLOCK_SIZE];
+	u8 pd[ZX_DESC_SIZE], khb[ZX_DESC_SIZE], out[ZX_BLOCK_SIZE], status[2];
 	u32 count, completed;
 	int ret, irq_ret = 0;
 
@@ -233,12 +234,16 @@ static int zx_kat(struct device *dev, void __iomem *qc, const struct zx_kat_mem 
 
 	if (mem->coherent) {
 		dma_rmb();
+		memcpy(status, mem->coherent + ZX_PD + ZX_PD_STATUS, sizeof(status));
 		memcpy(out, mem->coherent + ZX_DST, sizeof(out));
 	} else {
 		rmb();
+		memcpy_fromio(status, mem->io + ZX_PD + ZX_PD_STATUS, sizeof(status));
 		memcpy_fromio(out, mem->io + ZX_DST, sizeof(out));
 	}
 	writel(1, qc + q->completion_credit);
+	/* Measure the GCM reference field before using it as a local ABI. */
+	dev_info(dev, "%s: PD completion status %#06x\n", dir, get_unaligned_be16(status));
 	if (memcmp(out, decrypt ? zx_clear : zx_cipher, sizeof(out))) {
 		dev_err(dev, "%s: AES KAT mismatch (%*phN)\n", dir,
 			(int)sizeof(out), out);

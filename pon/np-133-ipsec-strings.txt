@@ -1,0 +1,852 @@
+# IPsec evidence strings extracted from the factory NP driver.
+# source   : ..\pon\vendor-modules\np_133.ko
+# bytes    : 5208496
+# md5      : 92b68212542930114769e3c69efe64b6
+# sha256   : 99ea61b5ac6658da319641ead113520b5835f576529b59ba7d61c0a608495498
+# printable runs in the module : 25101
+# runs kept by the token filter : 841
+# token filter : ipsec, aes, gcm, aead, rfc4106, cmac, ccm, khb, qc_pd, spi0, spi1, decrypt_sn, smct, pd_driver, crypt, se2ppu, authenc, port_id, PORT_ID, DN_PORTID, BWPMOT, idm_net, raw_send, crypto_ft, ACTION_REASON, USDF_
+# reproduce: python tools/extract-sk-np-ipsec-strings.py ..\pon\vendor-modules\np_133.ko -o pon\np-133-ipsec-strings.txt
+# The lines below are the printable runs themselves, one per line,
+# in file order.  They are data, not a claim: the gate re-reads them.
+zte,zx279133-ipsec
+zx_ipsec_irq_base_of_init
+idm_net_cpu_raw_send
+idm_net_wifi2idm_tx
+idm_net_wifi_raw_send
+idm_net_rx
+spa_set_sel_port_spa2smct_stat_cfg
+spa_set_sel_action_reason_stat_cfg
+smct_set_cos_th
+smct_set_bypass
+smct_set_crc_en
+smct_set_compress_en
+smct_set_pon_crc_en
+smct_set_uni_crc_en
+smct_use_np1_offset_en
+smct_set_pon_crc_len4_en
+smct_set_uni_crc_len4_en
+smct_set_mc_th
+smct_set_mc_part_th
+smct_set_inport_th
+smct_get_stats
+smct_init
+smct_set_pmau_ept_th
+smct_set_mov_flag_th
+smct_set_np1_th
+smct_set_idm_th
+smct_set_ssch_th
+smct_get_reg2state_clk_minus_h_th
+smct_get_reg2state_clk_minus_l_th
+smct_set_multi_fifo_gap
+smct_set_spa_fifo_aful_gap
+smct_set_odma_fifo_aful_gap
+smct_set_dma_fifo_gap
+smct_set_idmwifi_fifo_gap
+smct_set_ppuwb_fifo_gap
+smct_set_uopc_fifo_gap
+smct_set_rsp_req_fifo_aful_gap
+smct_set_sopc_fifo_gap
+smct_set_drop_fifo_aful_gap
+smct_set_dma_cmd_fifo_aful_gap
+smct_set_idm_cmd_fifo_aful_gap
+smct_set_np1_cmd_fifo_aful_gap
+smct_set_idmwifi_cmd_fifo_aful_gap
+smct_set_dpi_req_fifo_aful_gap
+smct_set_logic_req_fifo_aful_gap
+smct_set_uopc_cmd_fifo_aful_gap
+smct_set_sopc_cmd_fifo_aful_gap
+set_smct_auto_gate_en
+get_smct_auto_gate_en
+port_ingress_mirror_table_gemport_id_set
+port_ingress_mirror_table_gemport_id_get
+port_egress_mirror_table_gemport_id_set
+port_egress_mirror_table_gemport_id_get
+ipsec_up_out_info_table_set
+ipsec_up_out_info_table_get
+ipsec_up_out_info_table_free_index
+ipsec_up_out_info_table_show_one
+ipsec_up_mac_vlan_table_set
+ipsec_up_mac_vlan_table_get
+ipsec_up_mac_vlan_table_free_index
+ipsec_up_mac_vlan_table_show_one
+np_user_table_test_ipsec_up_l2_tables_free
+np_user_table_test_ipsec_up_l2_tables_get
+np_user_table_test_ipsec_up_l2_tables_set
+user_ipsec_up_out_info_table_set
+user_ipsec_up_mac_vlan_table_set
+np_ipsec_l2_head_add
+np_ipsec_l2_head_del
+ipsec_khb_cipher_auth_set
+ipsec_ddr_size
+ipsec_ddr_phy_start
+g_ipsec_irq
+ipsec_is_active
+ipsec_bttl_base
+ipsec_base
+idm_netdev
+idm_get_smct_all_trap
+idm_set_smct_all_trap
+idm_ipsec_tx_test
+idm_net_lan_tx_direct
+idm_ipsec_dn_send
+driver_ipsec_up_send
+register_ipsec_decrypted_miss_rx_handle
+g_wan_port_id
+zx_ipsec_get_hard_cnt
+zx_ipsec_get_soft_cnt
+ipsec_print_cnt
+ipsec_done_lock
+ipsec_lock
+zx_ipsec_get_fifo_gap
+zx_ipsec_get_ram_gap
+zx_ipsec_set_ram_gap
+zx_ipsec_set_fifo_gap
+encrypt_alloc_pd_fail
+decrypt_alloc_pd_fail
+sec_aead_de_out_cnt
+sec_aead_de_in_cnt
+sec_aead_en_out_cnt
+sec_aead_en_in_cnt
+ipsec_debug
+ipsec_get_phy_apd_index
+zx_ipsec_euc_clear_watchdog_Overflow_Err
+zx_ipsec_euc_get_watchdog_Overflow_Err
+zx_ipsec_euc_set_watchdog_time
+zx_ipsec_euc_set_watchdog_en
+zx_ipsec_qi_get_order_mode
+zx_ipsec_qi_set_order_mode
+zx_ipsec_init_for_rest
+zx_ipsec_reset
+ipsec_pkt_tx_debug
+ipsec_init_test
+ipsec_init
+register_ipsec_int
+crypt_irqcb
+zxic_crypt_async_init
+ipsec_tasklet1
+ipsec_tasklet
+ipsec init
+2could not remap ipsec_bttl base
+ipsec_bttl_base is %p
+ipsec-intr%u is %d
+%s: failed to get ipsec-intr%u irq
+%s: ipsec_ddr_start 0x%llx, ipsec_ddr_size 0x%llx
+get ipsec irq fail!
+Safety Boot AES Secret Key Write Protect = %#x
+Safety Boot AES Secret Key Read  Protect = %#x
+Backup AES Secret Key  = %#x
+Backup AES Secret Key Protect = %#x
+AES Secret Key        : %#x %#x %#x %#x
+Backup AES Secret Key : %#x %#x %#x %#x
+config->back up aes sel = %#x
+idm_set_smct_all_trap mode error : %d
+idm_get_smct_all_trap mode NULL
+  receive pkt from smct(0x82):                                  0x%x
+driver_ipsec_up_send..
+driver_ipsec_up_send error
+idm_ipsec_dn_send..
+idm_ipsec_dn_send error
+idm_net_cpu_tx..
+idm_net_cpu_tx failed
+ipsec_decrypted_miss_rx is NULL.
+  smct -> sipc  fc:                   %u
+smct2sipc woe0 fc cnt(16bit)(0x%x)(RC):       0x%x
+  read smct cnt:  %u
+  smct2odma dat empty:%11u
+  odma smct fifo empty:%10u
+  smct cmd fifo full:%12u
+  smct2odma data ept: %u
+  smct2odma cmd full: %u
+  smct fifo ept:      %u
+  read smct cnt:      %u
+  smct data back cnt: %u
+  action_reason(7)                     : 0x%x
+[%s] wan_port_id(%u) error.
+[%s] success. wan_port_id = %u
+[%s] port_id(%u) error.
+[%s] success. port_id = %u, enable_state = %u
+[%s] select port_id[%u] spa2smct pkt stat
+[%s] select port_id[%u] spa2isu pkt stat
+[%s] select port_id[%u] sipc2spa pkt stat
+[%s] select action_reason[%u] pkt stat
+[%s] port_id:%u, pos:%u
+   SPA2SMCT SOP CNT:%13u
+   SPA2SMCT EOP CNT:%13u
+   SMCT INVLD DROP[%d] GREEN PKT CNT:%u
+   PORT[%d] DROP PKT CNT DUE TO SMCT DROP:%u
+   SPA2SMCT PKT CNG:%13u
+   SMCT2SPA DESC CNT:%12u
+   SPA2SMCT SLICE CNT:%11u
+  smct_drop_cnt    : ( 8bit,0x%x)  0x%02x
+[%s] smct_stat is null
+smct_top_fc_monitor :  reg 0x31,   val 0x%08x
+    ppu2smct_logic_rsp_rdy : %x 
+    smct2ppu_logic_req_rdy : %x 
+    ppu2smct_dpi_rsp_rdy   : %x 
+    smct2se_dpi_cmd_rdy    : %x 
+    ppu2smct_rd_rsp_rdy    : %x 
+    smct2ppu_rd_req_rdy    : %x 
+    smct2ppu_wb_rdy        : %x 
+    spa2smct_pmau_rdy      : %x 
+    smct2spa_rdy           : %x 
+    smct2odma_cmd_ful      : %x 
+    smct2sipc_np1_fc       : %x 
+    smct2sipc_prt_fc       : %x 
+    smct2ssch_fc           : %x 
+smct_top_error :  reg 0x34,   val 0x%08x
+    smct2smct_pmau_fc_gen      :%x
+    idm2smct_aful            :%x
+    np12smct_woe_aful        :%x
+    idmwifi2smct_woe_aful    :%x
+    smct2dma_cmd_ful         :%x
+    smct2dma_uopc_cmd_ful    :%x
+    smct2dma_sopc_cmd_ful    :%x
+    smct2sch_idm_cmd_ful     :%x
+    smct2sch_np1_cmd_ful     :%x
+    smct2sch_idmwifi_cmd_ful :%x
+    uopc_port_id_err             :%x
+    sopc_port_id_err             :%x
+    dma_port_id_err              :%x
+smct_top_error1 :  reg 0x3b,   val 0x%08x
+    Smct2idm_dat_ept          :%x
+    Smct2dma_sopc_dat_ept     :%x
+    Smct2dma_uopc_dat_ept     :%x
+    Smct2dma_dma_dat_ept      :%x
+    smct2odma_cmd_fifo_ept    :%x
+    smct2odma_dat_ept         :%x
+[TM][ssch_set_queue_sp_dwrr_sch_mod]input: port_id = %d, queue_id = %d, sch_mod = %d
+[TM][ssch_get_queue_sp_dwrr_sch_mod]input: port_id = %d, queue_id = %d
+[TM][ssch_get_queue_sp_dwrr_sch_mod]input invalid parameter! port_id = %d, queue_id = %d
+******************* dma to smct cnt***********************
+ sopc dma smct rddat rev cnt(0x%x)      : %u
+ uopc dma smct rddat rev cnt(0x%x)      : %u
+    smct burst dat cnt                  : %u
+ up opc smct ept:                : 0x%x
+ dn opc smct ept:                : 0x%x
+cur ds smct cmd cnt(16bit)(0x%x):       %u
+cur us smct cmd cnt(5bit)(0x%x):        %u
+smct req up now cnt(5bit)(0x%x):        %u
+smct req dn now cnt(5bit)(0x%x):        %u
+    smct_len_err              : %u
+ppu2smct_logic_last_req_vld_l(0x%x)                        : 0x%x
+smct2ppu_logic_last_rsp_vld_l(0x%x)                        : 0x%x
+smct2ppu_reorder_para_vld_l(0x%x)                          : 0x%x
+smct2ppu_reorder_para_mfen_vld_l(0x%x)                     : 0x%x
+smct2ppu_reorder_para_unmf_vld_l(0x%x)                     : 0x%x
+smct_mec_flow_num_err_h(0x%04x):                  %u
+smct_mec_flow_num_err_l(0x%04x):                  %u
+mec_smct_uc_req_h(0x%04x):                       %u
+mec_smct_uc_req_l(0x%04x):                       %u
+se2ppu e key rsp sop h(0x%x):                 %u
+se2ppu e key rsp sop l(0x%x):                 %u
+se2ppu e key rsp eop h(0x%x):                 %u
+se2ppu e key rsp eop l(0x%x):                 %u
+se2ppu e key cop rsp sop h(0x%x):              %u
+se2ppu e key cop rsp sop l(0x%x):              %u
+se2ppu e key cop rsp eop h(0x%x):              %u
+se2ppu e key cop rsp eop l(0x%x):              %u
+se2ppu e key dpi rsp sop h(0x%x):              %u
+se2ppu e key dpi rsp sop l(0x%x):              %u
+se2ppu e key dpi rsp eop h(0x%x):              %u
+se2ppu e key dpi rsp eop l(0x%x):              %u
+se2ppu e key ptr rsp sop h(0x%x):              %u
+se2ppu e key ptr rsp sop l(0x%x):              %u
+se2ppu e key ptr rsp eop h(0x%x):              %u
+se2ppu e key ptr rsp eop l(0x%x):              %u
+se2ppu e key glock rsp sop h(0x%x):            %u
+se2ppu e key glock rsp sop l(0x%x):            %u
+se2ppu e key glock rsp eop h(0x%x):            %u
+se2ppu e key glock rsp eop l(0x%x):            %u
+se2ppu i key rsp sop h(0x%x):                 %u
+se2ppu i key rsp sop l(0x%x):                 %u
+se2ppu i key rsp eop h(0x%x):                 %u
+se2ppu i key rsp eop l(0x%x):                 %u
+se2ppu stat key rsp sop h(0x%x):              %u
+se2ppu stat key rsp sop l(0x%x):              %u
+se2ppu stat key rsp eop h(0x%x):              %u
+se2ppu stat key rsp eop l(0x%x):              %u
+[%s] port_id(%u) error
+[%s] success. port_id(%u), en(%d)
+[%s]gemport_id(%u) is out of range[0-65535]:
+[%s] port_id(%u) is out of range[0-63]
+ingress_gemport_id: %u
+gemport_id: %u
+    port_id = %u
+port_id
+   port_id          : %d
+[%s] port_id(%u) set data(%u) fail
+ipsec process pkt cnt:                              %u
+ipsec process miss error
+  bit(%3u~%3u), data[%2u] RSP[%2u] (%2u~%2u) gemport_id =%u =0x%x (%d bit)
+[%s] input count=%lu sizeof(cCmd)=%lu
+[%s] input count=%ld sizeof(cCmd)=%ld
+[%s] my_count=%ld, cCmd=%s 
+*** ipsec_up_l2_tables ***
+echo index > ipsec_up_l2_tables_get index:0~%d 
+echo help > ipsec_up_l2_tables_set 
+echo index > ipsec_up_l2_tables_free index:0~%d 
+echo all > ipsec_up_l2_tables_get 
+echo [table_index=hex_val] [eth_proto=hex_val] [gemport_id=hex_val] ... [dmac_h32=hex_val] [dmac_116=hex_val] > ipsec_up_l2_tables_set 
+*** ipsec_up_l2_tables: ***
+gemport_id %ubit
+*** phrase IPSEC_UP_OUT_INFO_TABLE_T :
+gemport_id=
+gemport_id=%x
+gemport_id
+*** phrase IPSEC_UP_MAC_VLAN_TABLE_T :
+ipsec_up_l2_tables_free
+ipsec_up_l2_tables_set
+ipsec_up_l2_tables_get
+   smct len err:%23u
+   smct sop eop err:%19u
+   smct desc less 128B:%16u
+   all smct in cnt(82,32):%22u
+ smct extract pkt  que(1d,5):%15u
+ipsec_send_test success.
+ipsec_send_test fail. ret: %d
+ipsec_send
+  read smct cnt(32bit)(0x12):%14u
+   [%s] port_id:%d, conf_type:%d en:%d set success
+   [%s] port_id:%d, tag_type:%d en:%d set success
+   [MF_DEBUG_DATA]: Port_id:%u, Pos:%u, debug_data;%x
+   Smct2spa rdy:%29u
+   Spa2smct pmau rdy:%24u
+   Smct2spa rdy cnt:%25u
+   Spa2smct pmau rdy cnt:%20u
+   Special spa2smct pkt count portid:%8u
+   Special port spa2smct pkt count:%10u
+SPA2SMCT SOP CNT(8bit)           %16llu
+SPA2SMCT EOP CNT(8bit)           %16llu
+SPA2SMCT PKT CNT(16bit)          %16llu
+SMCT2SPA DESC CNT(16bit)         %16llu
+SPA2SMCT SLICE CNT(32bit)        %16llu
+######## SMCT ########
+smct drop cnt(8bit)              %16llu
+read smct cnt(32bit)             %16llu
+ipsec debug group failed %d
+init ipsec
+ echo [num:1-4] > s_cpu_num                                 --set cpu num include re init ipsec
+ echo [alg num:0 cipher 1:auth 2:NULL 3:ccm 4:not align] > test_pd      --test_pd
+ echo [en] > set_order                                      --set ipsec order mode
+ cat  get_order                                             --get ipsec order mode
+ echo [gap value] > set_ram_gap                             --set ipsec ram gap
+ cat  get_ram_gap                                           --get ipsec ram gap
+ echo [gap value] > set_fifo_gap                            --set ipsec fifo gap
+ cat  get_fifo_gap                                          --get ipsec fifo gap
+ echo [en] > set_idm_smct_all_trap_en
+ cat get_idm_smct_all_trap_en
+ echo [gemport_id] > supgem:    config upstream gemport for tx data, need config from reality
+  smct in len cnt ont time:%15d
+  smct in len cnt two times:%14d
+  pkt from smct(0x82):%12u
+set_idm_smct_all_trap_en
+get_idm_smct_all_trap_en
+modeName: sdet,sipc,isu,odma,spa,smct,red,dma,bmu,qmg,sch,uopc,sopc,reorder,woe0,total
+echo [low] [high] > smct_clk_threshold_set
+cat smct_clk_threshold_get
+smct_clk_sw_threshold_get high=%d=0x%x,low=%d=0x%x
+smct_clk_sw_threshold_set high=%d=0x%x,low=%d=0x%x
+smct
+smct_clk_threshold_get
+smct_clk_threshold_set
+ipsec_clk_reset
+ echo [port_id] > port_user_define_info
+ echo [port_id] > port_bind_table
+ echo [port_id] > protocol_pkt_map_cpuid_info
+ echo [port_id] > port_ingress_mirror_table
+ echo [port_id] > port_egress_mirror_en_table
+ echo [port_id] > port_egress_mirror_table
+ echo [mac_addr(%%llx:64bit)] [da_mac_ctrl(%%u:1bit)] [sa_mac_ctrl(%%u:1bit)] [port_id(%%u:6bit)] > mac_table_set
+ echo [port_id] [en] > port_sfu_process_flag_set
+ echo [port_id] > port_sfu_process_flag_get
+ echo [port_id] [en] > port_sa_lookup_en_set
+ echo [port_id] [mac_full_flag] > port_mac_full_flag_set
+ echo [port_id] [en] > port_da_lookup_en_set
+ echo [port_id] [mirrorgemport_en] [mirror_gemport_id] [mirror_gemport_capture_port] [mirror_vlan_en] [mirror_vlan_id] [mirror_vlan_capture_port] [mirror_default_en] [mirror_default_port] > port_ingress_mirror_table_set
+ echo [port_id] [mirror_en] [direct] > port_mirror_en_set
+ echo [port_id] [vlan_mode] [en] > port_vlan_check_en_set
+ echo [port_id] [reason] [reason_action] > port_protocol_action_set
+ echo [port_id][mul_flood_en] > mul_flood_en_set
+ echo [port_id][group_id] [num] > mul_flood_group_id_num_set
+ echo [port_id][brd_flood_en] > brd_flood_en_set
+ echo [port_id][group_id] [num] > brd_flood_group_id_num_set
+ echo [port_id][group_id] [num] > unknown_da_flood_group_id_num_set
+ echo [vid[0-4096]] [mode[0:include;1:exclude]] [sw_port_id] [ip_ver[4:ipv4;6:ipv6]] [group_ip[hex]] [sip0[hex]]...[sip10[hex]]> ds_mul_ip_and_src_action_table_set
+ echo [port_id] [en] > port_isolate_en_set
+ echo [src_port_id] [dest_port_id] [en] > port_isolate_attr_set
+ echo [port_id] [mirrorgemport_en] [mirror_gemport_id] [mirror_gemport_capture_port] [mirror_vlan_en] [mirror_vlan_id] [mirror_vlan_capture_port] [mirror_default_en] [mirror_default_port] > port_egress_mirror_table_set
+input:ip_ver = 0x%x,sw_port_id = 0x%x
+port_id(%u) is sfu process %u
+ACTION_REASON_OMCI_FLAG
+ACTION_REASON_EMAC_OAM
+ACTION_REASON_BPDU
+ACTION_REASON_LAN_BRG
+ACTION_REASON_GMRP
+ACTION_REASON_GVRP
+ACTION_REASON_GARP
+ACTION_REASON_DMAC_0180C2
+ACTION_REASON_LACP
+ACTION_REASON_ARP
+ACTION_REASON_RARP
+ACTION_REASON_PAE
+ACTION_REASON_MF_BT_PPPOE
+ACTION_REASON_MPLS
+ACTION_REASON_REASON_1905
+ACTION_REASON_IPV4_DIP_MATCH0
+ACTION_REASON_IPV4_DIP_MATCH1
+ACTION_REASON_ILLEGAL_SMDM
+ACTION_REASON_PPPOE_SESSION
+ACTION_REASON_HWAS
+ACTION_REASON_UDP_DHCPV4
+ACTION_REASON_ICMPV4
+ACTION_REASON_IGMPV4
+ACTION_REASON_UDP_DHCPV6
+ACTION_REASON_ICMPV6
+ACTION_REASON_MLD
+ACTION_REASON_1588
+ACTION_REASON_EIGRP
+ACTION_REASON_OSPF
+ACTION_REASON_IPV4_ESP
+ACTION_REASON_IPV4_AH
+ACTION_REASON_TCP_BGP
+ACTION_REASON_UDP_UPNP
+ACTION_REASON_UDP_RIP
+ACTION_REASON_UDP_RIPNG
+ACTION_REASON_LLC_PKT
+ACTION_REASON_ESMC
+ACTION_REASON_ESMC_UDF
+ACTION_REASON_IPV6_DIP_MATCH0
+ACTION_REASON_IPV6_DIP_MATCH1
+ACTION_REASON_ETH_TYPE_UDF0
+ACTION_REASON_ETH_TYPE_UDF1
+ACTION_REASON_ETH_TYPE_UDF2
+ACTION_REASON_ETH_TYPE_UDF3
+ACTION_REASON_ETH_TYPE_UDF4
+ACTION_REASON_ETH_TYPE_UDF5
+ACTION_REASON_IP_PROTOCOL_UDF0
+ACTION_REASON_IP_PROTOCOL_UDF1
+ACTION_REASON_IP_PROTOCOL_UDF2
+ACTION_REASON_IP_PROTOCOL_UDF3
+ACTION_REASON_DMAC_UDF0
+ACTION_REASON_DMAC_UDF1
+ACTION_REASON_DMAC_UDF2
+ACTION_REASON_DMAC_UDF3
+ACTION_REASON_IPV6_NEXT_HEADER_UDF0
+ACTION_REASON_IPV6_NEXT_HEADER_UDF1
+ACTION_REASON_IPV6_NEXT_HEADER_UDF2
+ACTION_REASON_IPV6_NEXT_HEADER_UDF3
+ACTION_REASON_IP_HEADER_ERR
+ACTION_REASON_RSVD_DMAC
+ACTION_REASON_DEFAULT
+ACTION_REASON_BROAD_CAST_FLAG
+ACTION_REASON_MULTI_CAST_FLAG
+USDF_ACTION_REASON_ILLEGAL_SA
+USDF_ACTION_REASON_TTL_OVER
+ACTION_REASON_L3_LOCAL_FLAG
+USDF_ACTION_REASON_FRAGMENT
+ACTION_REASON_TCP_CTRL_FLAG
+USDF_ACTION_REASON_ACL_LOOK_UP_MISS
+USDF_ACTION_REASON_FAST_LOOK_UP_MISS
+USDF_ACTION_REASON_L3_MTU
+USDF_ACTION_REASON_L2_MTU
+USDF_ACTION_REASON_L3_UNSUPPORT
+USDF_ACTION_REASON_UNKNOWN_SA
+USDF_ACTION_REASON_UNKNOWN_DA
+USDF_ACTION_REASON_IPSEC_LOOKUP_MISS_AFTER_DECRYPT
+USDF_ACTION_REASON_MAX
+  ACTION_REASON_OMCI_FLAG = 0x0 
+  ACTION_REASON_EMAC_OAM = 0x1 
+  ACTION_REASON_BPDU = 0x8 
+  ACTION_REASON_LAN_BRG = 0x9 
+  ACTION_REASON_GMRP = 0xa 
+  ACTION_REASON_GVRP = 0xb 
+  ACTION_REASON_GARP = 0xc 
+  ACTION_REASON_DMAC_0180C2 = 0xd 
+  ACTION_REASON_LACP = 0x10 
+  ACTION_REASON_ARP = 0x11 
+  ACTION_REASON_RARP = 0x12 
+  ACTION_REASON_PAE = 0x13 
+  ACTION_REASON_MF_BT_PPPOE = 0x14 
+  ACTION_REASON_MPLS = 0x15 
+  ACTION_REASON_REASON_1905 = 0x17 
+  ACTION_REASON_IPV4_DIP_MATCH0 = 0x18 
+  ACTION_REASON_IPV4_DIP_MATCH1 = 0x19 
+  ACTION_REASON_ILLEGAL_SMDM = 0x1a 
+  ACTION_REASON_PPPOE_SESSION = 0x1b 
+  ACTION_REASON_HWAS = 0x1c 
+  ACTION_REASON_UDP_DHCPV4 = 0x1d 
+  ACTION_REASON_ICMPV4 = 0x1e 
+  ACTION_REASON_IGMPV4 = 0x1f 
+  ACTION_REASON_UDP_DHCPV6 = 0x20 
+  ACTION_REASON_ICMPV6 = 0x21 
+  ACTION_REASON_MLD = 0x22 
+  ACTION_REASON_UDP_1588 = 0x23 
+  ACTION_REASON_ETH_1588 = 0x23 
+  ACTION_REASON_EIGRP = 0x24 
+  ACTION_REASON_OSPF = 0x25 
+  ACTION_REASON_IPV4_ESP = 0x26 
+  ACTION_REASON_IPV4_AH = 0x27 
+  ACTION_REASON_TCP_BGP = 0x28 
+  ACTION_REASON_UDP_UPNP = 0x29 
+  ACTION_REASON_UDP_RIP = 0x2a 
+  ACTION_REASON_UDP_RIPNG = 0x2b 
+  ACTION_REASON_LLC_PKT = 0x2d 
+  ACTION_REASON_ESMC = 0x30 
+  ACTION_REASON_ESMC_UDF = 0x32 
+  ACTION_REASON_IPV6_DIP_MATCH0 = 0x33 
+  ACTION_REASON_IPV6_DIP_MATCH1 = 0x34 
+  ACTION_REASON_ETH_TYPE_UDF0 = 0x35 
+  ACTION_REASON_ETH_TYPE_UDF1 = 0x36 
+  ACTION_REASON_ETH_TYPE_UDF2 = 0x37 
+  ACTION_REASON_ETH_TYPE_UDF3 = 0x38 
+  ACTION_REASON_ETH_TYPE_UDF4 = 0x39 
+  ACTION_REASON_ETH_TYPE_UDF5 = 0x3a 
+  ACTION_REASON_IP_PROTOCOL_UDF0 = 0x3b 
+  ACTION_REASON_IP_PROTOCOL_UDF1 = 0x3c 
+  ACTION_REASON_IP_PROTOCOL_UDF2 = 0x3d 
+  ACTION_REASON_IP_PROTOCOL_UDF3 = 0x3e 
+  ACTION_REASON_DMAC_UDF0 = 0x3f 
+  ACTION_REASON_DMAC_UDF1 = 0x40 
+  ACTION_REASON_DMAC_UDF2 = 0x41 
+  ACTION_REASON_DMAC_UDF3 = 0x42 
+  ACTION_REASON_IPV6_NEXT_HEADER_UDF0 = 0x43 
+  ACTION_REASON_IPV6_NEXT_HEADER_UDF1 = 0x44 
+  ACTION_REASON_IPV6_NEXT_HEADER_UDF2 = 0x45 
+  ACTION_REASON_IPV6_NEXT_HEADER_UDF3 = 0x46 
+  ACTION_REASON_IP_HEADER_ERR = 0x47 
+  ACTION_REASON_RSVD_DMAC = 0x48 
+  ACTION_REASON_DEFAULT = 0x49 
+  ACTION_REASON_BROAD_CAST_FLAG = 0x4a 
+  ACTION_REASON_MULTI_CAST_FLAG = 0x4b 
+  ACTION_REASON_L3_LOCAL_FLAG = 0x51 
+  ACTION_REASON_TCP_CTRL_FLAG = 0x53 
+  ACTION_REASON_ILLEGAL_SA = 0x4c 
+  ACTION_REASON_TTL_OVER = 0x50 
+  ACTION_REASON_FRAGMENT = 0x52 
+  ACTION_REASON_ACL_LOOK_UP_MISS = 0x54 
+  ACTION_REASON_FAST_LOOK_UP_MISS = 0x55 
+  ACTION_REASON_L3_MTU = 0x56 
+  ACTION_REASON_L2_MTU = 0x57 
+  ACTION_REASON_L3_UNSUPPORT = 0x58 
+  ACTION_REASON_UNKNOWN_SA = 0x60 
+  ACTION_REASON_UNKNOWN_DA = 0x61 
+  ACTION_REASON_MAX = 0x7f 
+[%s %d] cCmd null
+port_id=0x
+port_id=0x%x
+port_id=
+port_id=%u
+[%s] port_id = %d
+current chip do not support ipsec hard encryption,reboot......
+smct:
+ipsec init enter
+enter ipsec init
+exit ipsec _init
+ipsec hardware driver will not init because the devicetree of ipsec is unavailable.
+ipsec
+of_property_read_string ipsec status error, reboot!!!
+bwpmot
+DN_PORTID_TABLE
+PORT_ID_AES_EN
+BWPMOT_DAT
+  port_id : 0x%x
+[api]port_id=%u,mac:%02x:%02x:%02x:%02x:%02x:%02x
+init low power close ipsec clk
+tx gemport_id:%x
+read top crm ipsec wclk is 0x%x,aclk is 0x%x
+after write top crm ipsec sw reset is 0x%x
+read top crm ipsec sw reset is 0x%x
+after write top crm ipsec wclk is 0x%x,aclk is 0x%x
+[%s] smct clk sw freq th need't change
+sec_aead_en_in_cnt = %ld
+sec_aead_en_out_cnt = %ld
+sec_aead_de_in_cnt = %ld
+sec_aead_de_out_cnt = %ld
+encrypt_alloc_pd_fail=%ld
+decrypt_alloc_pd_fail=%ld
+qc_pd->sip= 0x%x
+qc_pd->dip= 0x%x
+qc_pd->ip_len= 0x%x
+qc_pd->ip_protocol_num= 0x%x
+qc_pd->ip_pri= 0x%x
+qc_pd->slic_flag= 0x%x
+qc_pd->ip_id= 0x%x
+qc_pd->gtpu_1ntbyte= 0x%x
+qc_pd->msgtyp= 0x%x
+qc_pd->vlanid= 0x%x
+qc_pd->decrypt_sn= 0x%x
+qc_pd->spi0= 0x%x
+qc_pd->spi1= 0x%x
+qc_pd->error_code= 0x%x
+qc_pd->share_desc_pt= 0x%x
+qc_pd->khb_addr= 0x%x
+qc_pd->next_buf_descpt= 0x%x
+qc_pd->buf_descpt= 0x%x
+qc_pd->bb_size= 0x%x
+qc_pd->debug_block= 0x%x
+qc_pd->desc_fg= 0x%x
+qc_pd->data_offset= 0x%x
+qc_pd->data_len= 0x%x
+qc_pd->qid= 0x%x
+qc_pd->pre_len= 0x%x
+qc_pd->prothead_len= 0x%x
+qc_pd->pkt_info= 0x%x
+qc_pd->total_len= 0x%x
+ipsec_euc_error
+ipsec_pd0
+ipsec_pd1
+ipsec_pd2
+ipsec_pd3
+ipsec_ram0_error
+ipsec_ram1_error
+ipsec_ram2_error
+ipsec_ram3_error
+ipsec_qc_fifo_error
+request ipsec irq failed
+khb_buf->fc_flag= 0x%x
+khb_buf->chipher_aldid = 0x%x
+khb_buf->auth_aligid = 0x%x
+khb_buf->exauth_aligid = 0x%x
+khb_buf->frag_flag = 0x%x
+khb_buf->cipkeylen = 0x%x
+khb_buf->authkeylen = 0x%x
+khb_buf->exauthkeylen = 0x%x
+khb_buf->inpktdataaddr1 = 0x%x
+khb_buf->inpktdataaddr2 = 0x%x
+khb_buf->inpktdataalen1 = 0x%x
+khb_buf->inpktdataalen2 = 0x%x
+khb_buf->srcdataoffset = 0x%x
+khb_buf->srcdatalen = 0x%x
+khb_buf->authheadoffset = 0x%x
+khb_buf->authheadolen= 0x%x
+khb_buf->authtailoffset = 0x%x
+khb_buf->authtaillen = 0x%x
+khb_buf->exauthheadoffset = 0x%x
+khb_buf->exauthheadolen = 0x%x
+khb_buf->exauthtailoffset = 0x%x
+khb_buf->exauthtaillen = 0x%x
+khb_buf->authicvoffset = 0x%x
+khb_buf->authicvlen = 0x%x
+khb_buf->exauthicvoffset = 0x%x
+khb_buf->exauthicvlen = 0x%x
+khb_buf->ctxstaticaddr = 0x%x
+khb_buf->ctxdynamcaddr = 0x%x
+khb_buf->outpktdataaddr = 0x%x
+khb_buf->dstdataoffset = 0x%x
+ccm gcm gmac input aad data:
+ccm gcm gmac input pkt data:
+ipsec_jd_update=0x%x
+ipsec_cpu_num=%d
+ipsec reg cpu cnt=%d
+SEC QI : KHB buffer write error!
+SEC QI : KHB buffer read error!
+zx_ipsec_re_init is ok
+register_ipsec_int is failed 
+the encode is error for ipsec or lte
+the khbid is error
+ipsec_ddr_phy_start=0x%llx
+ctxdynamic_addr=0x%lx,ctxstatic_addr=0x%lx,khb_addr=0x%lx,pd_addr=0x%lx 
+phyctxdynamic_addr=0x%lx,phyctxstatic_addr=0x%lx,phykhb_addr=0x%lx,phypd_addr=0x%lx 
+##################phy_qc->khb_addr=0x%lx,phy_qc->pd_addr=0x%lx 
+algs id:AES_CBC is passed
+algs id:AES_CBC is failed
+algs id is CMAC(aes) passed
+algs id is CMAC(aes) failed
+cmac(aes) correct icv: 0x07,0x0a,0x16,0xb4,0x6b,0x4d,0x41,0x44,0xf7,0x9b,0xdd,0x9d,0xd0,0x4a,0x28,0x7c
+algs id is CCM(aes) passed
+algs id is CCM(aes) failed
+cbc(aes) correct 0x58,0x8c,0x97,0x9a,0x61,0xc6,0x63,0xd2,0xf0,0x66,0xd0,0xc2,0xc0,0xf9,0x89,0x80,0x6d,0x5f,0x6b,0x61,0xda,0xc3,0x84
+cbc(aes) correct icv 0x17,0xe8,0xd1,0x2c,0xfd,0xf9,0x26,0xe0
+cbc(aes) correct 0x58,0x8c,0x97,0x9a,0x61,0xc6,0x63,0xd2,0xf0,0x66,0xd0,0xc2,0xc0,0xf9,0x89,0x80                              0x6d,0x5f,0x6b,0x61,0xda,0xc3,0x84
+algs id is aes-cbc passed
+algs id is aes-cbc failed
+aes_ctr cipher passed.
+aes_ctr cipher failed.
+aes_cmac32 auth passed.
+aes_cmac32 auth  failed.
+aes_cmac32 exauth passed.
+aes_cmac32 exauth  failed.
+aes_ctr de_cipher passed.
+aes_ctr de_cipher failed.
+====================== sec_aes_setkey:====================
+encrypt key:
+decrypt key:
+cbc aes key error!
+aes hash key_enc: 
+aes hash key_dec: 
+====================== sec_CCM_setkey:====================
+====================== xcbcmac aes  setkey:====================
+xcbcmac aes set key: 
+====================== cmac aes  setkey:====================
+cmac aes set key: 
+crypto aes de out: 
+crypto aes en out: 
+====================== sec_cbc_encrypt:====================
+====================== sec_cbc_decrypt:====================
+pd_driver_aead_aes_md5_decry_dequeue error is %d
+cbc aes en in: 
+cbc aes de in: 
+====================== sec_ccm_aes_encrypt:====================
+ccm aes en in: 
+ccm_iv_data
+ccm in put pkt data 
+ccm auth test print 
+ccm aes en out: 
+ccm buf data 
+ccm aes de in: 
+ccm aes de out: 
+encryption
+decryption
+3alg: aead%s: setkey failed on test %d for %s: key size %d > %d
+3alg: aead%s: setkey failed on test %d for %s: flags=%x
+3alg: aead%s: Failed to set authsize to %u on test %d for %s
+3alg: aead%s: %s failed on test %d for %s: ret was 0, expected -EBADMSG
+3alg: aead%s: %s failed on test %d for %s: ret=%d
+3##########alg: aead%s: Test %d failed on %s for %s
+3##########alg: aead%s: Test %d pass on %s for %s
+3alg: aead%s: setkey failed on chunk test %d for %s: flags=%x
+3alg: aead%s: Failed to set authsize to %u on chunk test %d for %s
+3alg: aead%s: %s failed on chunk test %d for %s: ret was 0, expected -EBADMSG
+3alg: aead%s: %s failed on chunk test %d for %s: ret=%d
+3alg: aead%s: Chunk test %d failed on %s at page %u for %s
+3alg: aead%s: Result buffer corruption in chunk test %d on %s at page %u for %s: %u bytes:
+3alg: aead%s: Failed to allocate request for %s
+3alg: aead: Failed to load transform for %s: %ld
+====== cbc(aes) test =======:
+cbc(aes)
+cbc-aes-zxic
+====== ecb(aes) test =======:
+ecb(aes)
+ecb-aes-zxic
+====== ctr(aes) test =======:
+ctr(aes)
+ctr-aes-zxic
+====== ccm(aes) test =======:
+ccm(aes)
+ccm-aes-zxic
+====== cmac(aes) test =======:
+cmac(aes)
+cmac-aes-zxic
+====== xcbc(aes) test =======:
+xcbc(aes)
+xcbc-aes-zxic
+cmac(des3_ede)
+gcm(aes)
+rfc4106(gcm(aes))
+zxic_crypt
+sec error: crypt wq invalid ,init fail!
+sec error: unknow crypt_type %d 
+xgmac_bwpmot
+authenc(hmac(md5),cbc(aes))
+authenc(hmac-md5-zxic,cbc-aes-zxic)
+crypto_alloc_skcipher
+crypt_irqcb_test
+ipsec_jd_update
+zx_ipsec_fifo_int_mask_cfg
+pd_driver_encry_enqueue
+ipsec_pd_set
+crypto_alloc_base
+ipsec_weight
+ipsec_get_error_info
+crypto_ablkcipher_type
+ipsec_decrypted_miss_rx
+pd_driver_ccm_aes_encry_enqueue
+ipsec_up_out_info_table_show_setted
+crypto_fl_tab
+zxic_async_ciper_decrypt
+ipsec_get_next_phy_apd
+crypt_get_driver
+idm_net_debug
+zx_ipsec_qi_init
+__crypto_memneq
+zx_ipsec_int_mask_cfg
+ipsec_up_mac_vlan_table_show_setted
+ipsec_get_next_apd
+np_ipsec_l2_head_show
+low_power_api_ipsec_clk_reset
+pd_driver_des3_decry_enqueue
+zx_ipsec_top_init
+crypto_aes_expand_key
+ipsec_driver_register
+ipsec_irq_lock
+crypto_authenc_extractkeys
+zxic_async_ciper_encrypt
+ipsec_up_l2_tables_info_help
+ipsec_pd_khb_set
+zx_ipsec_euc_get_watchdog_time
+zx_ipsec_get_all_cnt
+zx_ipsec_get_depth
+crypt_wq_lock
+pd_driver_des_encry_enqueue
+crypto_register_aeads
+ipsec_get_next_pd
+crypto_destroy_tfm
+crypto_req_done
+ipsec_pd_khb_ddr_init
+idm_net_remove
+zxic_async_aead_encrypt
+crypto_register_ahash
+g_zxic_crypt
+crypto_aes_set_key
+crypto_alloc_ahash
+g_low_power_gemport_id
+zx_ipsec_set_cpu_num
+ipsec_addr_constra
+crypto_alloc_aead
+crypto_unregister_aeads
+smct_reg_table
+zxic_async_aead_decrypt
+smct_set_reg2state_clk_minus_l_th
+ipsec_cpu_num
+ipsec_debug_info_group
+zxic_async_encrypt
+crypto_unregister_ahash
+ipsec_get_next_phy_pd
+crypto_authenc_aes_md5_setkey
+idm_net_init
+crypto_register_algs
+smct_set_reg2state_clk_minus_h_th
+pd_driver_hash_enqueue
+zx_ipsec_cpu_int_mask_cfg
+crypto_ahash_digest
+pd_driver_ccm_aes_decry_dequeue
+crypto_aead_setauthsize
+pd_driver_ccm_aes_encry_dequeue
+smct_stats
+pd_driver_ccm_aes_decry_enqueue
+crypto_aead_setkey
+pd_driver_des_decry_enqueue
+ipsec_up_l2_tables_help
+crypto_ft_tab
+pd_driver_aead_aes_md5_decry_enqueue
+ipsec_apd_khb_set
+group_id_table_port_id_set
+pd_driver_decry_dequeue
+pd_driver_aead_aes_md5_decry_dequeue
+zx_ipsec_int_init
+crypto_ahash_setkey
+aes_encrypt_ctx
+zx_ipsec_ram_int_mask_cfg
+pd_driver_decry_enqueue
+zx_ipsec_get_cpu_num
+pd_driver_encry_dequeue
+zx_ipsec_euc_get_watchdog_en
+smct_monitor
+ipsec_key_ic_set
+pd_driver_aead_aes_md5_encry_dequeue
+np_ipsec_l2_head_clr
+idm_net_olt_tx
+zxic_async_decrypt
+pd_driver_sm4_encry_enqueue
+pd_driver_des3_encry_enqueue
+pd_driver_hash_dequeue
+crypto_ahash_final
+ipsec_driver_unregister
+pd_driver_sm4_decry_enqueue
+zx_ipsec_wd_init
+pd_driver_aead_aes_md5_encry_enqueue
+ipsec_khb_set
+crypto_unregister_algs
+crypto_ahash_finup
+ipsec_soft_jd

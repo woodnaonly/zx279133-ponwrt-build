@@ -1,0 +1,78 @@
+# SK-D840N: the factory module's generated register description.
+#
+# Source module: ..\pon\vendor-modules\np_133.ko
+# Module md5:    92b68212542930114769e3c69efe64b6
+# Module sha256: 99ea61b5ac6658da319641ead113520b5835f576529b59ba7d61c0a608495498
+#
+# The block is .rodata 0x12b00..0x12f40 of the module.  Nothing in the
+# module reads it, so these numbers are only here.
+#
+# One line per name in the block: the name, the .rodata offset it
+# sits at, and the numbers that follow it, in order.
+#
+# Reproduce with:
+#   python tools/extract-sk-np-regdesc.py <this module>
+#       -o pon/np-133-register-description.txt
+#
+
+usch_que_cnt                       0x012b00 0x09000000 0x00000001 0x00000004 0x00000140
+usch_tcont_shap_fill               0x012b18 0x09400000 0x00000001 0x00000006 0x00000028
+usch_tcont_shap_max                0x012b30 0x09800000 0x00000001 0x00000006 0x00000028
+usch_secsch_sp_cfg                 0x012b48 0x09c00000 0x00000001 0x00000001 0x00000028
+usch_secsch_weight                 0x012b60 0x0a000000 0x00000001 0x00000005 0x000000a0
+usch_quesch_shap_fill              0x012b78 0x0a400000 0x00000001 0x00000006 0x00000024
+usch_quesch_shap_max               0x012b90 0x0a800000 0x00000001 0x00000006 0x00000024
+ssch_queue_weight                  0x012ba8 0x08000000 0x00000001 0x00000005 0x00000039
+ssch_port_shap_fill                0x012bc0 0x08400000 0x00000001 0x00000008 0x00000008
+ssch_port_shap_max                 0x012bd8 0x08800000 0x00000001 0x00000006 0x00000008
+smac0                              0x012bf0 
+smac1                              0x012bf8 
+smac2                              0x012c00 
+smac3                              0x012c08 
+xmac0                              0x012c10 
+xmac1                              0x012c18 0x00010000 0x00020000 0x00030000 0x00040000 0x00050000 0x00060000 0x00000400 0x00000400 0x00000400 0x00000400 0x00000400 0x00000400 0x00010000 0x00030000 0x00030001 0x00030007 0x00030014 0x00038000 0x00038004 0x00038005 0x00038006 0x00038007 0x00038008 0x00038009 0x00038010 0x00070000 0x001e0009 0x001f0000 0x001f0001 0x001f0004 0x001f8000 0x001f8001 0x001f8002 0x001f800a
+DN_PORTID_TABLE                    0x012ca8 0x00001000 0x00000001 0x00000001 0x00001000
+PORT_ID_AES_EN                     0x012cc0 0x00001000 0x00000001 0x00000001 0x00001000
+BWPMOT_DAT                         0x012cd8 0x00000100 0x00000002 0x00000010 0x00000100 0x00022000 0x00027000 0x00025000 0x00000000
+DN_PORTID_TABLE                    0x012d00 0x08000000 0x00000001 0x00000001 0x00010000
+PORT_ID_AES_EN                     0x012d18 0x08000000 0x00000001 0x00000001 0x00010000
+BWPMOT_DAT                         0x012d30 0x08000000 0x00000002 0x00000010 0x00000200 0x00016200 0x00016800 0x00016500 0x00000000
+pon_greg                           0x012d58 
+pon_lpm                            0x012d60 
+pon_bob                            0x012d68 
+pon_sta                            0x012d70 
+mac_crm_reg                        0x012d78 0x00000000 0x00030000 0x00040000 0x00050000 0x00090000 0x00000000 0x00000100 0x00000100 0x00000100 0x00000100 0x00000100 0x00000000
+ngmac                              0x012db0 
+gmac                               0x012db8 
+emac                               0x012dc0 
+xemac                              0x012dc8 
+gmac_g                             0x012dd0 
+dgtct                              0x012dd8 
+dgemt                              0x012de0 
+drsmt                              0x012de8 
+ubwt                               0x012df0 
+ugtct                              0x012df8 
+ugemt                              0x012e00 0x00000100 0x00000100 0x00000100 0x00000100 0x00000100 0x00000200 0x00000145 0x00000000
+xgmac_g                            0x012e28 
+dgtct                              0x012e30 
+dgemt                              0x012e38 
+dgemt                              0x012e40 
+drsmt                              0x012e48 
+ubwt                               0x012e50 
+ugtct                              0x012e58 
+ugtct                              0x012e60 
+ugemt                              0x012e68 
+ugemt                              0x012e70 
+bwpmot                             0x012e78 0x00000100 0x00000100 0x00000100 0x00000100 0x00000100 0x00000100 0x00000100 0x00000100 0x00000100 0x00000100 0x00000100 0x00000000
+xeumac                             0x012eb0 
+xeupcs                             0x012eb8 
+xedpcs                             0x012ec0 
+xedmac                             0x012ec8 
+block_csr_core                     0x012ed0 
+block_statics                      0x012ed8 
+cluster_group0_csr_core1800        0x012ee0 
+cluster_group0_cluster0_mex_cnt    0x012ee8 
+cluster_group0_csr_1800_dbg        0x012ef0 
+cluster_group0_csr_core1600        0x012ef8 
+cluster_group0_cnt                 0x012f00 
+cluster_group0_cluster0_mex_sys    0x012f08 0x00020000 0x00020400 0x00024000 0x00024800 0x00025000 0x00026000 0x00026400 0x00026800 0x00000400 0x00000400 0x00000400 0x00000400
