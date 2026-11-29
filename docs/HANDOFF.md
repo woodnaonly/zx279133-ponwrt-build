@@ -9,6 +9,10 @@
 >
 > 纳入之前它一直躺在项目根、不在 `ci-build-repo` 里，所以 clone 下来的人看不到它；
 > 那时候这句「不在版本控制里」是实话。现在不是了。
+>
+> **2026-11-29 起：6.18 线已退役** —— 不再维护、不再构建、不再发布；
+> 7.3 线与 `main` 是唯一的维护线与发布线。它的驱动树与版本锁已删除，
+> 共享门禁迁到 7.3 线。记在 `docs/112-the-6-18-line-is-retired-20261129.md`。
 
 ---
 
@@ -18,7 +22,7 @@
 **天邑 SK-D840N4**（ZTE/中兴 ZX279133 GPON ONU）并正常启动的固件。
 
 **支持代码不进 `immortalwrt` 主树**，全部经 `ci-build-repo/overlays/` 与
-`ci-build-repo/kernel-overlays/` 在 CI 注入。`immortalwrt` 至今**一个字节都没改过**。
+`ci-build-repo/kernel-overlays-73/` 在 CI 注入。`immortalwrt` 至今**一个字节都没改过**。
 
 一句话口径：**这棵树实现的是 PON 数据通路，不是 PON。**
 数据面（SerDes/MAC/NPPT/MDIO/Realtek RTL8226B PHY）在主线；

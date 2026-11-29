@@ -666,6 +666,26 @@ CONFIG_EXTERNAL_KERNEL_TREE=<树>   OpenWrt 把这棵树当自己的内核目录
    the board needs`，读 `bin/targets/**.manifest`）。
    另：「7.3 线要不要把整套 netfilter 钉成内置」——**不需要，它本来就是内置的**，
    见 7.14.2。
+8. **6.18 线已退役（2026-11-29），本节的边界因此变了。**
+   7.3 线现在是**唯一的维护线与发布线**；6.18 线不再维护、不再构建、不再发布，
+   记在 [112 — 6.18 线退役](112-the-6-18-line-is-retired-20261129.md)。
+   与本文相关的是三处：
+   - **板级层只剩一个目录。** 第四节说「7.3 线读两个目录、再从第一个里挑出来」，
+     那个「第一个」就是 `kernel-overlays/`。现在 7.3 线要的一切都在
+     `kernel-overlays-73/`（含 Uni SerDes PHY），`kernel-overlays/` 已随 6.18 线删除。
+     **本文里所有「`kernel-overlays/`」的路径要读成 `kernel-overlays-73/`**。
+   - **第 7 条那道「只搬了一半」的门禁，现在不能只搬一半了。**
+     `scripts/check-sk-d840n-management.sh` 是 6.18 线 build 作业里跑的门禁，
+     那个作业已删，所以它**整道**搬到了 7.3 线的 build 作业（镜像产出之后）。
+     它在 7.3 线上是**首次实跑**，需要 CI 复核：它按 `build_dir` 下名为
+     `root-zte` 的目录和 `firewall4-*` 目录找东西，这两条假设是按 6.18 线的
+     镜像布局写的；7.3 线的目录名或内核 release 路径若不同，它会**在找文件时失败**，
+     而那不代表镜像坏了。**首次实跑要人分清是「布局不同」还是「管理面真的缺件」。**
+   - **6.18 专属的门禁随线退役，不能算进 7.3 线的缺口。**
+     `tests/test_sk_kernel.py`（测的是 6.18 的 prepare 工具）、`tests/test_sk_tcp_optimization.py`
+     （7.3 的发布条件那部分搬成 `tests/test_sk_publish_conditions.py`）、
+     `tests/test_sk_lan1_power.py`、`tests/test_sk_led_kconfig.py` 等已删除。
+     7.3 线自己的发布条件由 `tests/test_sk_publish_conditions.py` 守。
 
 ---
 

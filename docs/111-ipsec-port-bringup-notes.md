@@ -5,6 +5,16 @@ the opt-in RAM module. AES-128/192/256, SPI 174 and the controlled reset
 experiment were measured on hardware. The built-in path remains opt-in;
 normal images keep the driver, device and DDR reservation disabled.
 
+> **2026-11-29: the 6.18 line is retired.** It is no longer maintained, no
+> longer built and no longer published; the 7.3 line is the only line this
+> project maintains and releases. The "6.18 overlay" that the notes below
+> refer to is no longer a build input: that generation is kept as a frozen
+> reference at `reference/6.18/zx279133-np.c`, which nothing compiles and
+> nothing copies into a tree. The console that the notes below plan to port
+> is already on the 7.3 line, carried by
+> `kernel-patches/7.3-local/280-sk-9132-nppt-console.patch`; see
+> [the 6.18 line retirement](112-the-6-18-line-is-retired-20261129.md).
+
 ## Source of the wiring
 
 - The factory DT's `top_clk_gate2` uses parallel arrays. Aligning

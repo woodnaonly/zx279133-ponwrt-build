@@ -2,6 +2,8 @@
 
 交接日期：2026 年 11 月 29 日（当日续作修订）。仓库：`ci-build-repo`，分支 `main`，本机 `HEAD` 为 `3864615a`。**双向 NPU ESP 卸载尚未实现。** 详细地址、反汇编和实机记录见 [bring-up notes](111-ipsec-port-bringup-notes.md)；[最初的加密引擎计划](111-the-ipsec-crypt-engine-port-20261128.md)是参考资料，不等于已完成的 NPU 方案。
 
+> **2026-11-29：6.18 线已退役** —— 不再维护、不再构建、不再发布；7.3 线与 `main` 是唯一的维护线与发布线。下文提到的「6.18 overlay」不再参与任何构建：那一代作为冻结参照件留在 `reference/6.18/zx279133-np.c`，**不编译、也不拷进任何树**。下文说「把 6.18 overlay 已有的 console 搬进 7.3 线」的那一步**已经做完**（`kernel-patches/7.3-local/280-sk-9132-nppt-console.patch`，console 已在板上可用，见上文第 11、12 条）。记在 [6.18 线退役](112-the-6-18-line-is-retired-20261129.md)。
+
 ## 交付标准
 
 首版走 Linux XFRM `packet offload`，支持 IPv4 隧道、AES-GCM-128、128 位认证标签；明确拒绝 ESN、NAT-T 和分片卸载。Linux 负责安装、删除和清理 SA 与策略，可以处理异常；稳态不能逐包由 CPU 发 AEAD 请求。错误认证、错误 SPI、重放或状态更新失败时，不得放行明文或计作成功。独立加密引擎的 Crypto API 加速、软件 ESP、NPU 转发已加密报文均不算交付。
