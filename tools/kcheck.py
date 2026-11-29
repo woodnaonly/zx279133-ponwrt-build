@@ -678,7 +678,7 @@ def main():
     parser.add_argument("--clang", default=None,
                         help="the clang to use; the newest one on this "
                              "machine by default")
-    parser.add_argument("--version", default="7.3.4")
+    parser.add_argument("--version", default="7.3.6")
     parser.add_argument("--raw", action="store_true",
                         help="print the compiler's output verbatim")
     parser.add_argument("--objdir", default=None,

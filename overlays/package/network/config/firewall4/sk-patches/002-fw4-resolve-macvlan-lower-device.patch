@@ -6,18 +6,24 @@ through its lower device, as vlan and bridge devices already are.
 netifd reports a macvlan with devtype ethernet, so use its type.
 
 ---
---- a/root/usr/share/ucode/fw4.uc	2026-10-15 12:50:17.213293647 -0400
-+++ b/root/usr/share/ucode/fw4.uc	2026-10-15 12:50:17.221293658 -0400
-@@ -430,9 +430,14 @@
+
+diff --git a/root/usr/share/ucode/fw4.uc b/root/usr/share/ucode/fw4.uc
+index c1ab2f5..652a922 100644
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -478,12 +478,16 @@ function resolve_lower_devices(devstatus, devname, use_prefix) {
  	let devs = [];
  
  	if (dir) {
--		switch (devstatus[devname]?.devtype) {
+-		let devtype = devstatus[devname]?.devtype ??
+-			match(fs.readfile(`/sys/class/net/${devname}/uevent`), /DEVTYPE=([^\n]+)/)?.[1];
 +		/* netifd reports a macvlan as an ethernet device. */
 +		let devtype = (devstatus[devname]?.type == 'macvlan')
-+			? 'macvlan' : devstatus[devname]?.devtype;
-+
-+		switch (devtype) {
++			? 'macvlan'
++			: (devstatus[devname]?.devtype ??
++				match(fs.readfile(`/sys/class/net/${devname}/uevent`), /DEVTYPE=([^\n]+)/)?.[1]);
+ 
+ 		switch (devtype) {
  		case 'vlan':
  		case 'bridge':
 +		case 'macvlan':

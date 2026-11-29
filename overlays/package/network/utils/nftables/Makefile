@@ -12,24 +12,26 @@
 # feed's nftables package is unusable as it stands and the NAT the plan asks
 # for would have neither a kernel half nor a userspace half.
 #
-# Keep the feed's version/hash and install layout. Enable libnftables JSON
-# and jansson for firewall4; the concrete package also provides nftables-json.
+# Upgrade nftables to 1.1.7 (paired with overlays/package/libs/libnftnl 1.3.2)
+# and isolate PATCH_DIR so the base tree's 1.1.6/fullcone patches are not applied.
+# Enable libnftables JSON and jansson for firewall4; the concrete package also
+# provides nftables-json.
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=nftables
-PKG_VERSION:=1.1.6
-PKG_RELEASE:=3
+PKG_VERSION:=1.1.7
+PKG_RELEASE:=1
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.xz
 PKG_SOURCE_URL:=https://netfilter.org/projects/$(PKG_NAME)/files
-PKG_HASH:=372931bda8556b310636a2f9020adc710f9bab66f47efe0ce90bff800ac2530c
+PKG_HASH:=a6fbf060d8d4fff001517a2b94f356bb4366bfbf0ba366366f9d27cc38caa58f
 
 PKG_MAINTAINER:=
 PKG_LICENSE:=GPL-2.0
 PKG_LICENSE_FILES:=COPYING
 
+PATCH_DIR:=./sk-patches
 PKG_INSTALL:=1
-PKG_FIXUP:=autoreconf
 
 PKG_BUILD_FLAGS:=lto
 

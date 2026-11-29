@@ -8,22 +8,33 @@ lower devices. Resolve stacked devices first, then probe each candidate.
 Keep the combined probe so incompatible device combinations still fall
 back to software, as does a candidate set with no supported devices.
 
+---
+
+diff --git a/root/usr/share/ucode/fw4.uc b/root/usr/share/ucode/fw4.uc
+index 652a922..e1e6b80 100644
 --- a/root/usr/share/ucode/fw4.uc
 +++ b/root/usr/share/ucode/fw4.uc
-@@ -551,10 +551,14 @@
- 		if (!devices)
- 			return null;
+@@ -599,10 +599,19 @@ return {
  
--		devices = sort(uniq(devices));
-+		/* Software-only bridge ports and PPP carriers must not disable
-+		 * hardware offload on the other resolved lower devices.
-+		 */
-+		devices = filter(sort(uniq(devices)),
-+			device => nft_try_hw_offload([device]));
+ 		// the same devices serve a hardware flowtable: the software path
+ 		// takes the flows the hardware does not
+-		if (this.default_option("flow_offloading_hw") &&
+-		    length(devices) && !nft_try_hw_offload(devices)) {
+-			this.warn('Hardware flow offloading unavailable, falling back to software offloading');
+-			this.state.defaults.flow_offloading_hw = false;
++		if (this.default_option("flow_offloading_hw") && length(devices)) {
++			/* Software-only bridge ports and PPP carriers must not disable
++			 * hardware offload on the other resolved lower devices.
++			 */
++			let hw_devices = filter(devices,
++				device => nft_try_hw_offload([device]));
++
++			if (length(hw_devices) && nft_try_hw_offload(hw_devices)) {
++				devices = hw_devices;
++			} else {
++				this.warn('Hardware flow offloading unavailable, falling back to software offloading');
++				this.state.defaults.flow_offloading_hw = false;
++			}
+ 		}
  
--		if (!nft_try_hw_offload(devices)) {
-+		if (!length(devices) || !nft_try_hw_offload(devices)) {
- 			this.warn('Hardware flow offloading unavailable, falling back to software offloading');
- 			this.state.defaults.flow_offloading_hw = false;
- 
- 			return null;
+ 		return devices;

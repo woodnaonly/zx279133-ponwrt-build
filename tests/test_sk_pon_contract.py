@@ -58,7 +58,7 @@ for resource in PACKAGE.rglob("*"):
 configure = (ROOT / "scripts/configure-sk-d840n.sh").read_text(encoding="utf-8")
 # include/scan.mk scans recipe text before evaluating luci.mk. Without this
 # signature a custom LuCI package disappears entirely, not merely as '=n'.
-for relative in ("luci-app-sk-d840n-pon/Makefile", "libs/libzxpon-omci/Makefile", "network/config/firewall4/Makefile"):
+for relative in ("luci-app-sk-d840n-pon/Makefile", "libs/libzxpon-omci/Makefile", "libs/libnftnl/Makefile", "network/config/firewall4/Makefile", "network/utils/nftables/Makefile", "network/utils/iproute2/Makefile"):
     recipe = ROOT / "overlays/package" / relative
     assert re.search(r"call (Build/DefaultTargets|BuildPackage|KernelPackage)", recipe.read_text(encoding="utf-8")), recipe
 for package in ("firewall4", "luci-app-sk-d840n-pon", "luci-theme-argon"):
@@ -66,12 +66,17 @@ for package in ("firewall4", "luci-app-sk-d840n-pon", "luci-theme-argon"):
 assert "1917d2f0c02d084bf1311310d0fe55f1803ae121" in (ROOT / "scripts/prepare-sk-d840n-ui.sh").read_text(encoding="utf-8")
 # The OMCI engine is built by cargo, and the 7.3 line is the one that
 # builds the images: the retired 6.18 line has no toolchain step left.
-assert "1.96.1" in (ROOT / ".github/workflows/build-sk-d840n-73.yml").read_text(encoding="utf-8")
+assert "1.100.1" in (ROOT / ".github/workflows/build-sk-d840n-73.yml").read_text(encoding="utf-8")
+for isolated in ("libs/libnftnl/Makefile", "network/utils/nftables/Makefile", "network/utils/iproute2/Makefile"):
+    assert "PATCH_DIR:=./sk-patches" in (ROOT / "overlays/package" / isolated).read_text(encoding="utf-8"), isolated
 fw4 = ROOT / "overlays/package/network/config/firewall4"
-assert "PATCH_DIR:=./sk-patches" in (fw4 / "Makefile").read_text(encoding="utf-8")
-assert "PKG_BUILD_DEPENDS:=ucode/host" in (fw4 / "Makefile").read_text(encoding="utf-8")
+fw4_mk = (fw4 / "Makefile").read_text(encoding="utf-8")
+assert "PATCH_DIR:=./sk-patches" in fw4_mk
+assert "PKG_BUILD_DEPENDS:=ucode/host" in fw4_mk
 assert sorted(p.name[:3] for p in (fw4 / "sk-patches").glob("*.patch")) == ["002", "003", "004", "005"]
-assert "bash run_tests.sh" in (ROOT / "scripts/check-sk-d840n-ucode.sh").read_text(encoding="utf-8")
+fw4_rev = re.search(r"^PKG_SOURCE_VERSION:=([0-9a-f]{40})$", fw4_mk, re.M).group(1)
+ucode_check = (ROOT / "scripts/check-sk-d840n-ucode.sh").read_text(encoding="utf-8")
+assert "bash run_tests.sh" in ucode_check and fw4_rev in ucode_check
 kernel = ROOT / "kernel-overlays-73/drivers/net/ethernet/zte"
 assert "ZXPON_CMD_OMCI_TX" in (kernel / "zx279133-pon.c").read_text(encoding="utf-8")
 assert "GENL_ADMIN_PERM" in (kernel / "zx279133-pon.c").read_text(encoding="utf-8")

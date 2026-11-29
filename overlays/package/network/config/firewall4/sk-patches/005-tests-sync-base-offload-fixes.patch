@@ -1,13 +1,19 @@
 From: SK-D840N port
 Subject: [PATCH] tests: retain strict ruleset/trace assertions for the base-tree fixes
 
-The multicast exclusion emits one rule per IP family. Per-device hardware
-probing adds two calls before the combined eth0/eth1 probe. Keep the full
-expected output and call trace; do not skip or normalize either test.
+The multicast exclusion emits one rule per IP family in every flow-offloading
+ruleset test. Per-device hardware probing adds individual device probes before
+the combined flowtable probe. Keep the full expected output and call trace;
+do not skip or normalize any test.
 
+---
+
+diff --git a/tests/01_configuration/01_ruleset b/tests/01_configuration/01_ruleset
+index e93dd17..0f9826d 100644
 --- a/tests/01_configuration/01_ruleset
 +++ b/tests/01_configuration/01_ruleset
-@@ -123,5 +123,6 @@
+@@ -122,7 +122,8 @@ table inet fw4 {
+ 	chain forward {
  		type filter hook forward priority filter; policy drop;
  
 -		meta l4proto { tcp, udp } flow offload @ft;
@@ -15,17 +21,11 @@ expected output and call trace; do not skip or normalize either test.
 +		meta nfproto ipv6 meta l4proto { tcp, udp } ip6 daddr != ff00::/8 flow offload @ft;
  		ct state vmap { established : accept, related : accept } comment "!fw4: Handle forwarded flows"
  		iifname "br-lan" jump forward_lan comment "!fw4: Handle lan IPv4/IPv6 forward traffic"
-@@ -317,12 +318,28 @@
- [call] fs.opendir path </sys/class/net/eth0>
+ 		iifname "pppoe-wan" jump forward_wan comment "!fw4: Handle wan IPv4/IPv6 forward traffic"
+@@ -318,6 +319,30 @@ table inet fw4 {
  [call] fs.opendir path </sys/class/net/eth1>
--[call] system command </usr/sbin/nft -c '
--		add table inet fw4-hw-offload-test;
--		add flowtable inet fw4-hw-offload-test ft {
--			hook ingress priority 0;
--			devices = { "eth0", "eth1" };
--			flags offload;
--		}
--	' 2>/dev/null> timeout <null>
+ [call] fs.opendir path </sys/class/net/pppoe-wan>
+ [call] fs.readfile path </sys/class/net/pppoe-wan/uevent> limit <null>
 +[call] system command </usr/sbin/nft -c '
 +		add table inet fw4-hw-offload-test;
 +		add flowtable inet fw4-hw-offload-test ft {
@@ -46,9 +46,249 @@ expected output and call trace; do not skip or normalize either test.
 +		add table inet fw4-hw-offload-test;
 +		add flowtable inet fw4-hw-offload-test ft {
 +			hook ingress priority 0;
-+			devices = { "eth0", "eth1" };
++			devices = { "pppoe-wan" };
 +			flags offload;
 +		}
 +	' 2>/dev/null> timeout <null>
- [call] fs.popen cmdline </usr/sbin/nft --terse --json list flowtables inet> mode <r>
- [call] fs.readfile path </sys/class/net/br-lan/flags> limit <null>
+ [call] system command </usr/sbin/nft -c '
+ 		add table inet fw4-hw-offload-test;
+ 		add flowtable inet fw4-hw-offload-test ft {
+diff --git a/tests/01_configuration/03_flow_offloading b/tests/01_configuration/03_flow_offloading
+index 9d0dc05..94be271 100644
+--- a/tests/01_configuration/03_flow_offloading
++++ b/tests/01_configuration/03_flow_offloading
+@@ -93,7 +93,8 @@ table inet fw4 {
+ 	chain forward {
+ 		type filter hook forward priority filter; policy drop;
+ 
+-		meta l4proto { tcp, udp } flow offload @ft;
++		meta nfproto ipv4 meta l4proto { tcp, udp } ip daddr != 224.0.0.0/4 flow offload @ft;
++		meta nfproto ipv6 meta l4proto { tcp, udp } ip6 daddr != ff00::/8 flow offload @ft;
+ 		ct state vmap { established : accept, related : accept } comment "!fw4: Handle forwarded flows"
+ 		iifname "br-lan" jump forward_lan comment "!fw4: Handle lan IPv4/IPv6 forward traffic"
+ 		iifname "pppoe-wan" jump forward_wan comment "!fw4: Handle wan IPv4/IPv6 forward traffic"
+diff --git a/tests/01_configuration/08_flow_offloading_zone_devices b/tests/01_configuration/08_flow_offloading_zone_devices
+index 0240054..5e9da68 100644
+--- a/tests/01_configuration/08_flow_offloading_zone_devices
++++ b/tests/01_configuration/08_flow_offloading_zone_devices
+@@ -126,7 +126,8 @@ table inet fw4 {
+ 	chain forward {
+ 		type filter hook forward priority filter; policy drop;
+ 
+-		meta l4proto { tcp, udp } flow offload @ft;
++		meta nfproto ipv4 meta l4proto { tcp, udp } ip daddr != 224.0.0.0/4 flow offload @ft;
++		meta nfproto ipv6 meta l4proto { tcp, udp } ip6 daddr != ff00::/8 flow offload @ft;
+ 		ct state vmap { established : accept, related : accept } comment "!fw4: Handle forwarded flows"
+ 		iifname "br-lan" jump forward_lan comment "!fw4: Handle lan IPv4/IPv6 forward traffic"
+ 		iifname "pppoe-wan" jump forward_wan comment "!fw4: Handle wan IPv4/IPv6 forward traffic"
+diff --git a/tests/01_configuration/11_flow_offloading_encaps b/tests/01_configuration/11_flow_offloading_encaps
+index 0eb646e..ce35846 100644
+--- a/tests/01_configuration/11_flow_offloading_encaps
++++ b/tests/01_configuration/11_flow_offloading_encaps
+@@ -689,7 +689,8 @@ table inet fw4 {
+ 	chain forward {
+ 		type filter hook forward priority filter; policy drop;
+ 
+-		meta l4proto { tcp, udp } flow offload @ft;
++		meta nfproto ipv4 meta l4proto { tcp, udp } ip daddr != 224.0.0.0/4 flow offload @ft;
++		meta nfproto ipv6 meta l4proto { tcp, udp } ip6 daddr != ff00::/8 flow offload @ft;
+ 		ct state vmap { established : accept, related : accept } comment "!fw4: Handle forwarded flows"
+ 		iifname { "br-lan", "br-bd", "br-vl.10", "br-vx", "vx" } jump forward_lan comment "!fw4: Handle lan IPv4/IPv6 forward traffic"
+ 		iifname { "eth1", "w1", "w2.7", "w3.100.7", "pppoe-tw4", "pppoe-tw5", "mv6", "gre1", "ipip1", "sit1", "t6", "twg" } jump forward_wan comment "!fw4: Handle wan IPv4/IPv6 forward traffic"
+diff --git a/tests/01_configuration/12_flow_offloading_hw_encaps b/tests/01_configuration/12_flow_offloading_hw_encaps
+index 11e4970..cdd2b99 100644
+--- a/tests/01_configuration/12_flow_offloading_hw_encaps
++++ b/tests/01_configuration/12_flow_offloading_hw_encaps
+@@ -689,7 +689,8 @@ table inet fw4 {
+ 	chain forward {
+ 		type filter hook forward priority filter; policy drop;
+ 
+-		meta l4proto { tcp, udp } flow offload @ft;
++		meta nfproto ipv4 meta l4proto { tcp, udp } ip daddr != 224.0.0.0/4 flow offload @ft;
++		meta nfproto ipv6 meta l4proto { tcp, udp } ip6 daddr != ff00::/8 flow offload @ft;
+ 		ct state vmap { established : accept, related : accept } comment "!fw4: Handle forwarded flows"
+ 		iifname { "br-lan", "br-bd", "br-vl.10", "br-vx", "vx" } jump forward_lan comment "!fw4: Handle lan IPv4/IPv6 forward traffic"
+ 		iifname { "eth1", "w1", "w2.7", "w3.100.7", "pppoe-tw4", "pppoe-tw5", "mv6", "gre1", "ipip1", "sit1", "t6", "twg" } jump forward_wan comment "!fw4: Handle wan IPv4/IPv6 forward traffic"
+@@ -886,6 +887,182 @@ table inet fw4 {
+ [call] fs.readfile path </sys/class/net/docker0/uevent> limit <null>
+ [call] fs.opendir path </sys/class/net/dk3>
+ [call] fs.readfile path </sys/class/net/dk3/uevent> limit <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "bond0" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "dk3" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "eth0" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "eth1" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "gre1" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "ipip1" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "mv6" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "pppoe-tw4" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "pppoe-tw5" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "ra" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "sit1" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "t6" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "twg" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "vt1" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "vt2" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "vx" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "vxl0" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "w1" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "w2" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "w3" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "w4" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
++[call] system command </usr/sbin/nft -c '
++		add table inet fw4-hw-offload-test;
++		add flowtable inet fw4-hw-offload-test ft {
++			hook ingress priority 0;
++			devices = { "w5" };
++			flags offload;
++		}
++	' 2>/dev/null> timeout <null>
+ [call] system command </usr/sbin/nft -c '
+ 		add table inet fw4-hw-offload-test;
+ 		add flowtable inet fw4-hw-offload-test ft {

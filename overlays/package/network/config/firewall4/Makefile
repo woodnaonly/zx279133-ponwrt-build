@@ -1,15 +1,15 @@
-# OpenWrt firewall4 b6e5157 (ISC). Kernel nft components are BUILT IN on this
+# OpenWrt firewall4 3722eadc (ISC). Kernel nft components are BUILT IN on this
 # external-kernel target, not represented by nonexistent kmod packages.
 # scripts/configure-sk-d840n.sh selects and verifies the required kernel features.
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=firewall4
-PKG_RELEASE:=6
+PKG_RELEASE:=1
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://git.openwrt.org/project/firewall4.git
-PKG_SOURCE_DATE:=2025-03-17
-PKG_SOURCE_VERSION:=b6e5157527d361f99ad52eaa6da273cb0f2dfd59
-PKG_MIRROR_HASH:=fb563b493411922a8fbddf6a5a6766cffa47f87621e056b8dcf38309091835eb
+PKG_SOURCE_DATE:=2026-11-08
+PKG_SOURCE_VERSION:=3722eadc088c3ab81389596ca9796112b436583a
+PKG_MIRROR_HASH:=a95c6cfe419c7d4e22bda5608aa6e46c67dadc9c7096879702d614cc498759d0
 PKG_MAINTAINER:=Jo-Philipp Wich <jo@mein.io>
 PKG_LICENSE:=ISC
 # The final-image rule/RPC tests need the recipe's native interpreter as well

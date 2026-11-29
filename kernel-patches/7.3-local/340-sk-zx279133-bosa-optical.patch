@@ -143,12 +143,13 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
  			#address-cells = <1>;
  			#size-cells = <0>;
  			status = "disabled";
---- a/drivers/net/phy/Kconfig
-+++ b/drivers/net/phy/Kconfig
-@@ -490,6 +490,26 @@
- 	  The driver restores the post-reset hardware state and supports
- 	  10/100/1000/2500BASE-T operation.
- 
+--- a/drivers/phy/zte/Kconfig
++++ b/drivers/phy/zte/Kconfig
+@@ -24,3 +24,19 @@
+ 	  used by the SR1010 WAN path. It controls the SerDes clock, local
+ 	  resets, PLL mode words, and lock polling through the Generic PHY
+ 	  framework.
++
 +config I2C_ZX279133
 +	tristate "ZTE ZX279133 I2C controller"
 +	depends on I2C && OF && HAS_IOMEM
@@ -164,19 +165,14 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +	  GN28L95/GN28L96/GN28L97 and generic SFF-8472 A0h/A2h modules).
 +	  Keeps TX laser disabled by default and exposes DDM telemetry and
 +	  optical capability masks.
-+
- config XILINX_GMII2RGMII
- 	tristate "Xilinx GMII2RGMII converter driver"
- 	help
---- a/drivers/net/phy/Makefile
-+++ b/drivers/net/phy/Makefile
-@@ -102,4 +102,6 @@
- obj-$(CONFIG_TERANETICS_PHY)	+= teranetics.o
- obj-$(CONFIG_VITESSE_PHY)	+= vitesse.o
- obj-$(CONFIG_XILINX_GMII2RGMII) += xilinx_gmii2rgmii.o
- obj-$(CONFIG_ZX279051_PHY)	+= zx279051.o
-+obj-$(CONFIG_I2C_ZX279133)	+= zx279133-i2c.o
-+obj-$(CONFIG_ZX279133_BOSA)	+= zx279133-bosa.o
+--- a/drivers/phy/zte/Makefile
++++ b/drivers/phy/zte/Makefile
+@@ -2,3 +2,5 @@
+ 
+ obj-$(CONFIG_PHY_ZX279133_UNI_SERDES) += phy-zx279133-uni-serdes.o
+ obj-$(CONFIG_PHY_ZX279133_PON_SERDES) += phy-zx279133-pon-serdes.o
++obj-$(CONFIG_I2C_ZX279133) += zx279133-i2c.o
++obj-$(CONFIG_ZX279133_BOSA) += zx279133-bosa.o
 --- /dev/null
 +++ b/include/linux/zx279133-bosa.h
 @@ -0,0 +1,46 @@
@@ -227,8 +223,8 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +
 +#endif /* _LINUX_ZX279133_BOSA_H */
 --- /dev/null
-+++ b/drivers/net/phy/zx279133-i2c.c
-@@ -0,0 +1,360 @@
++++ b/drivers/phy/zte/zx279133-i2c.c
+@@ -0,0 +1,364 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX296718 I2C controller driver (0x14f03000).
@@ -238,17 +234,21 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 + * standard I2C messages and combined 1-byte register-read transactions.
 + */
 +
++#include <linux/bits.h>
 +#include <linux/clk.h>
 +#include <linux/completion.h>
++#include <linux/device.h>
 +#include <linux/err.h>
 +#include <linux/i2c.h>
 +#include <linux/interrupt.h>
 +#include <linux/io.h>
 +#include <linux/jiffies.h>
++#include <linux/minmax.h>
 +#include <linux/module.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/reset.h>
++#include <linux/string.h>
 +
 +#define ZX_I2C_CMD		0x04
 +#define ZX_I2C_DEVADDR_H	0x0c
@@ -590,8 +590,8 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +MODULE_DESCRIPTION("ZTE ZX279133 I2C controller driver");
 +MODULE_LICENSE("GPL");
 --- /dev/null
-+++ b/drivers/net/phy/zx279133-bosa.c
-@@ -0,0 +1,393 @@
++++ b/drivers/phy/zte/zx279133-bosa.c
+@@ -0,0 +1,395 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 BOSA optical transceiver frontend driver (GN28L95/96/97, UX336x,
@@ -602,7 +602,9 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 + * publishes live DDM telemetry via hwmon and zx279133_bosa_get_diag().
 + */
 +
++#include <linux/bits.h>
 +#include <linux/ctype.h>
++#include <linux/device.h>
 +#include <linux/hwmon.h>
 +#include <linux/i2c.h>
 +#include <linux/module.h>

@@ -16,9 +16,9 @@
 # the redirect, packet-edit and checksum actions instead. The final kernel
 # and image gates check these together with the actual tc-tiny binary.
 #
-# The rest of the file is the feed's recipe verbatim (version 6.18.0, its
-# source hash, its configure arguments, its variant switch and its install
-# layout).  The ip-* and the other tools are untouched, so the ip-full that
+# The rest of the file follows ImmortalWrt's iproute2 7.3.0 recipe with
+# PATCH_DIR:=./sk-patches so the base tree's 6.18.0 patches are not applied.
+# The ip-* and the other tools are untouched, so the ip-full that
 # the image has carried all along still builds exactly as before.
 #
 # The variant switch is left alone on purpose: it only turns the xtables
@@ -41,12 +41,13 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=iproute2
-PKG_VERSION:=6.18.0
-PKG_RELEASE:=2
+PKG_VERSION:=7.3.0
+PKG_RELEASE:=1
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.xz
 PKG_SOURCE_URL:=@KERNEL/linux/utils/net/iproute2
-PKG_HASH:=6ba520e1975e4c50dc931eeae91ea37c198b8a173744885f8895b84325f9d456
+PKG_HASH:=5c1789d290bba048a6135ed1ab81b0402dd0fb528d1f1421765c42b1fc3d6289
+PATCH_DIR:=./sk-patches
 PKG_BUILD_PARALLEL:=1
 PKG_BUILD_DEPENDS:=iptables
 PKG_LICENSE:=GPL-2.0
@@ -61,7 +62,7 @@ include $(INCLUDE_DIR)/nls.mk
 define Package/iproute2/Default
   SECTION:=net
   CATEGORY:=Network
-  URL:=http://www.linuxfoundation.org/collaborate/workgroups/networking/iproute2
+  URL:=https://wiki.linuxfoundation.org/networking/iproute2
   SUBMENU:=Routing and Redirection
   MAINTAINER:=Russell Senior <russell@personaltelco.net>
 endef
