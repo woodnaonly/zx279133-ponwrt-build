@@ -959,6 +959,13 @@ jobs:
       - name: Check the drivers with the host compiler
         run: |
           set -e
+          # Board-layer files included below:
+          # - drivers/mtd/nand/spi/unim.c: the board's own Unim SPI-NAND
+          #   driver (the 7.3 tree has no driver for this flash).
+          # - drivers/phy/zte/phy-zx279133-uni-serdes.c: this repository's
+          #   copy with the 1G profile measured off the board (the tree's own
+          #   7.3 PHY carries only the vendor's 10G profile, and the copper
+          #   side of the board hangs on the UNI SerDes).
           python3 tools/kcheck.py \
             --tree "$KERNEL_TREE" \
             --config openwrt/target/linux/generic/config-7.3 \
@@ -966,8 +973,6 @@ jobs:
             --config openwrt/target/linux/zte/zx279133/config-7.3 \
             --file drivers/clk/clk-zx279133.c \
             --file drivers/crypto/zx279133-ipsec-kat.c \
-            # The Unim SPI-NAND driver: the board's own, and the 7.3 tree
-            # has no driver for this flash, so the board layer carries it.
             --file drivers/mtd/nand/spi/unim.c \
             --file drivers/net/ethernet/zte/zx279133-acl164.c \
             --file drivers/net/ethernet/zte/zx279133-host.c \
@@ -984,10 +989,6 @@ jobs:
             --file drivers/net/ethernet/zte/zx279133-qos.c \
             --file drivers/net/ethernet/zte/zx279133-switch.c \
             --file drivers/net/ethernet/zte/zxpon.c \
-            # The Uni SerDes PHY: this repository's copy, not the tree's.
-            # The tree's own 7.3 PHY carries only the vendor's 10G profile,
-            # and this one carries the 1G profile measured off the board -
-            # the copper side of the board hangs on the UNI SerDes.
             --file drivers/phy/zte/phy-zx279133-uni-serdes.c \
             --gen "$RUNNER_TEMP/kcheck-73"
 
