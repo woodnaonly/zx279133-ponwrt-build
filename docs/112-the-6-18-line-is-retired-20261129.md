@@ -278,9 +278,14 @@ rebase）—— 7.3 线跑它，等于跑一个自己不用的工具的测试；
 5. **`reference/6.18/` 是冻结参照件，不许改。** 改它等于换掉对照物，
    门禁会开始拿一个改过的副本比自己 —— 那就等于什么都没证。
    `reference/**` 在 7.3 线的 `paths:` 里，所以改它会触发一次构建，这是对的。
-6. **README 的文档索引与「两条线」的说法还没跟上**（本轮不由本文负责）：
-   README 里仍把 6.18 线写成「只构建并上传产物」，且文档索引表里没有本文。
-   这两处要由改 README 的人一并改。
+6. **README 已跟上，但 `tests/` 下有一批死脚本仍在读 6.18 线的工作流。**
+   README 与文档索引已经改成一条线（见同一批里的 `docs(retire)` 提交）。但 `tests/`
+   里有一批更早轮次留下的脚本（`test_gate_endtoend.sh`、`test_eth0_reachability.sh`、
+   `test_release_body_claims.sh`、`test_zrec_contract.py`、`regress_round_backup.sh` 等）
+   仍然读 `.github/workflows/build-sk-d840n.yml`，其中几个还写死了 `/mnt/c/...`
+   这样的 WSL 绝对路径。**没有任何工作流调用它们**，所以它们不是门禁，只是死代码 ——
+   归档之后它们读到的那个文件里已经没有 build 作业了，真去跑它们会红。删它们是另一件事，
+   不在本次范围内。
 
 ---
 
