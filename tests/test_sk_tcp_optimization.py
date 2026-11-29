@@ -115,21 +115,42 @@ class TcpTests(unittest.TestCase):
         steps = doc["jobs"]["build"]["steps"]
         for event in ("push", "workflow_dispatch"):
             for publish in (False, True):
-                for mode in ("flash", "initramfs"):
-                    for step in steps:
-                        name = step.get("name")
-                        if name not in ("Publish the flash release", "Publish the initramfs release"):
-                            continue
-                        expr = step["if"].replace("success()", "True")
-                        substitutions = {"github.event_name": event, "github.ref": "refs/heads/main",
-                                         "inputs.publish_release": publish, "matrix.mode": mode}
-                        for key, value in substitutions.items():
-                            expr = expr.replace(key, repr(value))
-                        expr = expr.replace("&&", " and ").replace("||", " or ").replace("!= false", "!= False").replace("!startsWith(", "not startsWith(")
-                        actual = eval(expr, {"__builtins__": {}, "startsWith": str.startswith})
-                        wanted = "flash" if name.endswith("flash release") else "initramfs"
-                        expected = mode == wanted and (event == "push" or publish)
-                        self.assertEqual(actual, expected, (event, publish, mode, name))
+                for ipsec_kat in (False, True):
+                    for mode in ("flash", "initramfs"):
+                        for step in steps:
+                            name = step.get("name")
+                            if name not in ("Publish the flash release", "Publish the initramfs release"):
+                                continue
+                            expr = step["if"].replace("success()", "True")
+                            substitutions = {"github.event_name": event, "github.ref": "refs/heads/main",
+                                             "inputs.publish_release": publish,
+                                             "inputs.ipsec_kat": ipsec_kat,
+                                             "matrix.mode": mode}
+                            # An input the gate does not model is a condition the
+                            # gate cannot judge, so it has to be named here.  The
+                            # publish condition of the 7.3 line grew an input
+                            # (ipsec_kat) and this gate kept evaluating the old
+                            # expression, so it died with a NameError instead of
+                            # saying which input it had never heard of - and it
+                            # stayed that way until an unrelated push started
+                            # this line's build.
+                            modelled = {key.split(".")[-1] for key in substitutions}
+                            unknown = sorted(set(re.findall(r"inputs\.(\w+)", expr)) - modelled)
+                            self.assertEqual(unknown, [], (name, unknown))
+                            for key, value in substitutions.items():
+                                expr = expr.replace(key, repr(value))
+                            expr = expr.replace("&&", " and ").replace("||", " or ")
+                            expr = expr.replace("!= false", "!= False").replace("!= true", "!= True")
+                            expr = expr.replace("!startsWith(", "not startsWith(")
+                            try:
+                                actual = eval(expr, {"__builtins__": {}, "startsWith": str.startswith})
+                            except NameError as exc:
+                                self.fail(f"the publish condition names something the gate does not model: {exc} ({name})")
+                            wanted = "flash" if name.endswith("flash release") else "initramfs"
+                            # The KAT variant is a diagnostic build: it publishes
+                            # nothing, and it flashes nothing.
+                            expected = mode == wanted and not ipsec_kat and (event == "push" or publish)
+                            self.assertEqual(actual, expected, (event, publish, ipsec_kat, mode, name))
 
     def harness(self):
         enum = re.search(r"enum zx279133_tx_csum_fallback\s*\{.*?\};", HEADER, re.S)[0]
