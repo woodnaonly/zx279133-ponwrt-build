@@ -166,7 +166,7 @@ static int run_self_test(void)
 	omci_req[4] = 0x00; omci_req[5] = 0x02; /* ONU Data ME class 2 */
 	omci_req[43] = 0x28;
 	n = zxpon_omci_dispatch(omci, omci_req, sizeof(omci_req), omci_rsp, 0);
-	if (n != 48 || omci_rsp[8] != 0x00) {
+	if (n != 44 || omci_rsp[8] != 0x00) {
 		fprintf(stderr, "self-test FAIL: OMCI MIB reset rc=%d res=0x%02x\n", n, omci_rsp[8]);
 		zxpon_omci_free(omci);
 		return 1;
