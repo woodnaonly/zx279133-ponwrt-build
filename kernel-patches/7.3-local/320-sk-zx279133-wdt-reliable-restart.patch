@@ -1,0 +1,249 @@
+diff --git a/drivers/watchdog/zx279133_wdt.c b/drivers/watchdog/zx279133_wdt.c
+--- a/drivers/watchdog/zx279133_wdt.c
++++ b/drivers/watchdog/zx279133_wdt.c
+@@ -4,11 +4,11 @@
+ #include <linux/delay.h>
+ #include <linux/iopoll.h>
+ #include <linux/io.h>
+-#include <linux/mfd/syscon.h>
++#include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/of_address.h>
+ #include <linux/platform_device.h>
+-#include <linux/regmap.h>
+ #include <linux/watchdog.h>
+ 
+ #define ZX279133_WDT_CONFIG		0x04
+@@ -25,13 +25,16 @@
+ #define ZX279133_WDT_DIVIDER		32
+ #define ZX279133_WDT_INPUT_RATE		32768
+ #define ZX279133_WDT_MAX_COUNT		0xffff
+-#define ZX279133_WDT_DEFAULT_TIMEOUT	30
+-#define ZX279133_WDT_RESTART_TIMEOUT	1
+-#define ZX279133_WDT_RESTART_WAIT_MS	1500
++#define ZX279133_WDT_DEFAULT_TIMEOUT	60
++#define ZX279133_WDT_CRM_GLOBAL_ENABLE	0x101U
++#define ZX279133_WDT_RESTART_TICKS	128U
++#define ZX279133_WDT_RESTART_RETRY_TICKS 16U
++#define ZX279133_WDT_RESTART_WAIT_MS	3000
++#define ZX279133_WDT_RESTART_RETRY_MS	2000
+ 
+ static unsigned int timeout;
+ module_param(timeout, uint, 0444);
+-MODULE_PARM_DESC(timeout, "Watchdog timeout in seconds (default=30)");
++MODULE_PARM_DESC(timeout, "Watchdog timeout in seconds (default=60)");
+ 
+ static bool nowayout = WATCHDOG_NOWAYOUT;
+ module_param(nowayout, bool, 0444);
+@@ -41,8 +44,20 @@
+ 	struct watchdog_device wdd;
+ 	struct clk_bulk_data clocks[2];
+ 	void __iomem *base;
++	void __iomem *reset_base;
++	u32 reset_offset;
++	u32 reset_mask;
+ 	unsigned long count_rate;
+ };
++
++static u32 zx279133_wdt_enable_reset_route(struct zx279133_wdt *wdt)
++{
++	u32 want = wdt->reset_mask | ZX279133_WDT_CRM_GLOBAL_ENABLE;
++	u32 value = readl(wdt->reset_base + wdt->reset_offset);
++
++	writel(value | want, wdt->reset_base + wdt->reset_offset);
++	return readl(wdt->reset_base + wdt->reset_offset);
++}
+ 
+ static void zx279133_wdt_disable_clocks(void *data)
+ {
+@@ -69,10 +84,8 @@
+ 	return 0;
+ }
+ 
+-static int zx279133_wdt_start(struct watchdog_device *wdd)
+-{
+-	struct zx279133_wdt *wdt = watchdog_get_drvdata(wdd);
+-	u64 count = (u64)wdt->count_rate * wdd->timeout - 1;
++static int zx279133_wdt_program_count(struct zx279133_wdt *wdt, u32 count)
++{
+ 	u32 status;
+ 	int ret;
+ 
+@@ -81,15 +94,14 @@
+ 
+ 	writel(ZX279133_WDT_KEY, wdt->base + ZX279133_WDT_LOCK);
+ 	writel(ZX279133_WDT_CONFIG_VALUE, wdt->base + ZX279133_WDT_CONFIG);
+-	writel(ZX279133_WDT_KEY | (u32)count,
+-	       wdt->base + ZX279133_WDT_LOAD);
++	writel(ZX279133_WDT_KEY | count, wdt->base + ZX279133_WDT_LOAD);
+ 	zx279133_wdt_feed(wdt);
+ 
+ 	ret = readl_poll_timeout_atomic(wdt->base + ZX279133_WDT_STATUS,
+ 					status, status & ZX279133_WDT_READY,
+ 					1, 10000);
+ 	if (ret) {
+-		zx279133_wdt_stop(wdd);
++		zx279133_wdt_stop(&wdt->wdd);
+ 		return ret;
+ 	}
+ 
+@@ -97,6 +109,17 @@
+ 	       wdt->base + ZX279133_WDT_LOCK);
+ 
+ 	return 0;
++}
++
++static int zx279133_wdt_start(struct watchdog_device *wdd)
++{
++	struct zx279133_wdt *wdt = watchdog_get_drvdata(wdd);
++	u64 count = (u64)wdt->count_rate * wdd->timeout - 1;
++
++	if (count > ZX279133_WDT_MAX_COUNT)
++		return -EINVAL;
++
++	return zx279133_wdt_program_count(wdt, (u32)count);
+ }
+ 
+ static int zx279133_wdt_ping(struct watchdog_device *wdd)
+@@ -139,16 +162,21 @@
+ static int zx279133_wdt_restart(struct watchdog_device *wdd,
+ 				unsigned long action, void *data)
+ {
+-	int ret;
+-
+-	wdd->timeout = ZX279133_WDT_RESTART_TIMEOUT;
++	struct zx279133_wdt *wdt = watchdog_get_drvdata(wdd);
++	u32 ticks = (u32)clamp_t(unsigned long, wdt->count_rate / 8,
++				 ZX279133_WDT_RESTART_RETRY_TICKS,
++				 ZX279133_WDT_RESTART_TICKS);
++
++	zx279133_wdt_enable_reset_route(wdt);
+ 	zx279133_wdt_stop(wdd);
+-
+-	ret = zx279133_wdt_start(wdd);
+-	if (ret)
+-		return ret;
+-
+-	mdelay(ZX279133_WDT_RESTART_WAIT_MS);
++	if (!zx279133_wdt_program_count(wdt, ticks))
++		mdelay(ZX279133_WDT_RESTART_WAIT_MS);
++
++	pr_emerg("zx279133-wdt: restart timeout did not reset chip, retrying\n");
++	zx279133_wdt_enable_reset_route(wdt);
++	zx279133_wdt_stop(wdd);
++	zx279133_wdt_program_count(wdt, ZX279133_WDT_RESTART_RETRY_TICKS);
++	mdelay(ZX279133_WDT_RESTART_RETRY_MS);
+ 
+ 	return 0;
+ }
+@@ -186,12 +214,14 @@
+ static int zx279133_wdt_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
++	struct device_node *reset_np;
++	struct resource reset_res;
+ 	struct zx279133_wdt *wdt;
+-	struct regmap *reset;
+ 	unsigned long rate;
+ 	u32 reset_offset;
+ 	u32 reset_mask;
+ 	u32 reset_value;
++	u32 want_mask;
+ 	int ret;
+ 
+ 	wdt = devm_kzalloc(dev, sizeof(*wdt), GFP_KERNEL);
+@@ -232,12 +262,6 @@
+ 		return dev_err_probe(dev, -EINVAL,
+ 				     "invalid watchdog clock rate %lu\n", rate);
+ 
+-	reset = syscon_regmap_lookup_by_phandle(dev->of_node,
+-						"zte,reset-controller");
+-	if (IS_ERR(reset))
+-		return dev_err_probe(dev, PTR_ERR(reset),
+-				     "failed to get reset controller\n");
+-
+ 	ret = of_property_read_u32(dev->of_node, "zte,reset-offset",
+ 				   &reset_offset);
+ 	if (ret)
+@@ -249,20 +273,42 @@
+ 	if (!reset_mask)
+ 		return dev_err_probe(dev, -EINVAL, "reset mask must not be zero\n");
+ 
+-	ret = regmap_update_bits(reset, reset_offset, reset_mask, reset_mask);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to enable reset output\n");
+-
+-	ret = regmap_read(reset, reset_offset, &reset_value);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to read reset mask\n");
+-	if ((reset_value & reset_mask) != reset_mask)
+-		return dev_err_probe(dev, -EIO, "reset mask did not latch\n");
++	reset_np = of_parse_phandle(dev->of_node, "zte,reset-controller", 0);
++	if (!reset_np)
++		return dev_err_probe(dev, -ENODEV,
++				     "failed to get reset controller\n");
++
++	ret = of_address_to_resource(reset_np, 0, &reset_res);
++	of_node_put(reset_np);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to read reset controller resource\n");
++
++	if (reset_offset > resource_size(&reset_res) ||
++	    resource_size(&reset_res) - reset_offset < sizeof(u32))
++		return dev_err_probe(dev, -EINVAL,
++				     "reset offset %#x outside reset controller\n",
++				     reset_offset);
++
++	wdt->reset_base = devm_ioremap(dev, reset_res.start,
++				       resource_size(&reset_res));
++	if (!wdt->reset_base)
++		return dev_err_probe(dev, -ENOMEM,
++				     "failed to map reset controller\n");
++
++	wdt->reset_offset = reset_offset;
++	wdt->reset_mask = reset_mask;
++	want_mask = reset_mask | ZX279133_WDT_CRM_GLOBAL_ENABLE;
++	reset_value = zx279133_wdt_enable_reset_route(wdt);
++	if ((reset_value & want_mask) != want_mask)
++		return dev_err_probe(dev, -EIO,
++				     "reset mask did not latch (%#x, want %#x)\n",
++				     reset_value, want_mask);
+ 
+ 	wdt->wdd.info = &zx279133_wdt_info;
+ 	if (of_property_read_bool(dev->of_node, "zte,restart-watchdog")) {
+ 		wdt->wdd.ops = &zx279133_wdt_restart_ops;
+-		watchdog_set_restart_priority(&wdt->wdd, 192);
++		watchdog_set_restart_priority(&wdt->wdd, 255);
+ 	} else {
+ 		wdt->wdd.ops = &zx279133_wdt_ops;
+ 	}
+@@ -276,11 +322,10 @@
+ 	watchdog_init_timeout(&wdt->wdd, timeout, dev);
+ 	watchdog_stop_on_reboot(&wdt->wdd);
+ 
+-	ret = zx279133_wdt_start(&wdt->wdd);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to start watchdog\n");
+-
+-	set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
++	/* Keep the hardware timer stopped until userspace opens /dev/watchdog. */
++	zx279133_wdt_stop(&wdt->wdd);
++	clear_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
++
+ 	ret = devm_watchdog_register_device(dev, &wdt->wdd);
+ 	if (ret) {
+ 		zx279133_wdt_stop_action(wdt);
+@@ -292,8 +337,9 @@
+ 		return ret;
+ 
+ 	dev_info(dev,
+-		 "running watchdog at %lu Hz, timeout %u s, reset %#x:%#x\n",
+-		 wdt->count_rate, wdt->wdd.timeout, reset_offset, reset_mask);
++		 "ready at %lu Hz, timeout %u s, reset %#x:%#x (crm %#x)\n",
++		 wdt->count_rate, wdt->wdd.timeout, wdt->reset_offset,
++		 wdt->reset_mask, reset_value);
+ 
+ 	return 0;
+ }

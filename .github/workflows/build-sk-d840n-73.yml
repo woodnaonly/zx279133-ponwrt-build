@@ -338,6 +338,9 @@ on:
       # retired, so this line builds it.
       - bootweb/**
       - tests/test_bootweb_ci_workflow.py
+      # The WDT0 hardware restart contract: without watchdog0 enabled and
+      # wired to CRM 0x10e10208, reboot / sysupgrade hangs until power-cycle.
+      - tests/test_sk_reboot_watchdog.py
       # Every markdown file in the repository, not just this line's own
       # document: the text hygiene control reads all of them, and this line
       # is the only line that runs it - the release line does not - so a
@@ -488,6 +491,10 @@ jobs:
           python3 tests/test_mtd_rw.py
           node tests/test_sk_pon_ui.js
           node tests/test_sk_led_ui.js
+          # Hardware restart via WDT0 + CRM 0x10e10208: keep watchdog0 enabled
+          # and its 320 local hardening patch + kernel config pinned so
+          # reboot and sysupgrade never regress to requiring a power cycle.
+          python3 tests/test_sk_reboot_watchdog.py
           # A file the image runs and that is not executable is not run -
           # and the image still boots, so nothing else notices.  The
           # check for that lives in the build job, half an hour after the
@@ -990,6 +997,7 @@ jobs:
             --file drivers/net/ethernet/zte/zx279133-switch.c \
             --file drivers/net/ethernet/zte/zxpon.c \
             --file drivers/phy/zte/phy-zx279133-uni-serdes.c \
+            --file drivers/watchdog/zx279133_wdt.c \
             --gen "$RUNNER_TEMP/kcheck-73"
 
       # The gate that reads the machine code of the conduit's open runs at the
@@ -1594,7 +1602,7 @@ jobs:
           # required: without these the board cannot be reached, read, or
           # routed at all, and a missing one looks exactly like "the kernel
           # does not boot".
-          required="CC_OPTIMIZE_FOR_SIZE REALTEK_PHY LEDS_GPIO GPIO_ZX279133 GPIO_SYSFS PSTORE PSTORE_CONSOLE PSTORE_RAM MAGIC_SYSRQ MAGIC_SYSRQ_SERIAL DYNAMIC_DEBUG DYNAMIC_DEBUG_CORE NETFILTER NF_CONNTRACK NF_CONNTRACK_MARK NF_NAT NF_TABLES NF_TABLES_INET NF_TABLES_IPV4 NF_TABLES_IPV6 NFT_CT NFT_NAT NFT_MASQ NFT_REDIR NFT_REJECT NFT_REJECT_INET NFT_REJECT_IPV4 NFT_REJECT_IPV6 NFT_FIB NFT_FIB_INET NFT_FIB_IPV4 NFT_FIB_IPV6 NFT_LOG NFT_LIMIT NFT_QUOTA NFT_NUMGEN NF_FLOW_TABLE NF_FLOW_TABLE_INET NFT_FLOW_OFFLOAD"
+          required="CC_OPTIMIZE_FOR_SIZE REALTEK_PHY LEDS_GPIO GPIO_ZX279133 GPIO_SYSFS PSTORE PSTORE_CONSOLE PSTORE_RAM MAGIC_SYSRQ MAGIC_SYSRQ_SERIAL DYNAMIC_DEBUG DYNAMIC_DEBUG_CORE WATCHDOG WATCHDOG_CORE ZX279133_WATCHDOG MFD_SYSCON NETFILTER NF_CONNTRACK NF_CONNTRACK_MARK NF_NAT NF_TABLES NF_TABLES_INET NF_TABLES_IPV4 NF_TABLES_IPV6 NFT_CT NFT_NAT NFT_MASQ NFT_REDIR NFT_REJECT NFT_REJECT_INET NFT_REJECT_IPV4 NFT_REJECT_IPV6 NFT_FIB NFT_FIB_INET NFT_FIB_IPV4 NFT_FIB_IPV6 NFT_LOG NFT_LIMIT NFT_QUOTA NFT_NUMGEN NF_FLOW_TABLE NF_FLOW_TABLE_INET NFT_FLOW_OFFLOAD"
           # reported: bring-up instruments.  Worth having, never worth a red
           # run - the pin is still attempted, only the blocking is dropped,
           # and the state is published either way, so nothing is hidden.
@@ -1609,6 +1617,10 @@ jobs:
               dump_config_state $required >&2
               exit 1; }
           done
+          if grep -qx "CONFIG_WATCHDOG_NOWAYOUT=y" "$KC"; then
+            echo "::error::CONFIG_WATCHDOG_NOWAYOUT must not be =y (breaks clean magicclose stop)" >&2
+            exit 1
+          fi
           # -Os keeps every selected feature while fitting the fixed kernel
           # partition; check the merged config, not just the two inputs
           # configure pinned.
@@ -2029,6 +2041,7 @@ jobs:
           # This reads the blob that was compiled, not the dts we think we
           # wrote.  The 6.18 line has the same gate (build-sk-d840n.yml).
           python3 tools/dtbparts.py /tmp/sk-d840n.dtb layout=native241 root=0xf00000,0xf100000
+          python3 tests/test_sk_reboot_watchdog.py --dtb /tmp/sk-d840n.dtb
 
       # The panel LEDs are how this board says things when it has no console,
       # and the LOS lamp is one of the six readings the board trial takes:

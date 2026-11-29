@@ -234,6 +234,15 @@ pin_y DYNAMIC_DEBUG_CORE
 # disproving that from the running kernel needs /dev/mem.
 pin_y DEVMEM
 
+# Hardware reboot on SK-D840N relies on WDT0 (14f09000) + CRM 0x10e10208 because
+# the board's PSCI SYSTEM_RESET SMC halts the CPU instead of resetting the SoC.
+# Pin the watchdog driver and core support so a kernel config drift cannot
+# silently bring back the "must power-cycle after sysupgrade/reboot" bug.
+pin_y WATCHDOG
+pin_y WATCHDOG_CORE
+pin_y ZX279133_WATCHDOG
+pin_y MFD_SYSCON
+
 # CONFIG_PANIC_TIMEOUT=1 (cnjn's generic config) means a panic prints and then reboots one
 # second later. Measured 2026-10-16: a ^C that killed /init in the RAM trial came back as a
 # clean-looking U-Boot banner ~30 s later with nothing left to read, because the panic text

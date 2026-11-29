@@ -139,6 +139,12 @@
       "sha256": "2d4cf7dafb7cf5d8f41346df82d61e2058bf2ff3bd6f9cba73e390c78023c375",
       "bytes": 8683,
       "what": "Reconcile IDM RX/local IRQ routing masks (+0x0044/+0x0050) with DIRECT_RX_MASK/LOCAL_MASK and install a hazard-free 2-queue IPv4/IPv6 TCP/UDP RX-hash PPU stub for the SK-D840N ONU microcode (0xc839b946) steering flows across queues 1/5 and CPU0/CPU1."
+    },
+    {
+      "file": "320-sk-zx279133-wdt-reliable-restart.patch",
+      "sha256": "3e0400202d4d8211bec918c64e3c84764dc19dc8990823dad582d19356deeab2",
+      "bytes": 7799,
+      "what": "Make ZX279133 WDT0 a reliable hardware restart handler on SK-D840N without power cycling: keep a direct MMIO mapping of CRM 0x10e10208 so both probe and atomic restart re-assert WDT0 plus global reset routing bits (0x101 | reset_mask), raise restart priority to 255 above PSCI, arm a ~125 ms hardware countdown with 3000 ms wait and 16 ms fallback retry so restart never escapes into dead PSCI SYSTEM_RESET, and keep the watchdog timer stopped at probe until userspace opens /dev/watchdog with a 60 s default timeout."
     }
   ]
 }
