@@ -82,9 +82,11 @@ def network_calls(text):
 
 
 def push_paths(text):
-    """The paths the workflow's push filter names."""
+    """The paths the workflow's push filter names, or None if it has no push trigger."""
     document = yaml.safe_load(text)
     node = document.get("on", document.get(True)) or {}
+    if "push" not in node:
+        return None
     push = node.get("push") or {}
     return [str(entry) for entry in (push.get("paths") or [])]
 
@@ -209,10 +211,20 @@ class UpstreamLockControl(unittest.TestCase):
             self.assertIn("python3 " + CONTROL + " --tree", text, name)
 
     def test_both_lines_register_the_new_files_in_their_paths(self):
+        # A retired workflow has no push trigger, so nothing in the repository
+        # can start it and a paths: list would mean nothing to it.  Every line
+        # a push can start must still register the gate, the refresh tool and
+        # this control, and at least one line must be push-triggered so the
+        # check cannot pass vacuously.
+        checked = 0
         for name, text in sorted(self.workflows.items()):
             paths = push_paths(text)
+            if paths is None:
+                continue
+            checked += 1
             for entry in (GATE, REFRESH, CONTROL):
                 self.assertIn(entry, paths, f"{name} does not register {entry}")
+        self.assertGreater(checked, 0, "no workflow has a push trigger")
 
 
 def main(argv=None):
