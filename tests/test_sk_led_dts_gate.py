@@ -272,7 +272,7 @@ def shape_tests(steps):
           'the first failing check' % written)
 
 
-def led_tests(steps):
+def led_tests(steps, version):
     """The LED gate, run as the workflow runs it."""
     block = step_run(steps, LED_GATE)
     dtc_command = next(c for c in commands_of(step_run(steps, DTS_GATE))
@@ -283,13 +283,14 @@ def led_tests(steps):
     for statuses in ((0, 0, 0), (7, 9, 0), (0, 9, 0)):
         with tempfile.TemporaryDirectory(prefix='sk-led-gate-') as tmp:
             directory = Path(tmp)
-            config = directory / 'openwrt/build_dir/target-a/linux-b/linux-7.3.4/.config'
+            config = directory / ('openwrt/build_dir/target-a/linux-b/linux-%s/.config'
+                               % version)
             config.parent.mkdir(parents=True)
             config.write_text('# CONFIG_ZTE_ZX279133_LAN1_LED is not set\n', encoding='utf-8')
             markers = directory / 'markers'
             markers.mkdir()
             env = child_env()
-            env['KVER'] = '7.3.4'
+            env['KVER'] = version
             env['SK_LED_MARKER_DIR'] = markers.as_posix()
             script = block
             for index, (command, status) in enumerate(zip(commands, statuses)):
@@ -329,7 +330,11 @@ def main():
     requested = []
     for item in args.dtc:
         requested.extend(shlex.split(item))
-    steps = yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))['jobs']['build']['steps']
+    document = yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))
+    steps = document['jobs']['build']['steps']
+    # The kernel version the workflow itself names, so the fixture below is
+    # the tree the gate looks for and not a version written into a test.
+    version = document['env']['KVER']
     shape_tests(steps)
     cpp, cpp_dir = find_cpp(args.cpp)
     dtc, dtc_dir = find_dtc(requested)
@@ -343,7 +348,7 @@ def main():
         print('NOTE: the preprocessor is %r and the compiler is %r'
               % (' '.join(cpp), ' '.join(dtc)))
         compile_tests(steps, cpp, cpp_dir, dtc, dtc_dir)
-    led_tests(steps)
+    led_tests(steps, version)
 
 
 if __name__ == '__main__':
