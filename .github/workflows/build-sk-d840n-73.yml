@@ -49,6 +49,14 @@ on:
   push:
     paths:
       - .github/workflows/build-sk-d840n-73.yml
+      # This line's paths gate reads the 6.18 line's workflow as well - the
+      # two lines share one gate, and the verdict for the 6.18 line is part
+      # of what this line checks.  So a change to that file is a change to
+      # what this line checks, and it has to start a build here.  It did not
+      # list it, and the same hole in the other direction - the 6.18 line's
+      # gate reads this line's workflow - is why a broken publish
+      # condition survived a commit without anything noticing.
+      - .github/workflows/build-sk-d840n.yml
       # The checkout rules decide the bytes of every file below, so a change
       # to them is a change to what the build reads - and it has to start a
       # build, or the image is built from a checkout a fresh clone would not
