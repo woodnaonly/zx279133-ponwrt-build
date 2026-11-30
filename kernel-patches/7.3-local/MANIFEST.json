@@ -148,15 +148,33 @@
     },
     {
       "file": "330-sk-pon-serdes-all-modes.patch",
-      "sha256": "8c137591e98e674ff9bd2fa35319d7e7cb2ede856c7b6dc5ea8a8e202a15e269",
-      "bytes": 20243,
+      "sha256": "6f7d6b6acba44e4ee2202e8de1fbbcc128b34f9b6659f1ec098b40f482ad54f7",
+      "bytes": 24766,
       "what": "Extend phy-zx279133-pon-serdes.c with all six ZX279133 (current_cputype == 8) PON SerDes 49-word profiles extracted from np_133.ko (GPON, XG-PON, XGS-PON, EPON, 10G-EPON asymmetric, 10G-EPON symmetric), EPON/GPON TOPCRM PLL sequences, exported mode/status API in include/linux/phy/phy-zx279133-pon.h, and read-only /sys/kernel/debug/zx279133-pon-serdes/serdes diagnostics."
     },
     {
       "file": "340-sk-zx279133-bosa-optical.patch",
-      "sha256": "3c86964957120e489e09512f95e07d640703dd5cf667b2c5a932c0ff1fef031d",
-      "bytes": 27983,
+      "sha256": "471def192e5072a8f994645506af4edb39549149484bb0d34ada7b5f27c9a0ab",
+      "bytes": 27985,
       "what": "Add LSP1 I2C0 clock/reset (0x14f0000c), pinctrl i2c0 mux (p0-6/p0-7), the ZX279133/ZX296718 I2C controller driver (0x14f03000), the GN28L95/96/SFF-8472 optical BOSA frontend driver (eye-safe default TX disable, live DDM hwmon telemetry and exported capability/diag API), and the disabled i2c0 node in zx279133.dtsi."
+    },
+    {
+      "file": "350-sk-npu-acl164-hardening.patch",
+      "what": "Harden ONU ACL #164 and fnoffload: block PPPoE downlink offload via reply_flows and PPP upper-dev inspection, add refcounted deduplication for ERAM #112/#113/#114 to lift the 511-flow ceiling, fix STAT #49 32-bit packet wrap delta, lock AGCLK/ZCAM access with np_ind_lock, wire FDB roaming invalidation for MAC #50, fix ONU invlan BIT(18), VLAN push/replace encoding, FLOW_CLS_STATS_AGGREGATE, VID 63 host limits, ONU native SSCH guard, hw-delete-before-stats ordering, 32-bit port mangle, debugfs add6 and restore_reset lifecycle.",
+      "sha256": "934fd5647729680695bfb08b05e6e5571c3e620665595ebcf0eaf88c1d0b3132",
+      "bytes": 76789
+    },
+    {
+      "file": "360-sk-npu-tables-console-fixes.patch",
+      "what": "Harden ONU NPU table alignment and /sys/kernel/debug/zx279133-9132 console: preserve SPA IPv6 CRC Mode-1 BIT(31) on ONU microcode, lock se_parser_write and atomic ERAM RMW under np_ind_lock, guard remaining SR1010 overwrites in lan/wan_port_bringup, extend SDT 6 port-type init to VID 63, add dynamic 9132 ERAM 0x1b port isolation helper zx279133_9132_port_isolate_set(), reset ACL #164 in np_restore(), and enforce datapath_lock, hardware_prepared, CAP_SYS_RAWIO, index/width bounds and CONFIG_DEBUG_FS guards on the 9132 console.",
+      "sha256": "5eab95c723789bce4d196110e06b8dbe6673209947181d9c9c610654bc936fcb",
+      "bytes": 34974
+    },
+    {
+      "file": "370-sk-npu-datapath-idm-fixes.patch",
+      "what": "Harden NPU datapath, IDM, TX fault isolation and ONU RX-hash: unconditionally tag 9132 physical PPU frames in zx279133_idm_rx_prepare_dsa() so customer VLAN 59..63 is never hijacked, guard start_xmit_common/XDP/lan_xmit against quarantined/stopped TX queues and stop both shared netdevs when full, guard lan_control_begin against unprepared datapath and init lan_control_lock, wire lan_service port_isolate_set, clear stale omci_pending on tx_release, exclude OMCI queue 7 from LAN classification, mask unused high IDM IRQ bits, reject ethtool -X on fixed ONU RX-hash and skip bogus metadata hash reads.",
+      "sha256": "2d3bd628b52b8eb910835e130378ce39aa35db7e769f101d51037e832f0b98cb",
+      "bytes": 23431
     }
   ]
 }

@@ -181,6 +181,11 @@ on:
       # or when the class change stops going through it.
       - tools/check-sk-lane-reapply.py
       - tests/test_sk_lane_reapply.py
+      # The NPU hardening gate: it verifies the C-01..C-20 datapath, ACL #164,
+      # PON SerDes, 9132 isolation, DTS and debugfs invariants on the prepared
+      # kernel tree, and its controls prove each check still bites on regression.
+      - tools/check-sk-npu-hardening.py
+      - tests/test_sk_npu_hardening.py
       # The control that says the prepare step's content check still bites:
       # the prepare decides what tree the build compiles, so a change to it
       # changes what the build checks.
@@ -497,6 +502,10 @@ jobs:
           # and its 320 local hardening patch + kernel config pinned so
           # reboot and sysupgrade never regress to requiring a power cycle.
           python3 tests/test_sk_reboot_watchdog.py
+          # The NPU hardening gate's offline positive and negative controls:
+          # verify every C-01..C-20 check turns red on targeted regressions
+          # before a build is spent.
+          python3 tests/test_sk_npu_hardening.py
           # A file the image runs and that is not executable is not run -
           # and the image still boots, so nothing else notices.  The
           # check for that lives in the build job, half an hour after the
@@ -1209,6 +1218,20 @@ jobs:
           python3 tools/check-sk-lane-reapply.py --tree "$KERNEL_TREE"
           python3 tests/test_sk_lane_reapply.py --tree "$KERNEL_TREE"
 
+      # The NPU hardening gate: verifies the C-01..C-20 invariants (PPPoE
+      # downstream block, IPv6 SPA CRC Mode-1, ERAM #112/#113/#114 refcounted
+      # deduplication, STAT #49 32-bit wraparound, PON SerDes MUX=0 +
+      # IS_REACHABLE, 9132 isolation matrix + VLAN filtering rejection, DTS
+      # &pwm/&cpu_regulator disable, LAN RX customer VLAN preservation,
+      # np_ind_lock serialization, ONU invlan BIT(18) + ssch_*_set guards,
+      # FDB ACL #164 watch, vlan_outer_en + aggregate stats rejection,
+      # 9132 console locking/capability, queue != 7 + RXFH + control_begin).
+      - name: 'Gate: the NPU hardening invariants hold on the 7.3 tree'
+        run: |
+          set -e
+          python3 tools/check-sk-npu-hardening.py --tree "$KERNEL_TREE" --repo "$GITHUB_WORKSPACE"
+          python3 tests/test_sk_npu_hardening.py --tree "$KERNEL_TREE"
+
       - name: Check the overlay for what a compiler would have caught
         run: |
           python3 tools/prepush.py "$GITHUB_WORKSPACE"
@@ -1609,7 +1632,7 @@ jobs:
           # required: without these the board cannot be reached, read, or
           # routed at all, and a missing one looks exactly like "the kernel
           # does not boot".
-          required="CC_OPTIMIZE_FOR_SIZE REALTEK_PHY LEDS_GPIO GPIO_ZX279133 GPIO_SYSFS PSTORE PSTORE_CONSOLE PSTORE_RAM MAGIC_SYSRQ MAGIC_SYSRQ_SERIAL DYNAMIC_DEBUG DYNAMIC_DEBUG_CORE WATCHDOG WATCHDOG_CORE ZX279133_WATCHDOG MFD_SYSCON I2C I2C_CHARDEV I2C_ZX279133 ZX279133_BOSA HWMON PHY_ZX279133_PON_SERDES NETFILTER NF_CONNTRACK NF_CONNTRACK_MARK NF_NAT NF_TABLES NF_TABLES_INET NF_TABLES_IPV4 NF_TABLES_IPV6 NFT_CT NFT_NAT NFT_MASQ NFT_REDIR NFT_REJECT NFT_REJECT_INET NFT_REJECT_IPV4 NFT_REJECT_IPV6 NFT_FIB NFT_FIB_INET NFT_FIB_IPV4 NFT_FIB_IPV6 NFT_LOG NFT_LIMIT NFT_QUOTA NFT_NUMGEN NF_FLOW_TABLE NF_FLOW_TABLE_INET NFT_FLOW_OFFLOAD"
+          required="CC_OPTIMIZE_FOR_SIZE REALTEK_PHY LEDS_GPIO GPIO_ZX279133 GPIO_SYSFS PSTORE PSTORE_CONSOLE PSTORE_RAM MAGIC_SYSRQ MAGIC_SYSRQ_SERIAL DYNAMIC_DEBUG DYNAMIC_DEBUG_CORE WATCHDOG WATCHDOG_CORE ZX279133_WATCHDOG MFD_SYSCON I2C I2C_CHARDEV I2C_ZX279133 ZX279133_BOSA HWMON PHY_ZX279133_PON_SERDES DEBUG_FS ZTE_ZX279133_NATIVE_DEBUG PPP PPPOE PPPOX SLHC IPV6 NETFILTER NF_CONNTRACK NF_CONNTRACK_MARK NF_NAT NF_TABLES NF_TABLES_INET NF_TABLES_IPV4 NF_TABLES_IPV6 NFT_CT NFT_NAT NFT_MASQ NFT_REDIR NFT_REJECT NFT_REJECT_INET NFT_REJECT_IPV4 NFT_REJECT_IPV6 NFT_FIB NFT_FIB_INET NFT_FIB_IPV4 NFT_FIB_IPV6 NFT_LOG NFT_LIMIT NFT_QUOTA NFT_NUMGEN NF_FLOW_TABLE NF_FLOW_TABLE_INET NFT_FLOW_OFFLOAD"
           # reported: bring-up instruments.  Worth having, never worth a red
           # run - the pin is still attempted, only the blocking is dropped,
           # and the state is published either way, so nothing is hidden.

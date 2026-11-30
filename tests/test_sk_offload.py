@@ -81,7 +81,7 @@ class OffloadTests(unittest.TestCase):
     def test_real_fragment_and_build_root_merge_is_idempotent(self):
         with tempfile.TemporaryDirectory(prefix='sk offload merge ') as tmp:
             directory = Path(tmp)
-            fragments = [directory / f'target/linux/{name}/config-6.18'
+            fragments = [directory / f'target/linux/{name}/config-7.3'
                          for name in ('generic', 'zte', 'zte/zx279133')]
             for path in fragments:
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -134,7 +134,7 @@ class OffloadTests(unittest.TestCase):
     def test_missing_target_config_fails_without_touching_another_file(self):
         with tempfile.TemporaryDirectory(prefix='sk-offload-missing-') as tmp:
             tree = Path(tmp)
-            config = tree / 'target/linux/generic/config-6.18'
+            config = tree / 'target/linux/generic/config-7.3'
             config.parent.mkdir(parents=True)
             config.write_bytes(b'# CONFIG_NET_CLS_ACT is not set\n')
             result = subprocess.run([SHELL, '-c', '. "$1"\nskd840n_pin_offload_fragments "$2" "$3"',

@@ -1,7 +1,7 @@
 #!/usr/bin/env ucode
 // SPDX-License-Identifier: GPL-2.0-or-later
 'use strict';
-import { readfile } from 'fs';
+import { readfile, stat } from 'fs';
 
 const MODE_BITS = [
 	[1, 'gpon'],
@@ -23,7 +23,7 @@ function number(path) {
 function kv(raw) {
 	if (raw == null) return null;
 	let fields = {};
-	for (let word in split(raw, /\s+/)) {
+	for (let word in split(raw, /[[:space:]]+/)) {
 		let idx = index(word, '=');
 		if (idx > 0) fields[substr(word, 0, idx)] = substr(word, idx + 1);
 	}
@@ -100,7 +100,7 @@ function service(now) {
 	if (process == null) return null;
 	let end = rindex(process, ')');
 	if (end == null || end < 0) return null;
-	let fields = split(trim(substr(process, end + 1)), /\s+/);
+	let fields = split(trim(substr(process, end + 1)), /[[:space:]]+/);
 	if (length(fields) <= 19 || fields[0] == 'Z' || fields[0] == 'X' || fields[19] != state.process_start) return null;
 	// Explicit allowlist: never forward arbitrary daemon fields into diagnostics.
 	return {
@@ -123,6 +123,145 @@ function service(now) {
 		oam_tx_frames: type(state.oam_tx_frames) == 'int' ? state.oam_tx_frames : null,
 		error: type(state.error) == 'int' ? state.error : null,
 		kernel_identity_error: type(state.kernel_identity_error) == 'int' ? state.kernel_identity_error : null
+	};
+}
+function firewall_offload_info() {
+	let raw = readfile('/etc/config/firewall');
+	if (raw == null) return { flow_offloading: null, flow_offloading_hw: null };
+	let in_defaults = false, seen_defaults = false;
+	let sw = null, hw = null;
+	for (let line in split(raw, '\n')) {
+		let s = trim(line);
+		if (s == '' || substr(s, 0, 1) == '#') continue;
+		if (match(s, /^config[[:space:]]+['"]?defaults['"]?([[:space:]]|$)/)) {
+			if (!seen_defaults) {
+				in_defaults = true;
+				seen_defaults = true;
+			} else {
+				in_defaults = false;
+			}
+			continue;
+		}
+		if (match(s, /^config[[:space:]]+/)) {
+			in_defaults = false;
+			continue;
+		}
+		if (!in_defaults) continue;
+		let m = match(s, /^option[[:space:]]+['"]?flow_offloading['"]?[[:space:]]+['"]?([01])['"]?([[:space:]]|$)/);
+		if (m) sw = m[1] == '1';
+		let mh = match(s, /^option[[:space:]]+['"]?flow_offloading_hw['"]?[[:space:]]+['"]?([01])['"]?([[:space:]]|$)/);
+		if (mh) hw = mh[1] == '1';
+	}
+	return { flow_offloading: sw, flow_offloading_hw: hw };
+}
+function acl164_info() {
+	let raw = readfile('/sys/kernel/debug/zx279133-acl164');
+	if (raw == null) return null;
+	let onu_active = null, initialized = null, ppu_crc32 = null;
+	let zcam_used = null, acl164_zcam = null, acl164_ddr = null;
+	let mac50_count = 0, rule_count = 0, total_pkts = 0, total_bytes = 0;
+	let section = '';
+	for (let line in split(raw, '\n')) {
+		let s = trim(line);
+		if (s == '') continue;
+		if (s == '[mac50]') { section = 'mac50'; continue; }
+		if (s == '[acl164_rules]') { section = 'rules'; continue; }
+		if (s == '[last]') { section = 'last'; continue; }
+		let ms = match(s, /^onu_active:[[:space:]]*([0-9]+)[[:space:]]+initialized:[[:space:]]*([0-9]+)[[:space:]]+ppu_crc32:[[:space:]]*(0x[0-9a-fA-F]+)/);
+		if (ms) {
+			onu_active = +ms[1] == 1;
+			initialized = +ms[2] == 1;
+			ppu_crc32 = ms[3];
+			continue;
+		}
+		let mu = match(s, /^usage:[[:space:]]*zcam=([0-9]+)[[:space:]]+acl164_zcam=([0-9]+)[[:space:]]+acl164_ddr=([0-9]+)/);
+		if (mu) {
+			zcam_used = +mu[1];
+			acl164_zcam = +mu[2];
+			acl164_ddr = +mu[3];
+			continue;
+		}
+		if (section == 'mac50' && substr(s, 0, 4) == 'mac=') {
+			mac50_count++;
+		} else if (section == 'rules' && substr(s, 0, 3) == 'id=') {
+			rule_count++;
+			let mp = match(s, /(^|[[:space:]])pkts=([0-9]+)([[:space:]]|$)/);
+			if (mp) total_pkts += +mp[2];
+			let mb = match(s, /(^|[[:space:]])bytes=([0-9]+)([[:space:]]|$)/);
+			if (mb) total_bytes += +mb[2];
+		}
+	}
+	return {
+		available: true,
+		onu_active,
+		initialized,
+		ppu_crc32,
+		zcam_used,
+		acl164_zcam,
+		acl164_ddr,
+		mac50_count,
+		rule_count,
+		total_pkts,
+		total_bytes
+	};
+}
+function rx_hash_irq_info() {
+	let raw = readfile('/proc/interrupts');
+	if (raw == null) return null;
+	let rx_cpu0 = null, rx_cpu1 = null, rx_total = null;
+	let local_cpu0 = null, local_cpu1 = null, local_total = null;
+	let found = false;
+	for (let line in split(raw, '\n')) {
+		let s = trim(line);
+		if (s == '' || !match(s, /^[0-9]+:/)) continue;
+		let is_local = index(s, 'zx279133-idm-local') >= 0 || index(s, 'local-test') >= 0;
+		let is_rx = !is_local && (index(s, '19000000.ethernet') >= 0 || index(s, 'zx279133-eth') >= 0);
+		if (!is_local && !is_rx) continue;
+		let cols = split(s, /[[:space:]]+/);
+		let counts = [];
+		for (let i = 1; i < length(cols); i++) {
+			if (match(cols[i], /^[0-9]+$/)) push(counts, +cols[i]);
+			else break;
+		}
+		if (length(counts) == 0) continue;
+		found = true;
+		let total = 0;
+		for (let c in counts) total += c;
+		let c0 = counts[0];
+		let c1 = length(counts) > 1 ? counts[1] : 0;
+		if (is_local) {
+			local_cpu0 = (local_cpu0 || 0) + c0;
+			local_cpu1 = (local_cpu1 || 0) + c1;
+			local_total = (local_total || 0) + total;
+		} else {
+			rx_cpu0 = (rx_cpu0 || 0) + c0;
+			rx_cpu1 = (rx_cpu1 || 0) + c1;
+			rx_total = (rx_total || 0) + total;
+		}
+	}
+	if (!found) return null;
+	return {
+		dual_queue_active: rx_total != null && local_total != null && rx_total > 0 && local_total > 0,
+		rx_cpu0,
+		rx_cpu1,
+		rx_total,
+		local_cpu0,
+		local_cpu1,
+		local_total
+	};
+}
+function offload_status() {
+	let fw = firewall_offload_info();
+	let acl = acl164_info();
+	let rxh = rx_hash_irq_info();
+	return {
+		firewall4: stat('/sbin/fw4') != null,
+		hardware_verified: false,
+		flows: acl != null && acl.initialized == true ? acl.rule_count : null,
+		flow_offloading: fw.flow_offloading,
+		flow_offloading_hw: fw.flow_offloading_hw,
+		acl164: acl,
+		rx_hash: rxh
 	};
 }
 function status() {
@@ -184,8 +323,8 @@ function status() {
 			optical: optical,
 			registered: null
 		},
-		acceleration: { firewall4: readfile('/sbin/fw4') != null, hardware_verified: false, flows: null },
+		acceleration: offload_status(),
 		ports
 	};
 }
-return { 'luci.skd840n-pon': { status: { call: status } } };
+return { 'luci.skd840n-pon': { status: { call: status }, offload_status: { call: offload_status } } };

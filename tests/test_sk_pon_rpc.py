@@ -10,7 +10,16 @@ ROOT = Path(__file__).resolve().parents[1]
 RPC = ROOT / "overlays/package/luci-app-sk-d840n-pon/root/usr/share/rpcd/ucode"
 
 
+def check_posix_ere_sources():
+    """Ensure musl POSIX ERE compatibility: no PCRE/JS escapes in ucode regexes."""
+    pon_src = (RPC / "luci.skd840n-pon").read_text(encoding="utf-8")
+    for forbidden in (r"\d", r"\s", r"\b"):
+        assert forbidden not in pon_src, f"Non-POSIX-ERE escape {forbidden!r} in luci.skd840n-pon"
+    assert r"/\r?\n/" not in pon_src, "Non-POSIX-ERE /\\r?\\n/ in luci.skd840n-pon"
+
+
 def run_tests(ucode):
+    check_posix_ere_sources()
     with tempfile.TemporaryDirectory(prefix="sk-pon-rpc-") as temporary:
         fixture = Path(temporary)
 
@@ -19,20 +28,22 @@ def run_tests(ucode):
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_text(value, encoding="utf-8")
 
-        def call(name):
+        def call(name, method="status"):
             source = (RPC / name).read_text(encoding="utf-8").split("\n", 1)[1]
             source = source.replace("import { readfile } from 'fs';", "")
+            source = source.replace("import { readfile, stat } from 'fs';", "")
             source = source.replace("import { readfile, glob } from 'fs';", "")
             program = fixture / "rpc.uc"
             program.write_text(
-                "import { readfile as read_fixture, glob as glob_fixture } from 'fs';\n"
+                "import { readfile as read_fixture, glob as glob_fixture, stat as stat_fixture } from 'fs';\n"
                 + "const FIXTURE = " + json.dumps(str(fixture)) + ";\n"
                 + "function readfile(p) { return read_fixture(FIXTURE + p); }\n"
                 + "function glob(p) { return glob_fixture(FIXTURE + p); }\n"
+                + "function stat(p) { return stat_fixture(FIXTURE + p); }\n"
                 # glob produces absolute fixture paths; avoid prefixing them twice.
                 + "let api = (function() {\n"
                 + source.replace("readfile(path +", "read_fixture(path +").replace("number(path +", "number(substr(path, length(FIXTURE)) +")
-                + "\n})();\nprint(sprintf('%J', api[" + json.dumps(name) + "].status.call()));\n",
+                + "\n})();\nprint(sprintf('%J', api[" + json.dumps(name) + "][" + json.dumps(method) + "].call()));\n",
                 encoding="utf-8",
             )
             return json.loads(subprocess.check_output([ucode, str(program)], text=True))
@@ -105,10 +116,96 @@ def run_tests(ucode):
         assert proto["oam"]["engine_ready"] is True and proto["oam"]["operator"] == "ctc"
         assert proto["oam"]["transport"]["implemented"] is True and proto["oam"]["transport"]["channel_ready"] is False
         assert "SECRET" not in json.dumps(proto)
-        print("PASS: real ucode RPCs, all-protocol PON/BOSA/SerDes/OAM fields, missing nodes, PID reuse/zombie/stale state, null values, temperature, no credentials")
+
+        # Firewall offload config variants (standard, quoted, named, CRLF, multi-section)
+        write("/etc/config/firewall",
+              "config defaults\r\n"
+              "\toption flow_offloading '1'\r\n"
+              "\toption flow_offloading_hw '1'\r\n"
+              "config zone\r\n"
+              "\toption flow_offloading '0'\r\n")
+        off = call("luci.skd840n-pon", "offload_status")
+        assert off["firewall4"] is True
+        assert off["hardware_verified"] is False
+        assert off["flow_offloading"] is True and off["flow_offloading_hw"] is True
+
+        write("/etc/config/firewall",
+              "config 'defaults'\n"
+              "\toption 'flow_offloading' '1'\n"
+              "\toption flow_offloading_hw 0\n"
+              "config defaults\n"
+              "\toption flow_offloading_hw '1'\n")
+        off = call("luci.skd840n-pon", "offload_status")
+        assert off["flow_offloading"] is True and off["flow_offloading_hw"] is False
+
+        write("/etc/config/firewall",
+              "config defaults 'defaults'\n"
+              "\toption flow_offloading '0'\n"
+              "\toption flow_offloading_hw '1'\n")
+        off = call("luci.skd840n-pon", "offload_status")
+        assert off["flow_offloading"] is False and off["flow_offloading_hw"] is True
+
+        # ACL #164 debugfs & RX-hash /proc/interrupts parsing (zero traffic vs active dual queue)
+        write("/sys/kernel/debug/zx279133-acl164",
+              "onu_active: 1 initialized: 1 ppu_crc32: 0xdeadbeef\n"
+              "parser: 0x8800=0x00000001(v4,mask4=0x00400000) 0x8801=0x00000002(v6,mask4=0x00200000)\n"
+              "usage: zcam=5 acl164_zcam=3 acl164_ddr=1\n\n"
+              "[mac50]\n"
+              "  mac=aa:bb:cc:dd:ee:01 port=1 zcam=0/0/0 users=1\n"
+              "  mac=aa:bb:cc:dd:ee:02 port=2 zcam=0/0/1 users=2\n\n"
+              "[acl164_rules]\n"
+              "  id=1 v4 proto=6 192.168.1.2:12345->1.2.3.4:443 out=1 zcam=0/0/0 #112=1 #113=2 #114=0 #111=0 #49=1 age=1 pkts=100 bytes=20480\n"
+              "  id=2 v6 proto=17 [2001:db8::1]:5300->[2001:db8::2]:53 out=2 ddr=4 #112=2 #113=3 #114=1 #111=0 #49=2 age=2 pkts=50 bytes=4096\n\n"
+              "[last]\nok\n")
+        write("/proc/interrupts",
+              "           CPU0       CPU1\n"
+              " 42:          0          0     GICv3  74 Level     19000000.ethernet\n"
+              " 43:          0          0     GICv3  75 Level     zx279133-idm-local\n")
+        off_idle = call("luci.skd840n-pon", "offload_status")
+        assert off_idle["flows"] == 2
+        assert off_idle["acl164"] == {
+            "available": True,
+            "onu_active": True,
+            "initialized": True,
+            "ppu_crc32": "0xdeadbeef",
+            "zcam_used": 5,
+            "acl164_zcam": 3,
+            "acl164_ddr": 1,
+            "mac50_count": 2,
+            "rule_count": 2,
+            "total_pkts": 150,
+            "total_bytes": 24576,
+        }
+        assert off_idle["rx_hash"]["rx_total"] == 0 and off_idle["rx_hash"]["local_total"] == 0
+        assert off_idle["rx_hash"]["dual_queue_active"] is False
+
+        write("/proc/interrupts",
+              "           CPU0       CPU1\n"
+              " 42:       1200          5     GICv3  74 Level     19000000.ethernet\n"
+              " 43:          0        950     GICv3  75 Level     zx279133-idm-local\n")
+        off_active = call("luci.skd840n-pon", "offload_status")
+        assert off_active["rx_hash"] == {
+            "dual_queue_active": True,
+            "rx_cpu0": 1200,
+            "rx_cpu1": 5,
+            "rx_total": 1205,
+            "local_cpu0": 0,
+            "local_cpu1": 950,
+            "local_total": 950,
+        }
+        assert call("luci.skd840n-pon")["acceleration"] == off_active
+        print("PASS: real ucode RPCs, all-protocol PON/BOSA/SerDes/OAM fields, offload_status/ACL164/RX-hash, POSIX-ERE check, missing nodes, PID reuse/zombie/stale state, null values, temperature, no credentials")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("ucode", help="path to the build's host ucode executable")
-    run_tests(parser.parse_args().ucode)
+    parser.add_argument("ucode", nargs="?", help="path to the build's host ucode executable")
+    parser.add_argument("--static-only", action="store_true", help="only run static POSIX-ERE checks without executing ucode")
+    args = parser.parse_args()
+    if args.static_only:
+        check_posix_ere_sources()
+        print("PASS: static POSIX-ERE checks on luci.skd840n-pon")
+    else:
+        if not args.ucode:
+            parser.error("ucode path is required unless --static-only is given")
+        run_tests(args.ucode)

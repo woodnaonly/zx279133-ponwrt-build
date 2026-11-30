@@ -1,0 +1,568 @@
+From: the SK-D840N 7.3 line
+Subject: [PATCH] net: zx279133: fix LAN RX customer VLAN hijacking, TX isolation races, OMCI/IDM bugs, and ONU RX-hash semantics
+
+Harden the ZX279133 IDM/NPU datapath, TX fault isolation, conduit open/control
+lifecycle, ONU RX-hash handling, probe teardown order, and LAN service port
+isolation contract:
+
+  * Customer VLAN 59..63 RX hijacking fix (C-10):
+    - In zx279133_idm_rx_prepare_dsa(), whenever word1 already identifies the
+      ingress port (9132 PPU 1..5 or PPU-stripped transport VID 59..63),
+      unconditionally write transport_vid into skb hwaccel VLAN metadata and
+      return without inspecting inline payload tags via ETH_P_REALTEK or
+      zx279133_idm_rx_preserve_dsa_vlan(). Customer 802.1Q tags (including
+      VID 59..63) stay intact and are delivered to the actual ingress port.
+
+  * TX fault isolation, conduit restore, and IDM lifecycle fixes (C-18):
+    - In zx279133_tx_queue_unavailable_locked() and zx279133_xdp_flush(),
+      check tx_prepared, hardware_prepared, tx_stopping, tx_fault_queues,
+      and datapath_failed on both tx_lock acquisitions (and after reclaim)
+      and on drop/padto flush paths so descriptors and doorbells are never
+      touched on an unprepared/quarantined/stopped/failed ring; stop both
+      eth0 and lan-cpu0 subqueues whenever the shared ring stops or fills.
+      Apply the same queue-unavailable guard in XDP/XSK TX paths.
+    - In zx279133_idm_tx_reclaim_queue_locked(), require !tx_stopping &&
+      !tx_fault_queues && !datapath_failed before waking TX subqueues, and
+      require (datapath_users & ZX279133_DATAPATH_USER_WAN) &&
+      netif_running(eth->ndev) before waking eth->ndev subqueues.
+    - In zx279133_lan_netdev_xmit(), stop the conduit TX subqueue under
+      tx_lock recheck before returning NETDEV_TX_BUSY when the LAN datapath
+      is unavailable or failed, avoiding qdisc busy-looping.
+    - In zx279133_lan_netdev_open(), keep zx279133_datapath_restore_failed_locked()
+      strictly before the hardware_prepared check and guard
+      netif_tx_start_all_queues() with tx_lock + zx279133_tx_available_locked().
+    - In zx279133_lan_control_begin()/end(), hold datapath_lock alongside
+      lan_control_lock and return false when !hardware_prepared ||
+      datapath_failed so lane_watch never accesses unclocked NPPT/XMAC0;
+      initialize eth->lan_control_lock in probe.
+    - In zx279133_idm_tx_release(), reset omci_pending and omci_done under
+      tx_lock so an OMCI timeout cannot permanently wedge datapath restarts.
+    - In zx279133_idm_rx_flush_refill(), only write the remainder doorbell
+      when (count & 0x3ff) is non-zero.
+    - In zx279133-main.c, register zx279133_acl164_debugfs_init() before
+      zx279133_flow_offload_init() so devm LIFO teardown unbinds flow offload
+      before freeing eth->acl164, set params.queue_idx = 1 for
+      lan_rx_page_pool, and remove NETIF_F_RXCSUM from eth0 (and inherited
+      lan-cpu0) to match CHECKSUM_NONE delivery.
+
+  * OMCI queue 7 classification, ONU RX-hash semantics, and IDM IRQ mask (C-19):
+    - Exclude OMCI queue 7 (PPU 0x19a) from lan_source and from LAN L2
+      rewrite in zx279133_idm_rx_process_queue().
+    - Skip skb_set_hash() metadata[2..3] decoding on board ONU microcode and
+      return -EOPNOTSUPP in zx279133_set_rxfh_common() on board ONU microcode.
+    - Write 0x07ffffff to ZX279133_IDM_INT_MASK (+0x0040) during
+      zx279133_idm_tx_configure() to mask all 27 active interrupt sources
+      without touching reserved bits 31:27, keeping the low 16 CPU RX queue
+      bits masked until zx279133_shared_rx_start() unmasks them.
+
+  * LAN service port isolation contract:
+    - Add port_isolate_set and port_br_isolate_set ops and inline wrappers
+      to zx279133-lan.h, bound in zx279133_lan_service_ops to delegate
+      directly to zx279133_9132_port_isolate_set() and
+      zx279133_9132_port_br_isolate_set() (which acquire eth->datapath_lock
+      internally).
+
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
+index e482863..8548f77 100644
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -273,7 +273,8 @@ static unsigned int zx279133_idm_rx_flush_refill(struct zx279133_eth *eth)
+ 		 */
+ 		for (i = 0; i < (count >> 10); i++)
+ 			writel(0x400, idm + ZX279133_IDM_BP_REFILL);
+-		writel(count & 0x3ff, idm + ZX279133_IDM_BP_REFILL);
++		if (count & 0x3ff)
++			writel(count & 0x3ff, idm + ZX279133_IDM_BP_REFILL);
+ 		eth->rx_refill_pending = 0;
+ 	}
+ 	spin_unlock_bh(&eth->rx_buffer_lock);
+@@ -464,19 +465,32 @@ static void zx279133_idm_rx_prepare_dsa(struct sk_buff *skb, u32 word1)
+ 	u16 transport_vid = zx279133_idm_rx_lan_vport(word1);
+ 	bool dsa_header = false;
+ 
++	/*
++	 * When word1 names the ingress port (9132 PPU 1..5 or a PPU-stripped
++	 * transport VID 59..63), the frame carries no inline DSA transport
++	 * header: any outer 802.1Q tag still in the payload - including
++	 * customer VID 59..63 - belongs to the customer and must never be
++	 * mistaken for a DSA tag. Push transport_vid in hwaccel metadata so
++	 * the tagger consumes only metadata and leaves customer bytes intact.
++	 */
++	if (transport_vid) {
++		zx279133_idm_rx_put_vlan(skb, transport_vid);
++		return;
++	}
++
+ 	if (skb->len >= ETH_HLEN &&
+ 	    ((struct ethhdr *)skb->data)->h_proto == htons(ETH_P_REALTEK))
+ 		dsa_header = true;
+ 	else if (skb->len >= sizeof(struct vlan_ethhdr)) {
+ 		struct vlan_ethhdr *vhdr = (void *)skb->data;
+ 
+-		dsa_header = zx279133_idm_rx_preserve_dsa_vlan(vhdr, transport_vid);
++		dsa_header = zx279133_idm_rx_preserve_dsa_vlan(vhdr, 0);
+ 	}
+ 	/* Customer VLAN headers are not DSA headers. Rebuild only the removed
+ 	 * service tag in metadata, leaving all customer bytes untouched.
+ 	 */
+ 	if (!dsa_header)
+-		zx279133_idm_rx_put_vlan(skb, transport_vid ?: ZX279133_LAN_VID);
++		zx279133_idm_rx_put_vlan(skb, ZX279133_LAN_VID);
+ }
+ 
+ static void zx279133_idm_rx_sync_for_device(struct zx279133_eth *eth,
+@@ -677,8 +691,11 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 		/*
+ 		 * A LAN port switched to WAN-type hands its frames for the CPU
+ 		 * to the WAN queues, whole, with its transport VID in word 1.
++		 * Queue 7 (PPU 0x19a) is the dedicated OMCI control queue, not
++		 * a LAN queue.
+ 		 */
+-		lan_source = queue < ZX279133_LAN_RX_QUEUE_COUNT ||
++		lan_source = (queue < ZX279133_LAN_RX_QUEUE_COUNT &&
++			      queue != 7) ||
+ 			     zx279133_idm_rx_lan_vport(word1);
+ 
+ 		if (buffer.xsk) {
+@@ -943,8 +960,9 @@ deliver_skb:
+ 			 */
+ 			if (queue < ZX279133_LAN_RX_QUEUE_COUNT &&
+ 			    !zx279133_idm_rx_has_ethertype(skb))
+-				len += zx279133_idm_rx_restore_lan_l2(
+-					skb, le32_to_cpu(READ_ONCE(desc->metadata[0])));
++				len += (queue != 7) ?
++					zx279133_idm_rx_restore_lan_l2(
++						skb, le32_to_cpu(READ_ONCE(desc->metadata[0]))) : 0;
+ 			if (lan_source && !lan_dsa_active) {
+ 				if (eth->lan_ndev)
+ 					zx279133_stats_rx_dropped(eth, eth->lan_ndev);
+@@ -958,8 +976,11 @@ deliver_skb:
+ 			}
+ 			/* The terminal PPU program marks only parsed transport tuples.
+ 			 * XDP may have changed that tuple before XDP_PASS delivery.
++			 * The board ONU RX-hash stub steers queues via 1-bit parity
++			 * and does not populate desc->metadata[2..3] with an L4 hash.
+ 			 */
+ 			if (!xdp_ran && eth->rx_hash_active &&
++			    !zx279133_is_board_onu_mcode(eth) &&
+ 			    (rx_ndev->features & NETIF_F_RXHASH) &&
+ 			    (le32_to_cpu(READ_ONCE(desc->metadata[3])) & BIT(31)) &&
+ 			    zx279133_idm_rx_l4_valid(skb)) {
+@@ -1442,8 +1463,13 @@ unsigned int zx279133_idm_tx_reclaim_queue_locked(struct zx279133_eth *eth,
+ 		xsk_tx_completed(eth->xsk_pool, xsk_completed);
+ 
+ 	if (!READ_ONCE(eth->tx_stopping) &&
++	    !eth->tx_fault_queues &&
++	    !READ_ONCE(eth->datapath_failed) &&
+ 	    tx->pending < ZX279133_IDM_TX_DEPTH - 1) {
+-		if (__netif_subqueue_stopped(eth->ndev, queue))
++		if ((READ_ONCE(eth->datapath_users) &
++		     ZX279133_DATAPATH_USER_WAN) &&
++		    netif_running(eth->ndev) &&
++		    __netif_subqueue_stopped(eth->ndev, queue))
+ 			netif_wake_subqueue(eth->ndev, queue);
+ 		if ((READ_ONCE(eth->datapath_users) &
+ 		     ZX279133_DATAPATH_USER_LAN) &&
+@@ -1599,7 +1625,16 @@ static void zx279133_idm_tx_configure(struct zx279133_eth *eth)
+ 	 * ZX279133_IDM_LOCAL_MASK (0x0ff0, queues 4..11), while preserving the
+ 	 * measured non-CPU-queue upper routing bits (0x071f0000 / 0x00800000).
+ 	 */
+-	writel(0, idm + 0x0040);
++	/*
++	 * Mask all 27 active interrupt sources (bits 26:0, leaving reserved
++	 * bits 31:27 clear) during IDM configuration. The low 16 CPU RX queue
++	 * bits remain masked until zx279133_shared_rx_start() unmasks
++	 * ZX279133_IDM_NAPI_MASK, while the upper non-queue sources (bits
++	 * 26:16) stay masked permanently so unhandled high-word conditions
++	 * routed to SPI 1 (+0x0044) or SPI 4 (+0x0050) cannot trigger a
++	 * level-triggered interrupt storm.
++	 */
++	writel(0x07ffffff, idm + ZX279133_IDM_INT_MASK);
+ 	writel(0x071f0000 | ZX279133_IDM_DIRECT_RX_MASK, idm + 0x0044);
+ 	writel(0x00200000, idm + 0x0048);
+ 	writel(0x00400000, idm + 0x004c);
+@@ -1751,6 +1786,8 @@ void zx279133_idm_tx_release(struct zx279133_eth *eth, bool hardware_alive)
+ 	}
+ 	for (i = 0; i < ZX279133_CPU_TX_QUEUES; i++)
+ 		zx279133_idm_tx_release_queue(eth, i);
++	eth->omci_pending = false;
++	eth->omci_done = 0;
+ 	spin_unlock_bh(&eth->tx_lock);
+ 
+ 	if (hardware_alive)
+diff --git a/drivers/net/ethernet/zte/zx279133-lan.h b/drivers/net/ethernet/zte/zx279133-lan.h
+index c040b20..677c3b1 100644
+--- a/drivers/net/ethernet/zte/zx279133-lan.h
++++ b/drivers/net/ethernet/zte/zx279133-lan.h
+@@ -70,6 +70,10 @@ struct zx279133_lan_service_ops {
+ 			       enum tc_setup_type type, void *type_data);
+ 	int (*port_wan_set)(struct zx279133_lan_service *service, u16 vid,
+ 			    bool wan);
++	int (*port_isolate_set)(struct zx279133_lan_service *service, u16 vid,
++				bool isolated);
++	int (*port_br_isolate_set)(struct zx279133_lan_service *service,
++				   u16 vid, bool isolated);
+ 	int (*vlan_sync)(struct zx279133_lan_service *service,
+ 			 const unsigned long *vids);
+ };
+@@ -151,6 +155,22 @@ zx279133_lan_service_port_wan_set(struct zx279133_lan_service *service,
+ 	       service->ops->port_wan_set(service, vid, wan) : 0;
+ }
+ 
++static inline int
++zx279133_lan_service_port_isolate_set(struct zx279133_lan_service *service,
++				      u16 vid, bool isolated)
++{
++	return service->ops->port_isolate_set ?
++	       service->ops->port_isolate_set(service, vid, isolated) : 0;
++}
++
++static inline int
++zx279133_lan_service_port_br_isolate_set(struct zx279133_lan_service *service,
++					 u16 vid, bool isolated)
++{
++	return service->ops->port_br_isolate_set ?
++	       service->ops->port_br_isolate_set(service, vid, isolated) : 0;
++}
++
+ static inline int
+ zx279133_lan_service_datapath_get(struct zx279133_lan_service *service)
+ {
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index a712033..9fa1150 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -358,6 +358,7 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	INIT_WORK(&eth->rx_mode_work, zx279133_rx_mode_work);
+ 	INIT_DELAYED_WORK(&eth->pon_led_work, zx279133_pon_led_work);
+ 	mutex_init(&eth->xmac_lock);
++	mutex_init(&eth->lan_control_lock);
+ 	mutex_init(&eth->datapath_lock);
+ 	mutex_init(&eth->np_ind_lock);
+ 	mutex_init(&eth->wanid_lock);
+@@ -622,6 +623,14 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 
+ 	ret = devm_add_action_or_reset(dev, zx279133_phylink_destroy,
+ 				       eth->phylink);
++	if (ret)
++		return ret;
++	/*
++	 * Register ACL #164 state/debugfs before flow_offload so devm LIFO
++	 * teardown runs zx279133_nppt_endpoint_cleanup() before freeing
++	 * eth->acl164.
++	 */
++	ret = zx279133_acl164_debugfs_init(eth);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_flow_offload_init(eth);
+@@ -632,9 +641,6 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_9132_debugfs_init(eth);
+-	if (ret)
+-		return ret;
+-	ret = zx279133_acl164_debugfs_init(eth);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_ptp_init(eth);
+@@ -654,9 +660,6 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	ndev->features |= NETIF_F_HW_TC;
+ 	/* SDT0 admission must exist before the first tagged WAN packet. */
+ 	ndev->features |= NETIF_F_HW_VLAN_CTAG_FILTER;
+-	ndev->hw_features |= NETIF_F_RXCSUM;
+-	ndev->features |= NETIF_F_RXCSUM;
+-	ndev->vlan_features |= NETIF_F_RXCSUM;
+ 	ndev->hw_features |= NETIF_F_RXHASH;
+ 	ndev->features |= NETIF_F_RXHASH;
+ 	ndev->xdp_features = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT |
+@@ -718,6 +721,7 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 					     "failed to create RX page pool\n");
+ 		}
+ 		params.napi = &eth->lan_napi;
++		params.queue_idx = 1;
+ 		eth->lan_rx_page_pool = page_pool_create(&params);
+ 		if (IS_ERR(eth->lan_rx_page_pool)) {
+ 			ret = PTR_ERR(eth->lan_rx_page_pool);
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+index 7060cc0..b95c3bd 100644
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -513,6 +513,25 @@ static int zx279133_lan_strip_transport_vlan(struct sk_buff *skb, u8 *out_port)
+ 		           ZX279133_9132_UNI_PPU_FIRST);
+ 	return 1;
+ }
++/* Caller holds tx_lock. */
++static bool zx279133_tx_queue_unavailable_locked(const struct zx279133_eth *eth,
++						 unsigned int queue)
++{
++	return !eth->tx_prepared ||
++	       !READ_ONCE(eth->hardware_prepared) ||
++	       READ_ONCE(eth->tx_stopping) ||
++	       (eth->tx_fault_queues & BIT(queue)) ||
++	       READ_ONCE(eth->datapath_failed);
++}
++
++static void zx279133_stop_tx_subqueues(struct zx279133_eth *eth,
++				       unsigned int queue)
++{
++	netif_stop_subqueue(eth->ndev, queue);
++	if (eth->lan_ndev)
++		netif_stop_subqueue(eth->lan_ndev, queue);
++}
++
+ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 					      struct net_device *hw_ndev,
+ 					      struct net_device *ndev,
+@@ -532,10 +551,20 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 	bool sw_csum = false;
+ 
+ 	spin_lock_bh(&eth->tx_lock);
++	if (unlikely(zx279133_tx_queue_unavailable_locked(eth, queue))) {
++		zx279133_stop_tx_subqueues(eth, queue);
++		spin_unlock_bh(&eth->tx_lock);
++		return NETDEV_TX_BUSY;
++	}
+ 	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1))
+ 		zx279133_idm_tx_reclaim_queue_locked(eth, queue);
++	if (unlikely(zx279133_tx_queue_unavailable_locked(eth, queue))) {
++		zx279133_stop_tx_subqueues(eth, queue);
++		spin_unlock_bh(&eth->tx_lock);
++		return NETDEV_TX_BUSY;
++	}
+ 	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1)) {
+-		netif_stop_subqueue(ndev, queue);
++		zx279133_stop_tx_subqueues(eth, queue);
+ 		txq_trans_update(ndev, txq);
+ 		zx279133_idm_tx_flush_queue_locked(eth, queue);
+ 		spin_unlock_bh(&eth->tx_lock);
+@@ -569,7 +598,8 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 	}
+ 	if (skb_put_padto(skb, ETH_ZLEN)) {
+ 		spin_lock_bh(&eth->tx_lock);
+-		zx279133_idm_tx_flush_queue_locked(eth, queue);
++		if (likely(!zx279133_tx_queue_unavailable_locked(eth, queue)))
++			zx279133_idm_tx_flush_queue_locked(eth, queue);
+ 		spin_unlock_bh(&eth->tx_lock);
+ 		zx279133_stats_tx_dropped(eth, ndev);
+ 		return NETDEV_TX_OK;
+@@ -588,10 +618,26 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 		goto drop;
+ 
+ 	spin_lock_bh(&eth->tx_lock);
++	if (unlikely(zx279133_tx_queue_unavailable_locked(eth, queue))) {
++		zx279133_stop_tx_subqueues(eth, queue);
++		spin_unlock_bh(&eth->tx_lock);
++		dma_unmap_single(eth->dev, dma, skb->len, DMA_TO_DEVICE);
++		zx279133_stats_tx_dropped(eth, ndev);
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
+ 	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1))
+ 		zx279133_idm_tx_reclaim_queue_locked(eth, queue);
++	if (unlikely(zx279133_tx_queue_unavailable_locked(eth, queue))) {
++		zx279133_stop_tx_subqueues(eth, queue);
++		spin_unlock_bh(&eth->tx_lock);
++		dma_unmap_single(eth->dev, dma, skb->len, DMA_TO_DEVICE);
++		zx279133_stats_tx_dropped(eth, ndev);
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
+ 	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1)) {
+-		netif_stop_subqueue(ndev, queue);
++		zx279133_stop_tx_subqueues(eth, queue);
+ 		txq_trans_update(ndev, txq);
+ 		zx279133_idm_tx_flush_queue_locked(eth, queue);
+ 		spin_unlock_bh(&eth->tx_lock);
+@@ -639,7 +685,7 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 	tx->pending++;
+ 	tx->notify_pending++;
+ 	if (tx->pending >= ZX279133_IDM_TX_DEPTH - 1) {
+-		netif_stop_subqueue(ndev, queue);
++		zx279133_stop_tx_subqueues(eth, queue);
+ 		txq_trans_update(ndev, txq);
+ 	}
+ 	if (__netdev_tx_sent_queue(txq, skb->len, netdev_xmit_more()))
+@@ -654,7 +700,8 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 
+ drop:
+ 	spin_lock_bh(&eth->tx_lock);
+-	zx279133_idm_tx_flush_queue_locked(eth, queue);
++	if (likely(!zx279133_tx_queue_unavailable_locked(eth, queue)))
++		zx279133_idm_tx_flush_queue_locked(eth, queue);
+ 	spin_unlock_bh(&eth->tx_lock);
+ 	zx279133_stats_tx_dropped(eth, ndev);
+ 	dev_kfree_skb_any(skb);
+@@ -704,8 +751,22 @@ int zx279133_xdp_enqueue(struct zx279133_eth *eth, struct xdp_frame *xdpf)
+ 	}
+ 
+ 	spin_lock_bh(&eth->tx_lock);
++	if (unlikely(zx279133_tx_queue_unavailable_locked(eth, 0))) {
++		spin_unlock_bh(&eth->tx_lock);
++		if (dma_mapped)
++			dma_unmap_single(eth->dev, dma, xdpf->len,
++					 DMA_TO_DEVICE);
++		return -ENETDOWN;
++	}
+ 	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1))
+ 		zx279133_idm_tx_reclaim_queue_locked(eth, 0);
++	if (unlikely(zx279133_tx_queue_unavailable_locked(eth, 0))) {
++		spin_unlock_bh(&eth->tx_lock);
++		if (dma_mapped)
++			dma_unmap_single(eth->dev, dma, xdpf->len,
++					 DMA_TO_DEVICE);
++		return -ENETDOWN;
++	}
+ 	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1)) {
+ 		spin_unlock_bh(&eth->tx_lock);
+ 		if (dma_mapped)
+@@ -772,8 +833,16 @@ int zx279133_xsk_rx_enqueue(struct zx279133_eth *eth, struct xdp_buff *xdp)
+ 	xsk_buff_raw_dma_sync_for_device(eth->xsk_pool, dma, len);
+ 
+ 	spin_lock_bh(&eth->tx_lock);
++	if (unlikely(zx279133_tx_queue_unavailable_locked(eth, 0))) {
++		spin_unlock_bh(&eth->tx_lock);
++		return -ENETDOWN;
++	}
+ 	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1))
+ 		zx279133_idm_tx_reclaim_queue_locked(eth, 0);
++	if (unlikely(zx279133_tx_queue_unavailable_locked(eth, 0))) {
++		spin_unlock_bh(&eth->tx_lock);
++		return -ENETDOWN;
++	}
+ 	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1)) {
+ 		spin_unlock_bh(&eth->tx_lock);
+ 		return -ENOSPC;
+@@ -822,7 +891,15 @@ void zx279133_xsk_tx(struct zx279133_eth *eth)
+ 		return;
+ 
+ 	spin_lock_bh(&eth->tx_lock);
++	if (unlikely(zx279133_tx_queue_unavailable_locked(eth, 0))) {
++		spin_unlock_bh(&eth->tx_lock);
++		return;
++	}
+ 	zx279133_idm_tx_reclaim_queue_locked(eth, 0);
++	if (unlikely(zx279133_tx_queue_unavailable_locked(eth, 0))) {
++		spin_unlock_bh(&eth->tx_lock);
++		return;
++	}
+ 	while (tx->pending < ZX279133_IDM_TX_DEPTH - 1) {
+ 		struct zx279133_idm_desc *desc;
+ 		struct zx279133_tx_slot *slot;
+@@ -897,7 +974,10 @@ void zx279133_xsk_tx(struct zx279133_eth *eth)
+ void zx279133_xdp_flush(struct zx279133_eth *eth)
+ {
+ 	spin_lock_bh(&eth->tx_lock);
+-	zx279133_idm_tx_flush_locked(eth);
++	if (likely(eth->tx_prepared && READ_ONCE(eth->hardware_prepared) &&
++		   !READ_ONCE(eth->tx_stopping) && !eth->tx_fault_queues &&
++		   !READ_ONCE(eth->datapath_failed)))
++		zx279133_idm_tx_flush_locked(eth);
+ 	spin_unlock_bh(&eth->tx_lock);
+ }
+ 
+@@ -1938,6 +2018,11 @@ static int zx279133_set_rxfh_common(struct zx279133_eth *eth, unsigned int port,
+ 		return -EOPNOTSUPP;
+ 	}
+ 	mutex_lock(&eth->datapath_lock);
++	if (zx279133_is_board_onu_mcode(eth)) {
++		NL_SET_ERR_MSG_MOD(extack, "ONU RX-hash stub uses fixed 2-queue parity steering");
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
+ 	if (!eth->rx_hash_active) {
+ 		NL_SET_ERR_MSG_MOD(extack, "The calibrated RX hash must be active");
+ 		ret = -EOPNOTSUPP;
+@@ -2245,7 +2330,10 @@ zx279133_lan_netdev_open(struct zx279133_lan_service *service,
+ 	}
+ 
+ 	netif_carrier_on(ndev);
+-	netif_tx_start_all_queues(ndev);
++	spin_lock_bh(&eth->tx_lock);
++	if (zx279133_tx_available_locked(eth))
++		netif_tx_start_all_queues(ndev);
++	spin_unlock_bh(&eth->tx_lock);
+ 
+ out_unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+@@ -2299,12 +2387,26 @@ zx279133_lan_netdev_xmit(struct zx279133_lan_service *service,
+ 			 struct sk_buff *skb, struct net_device *ndev)
+ {
+ 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++	unsigned int queue = skb_get_queue_mapping(skb);
+ 	netdev_tx_t ret;
+ 
+-	if (!(READ_ONCE(eth->datapath_users) & ZX279133_DATAPATH_USER_LAN) ||
+-	    !READ_ONCE(eth->lan_datapath_ready) ||
+-	    !READ_ONCE(eth->hardware_prepared))
+-		return NETDEV_TX_BUSY;
++	if (unlikely(!(READ_ONCE(eth->datapath_users) &
++		       ZX279133_DATAPATH_USER_LAN) ||
++		     !READ_ONCE(eth->lan_datapath_ready) ||
++		     !READ_ONCE(eth->hardware_prepared) ||
++		     READ_ONCE(eth->datapath_failed))) {
++		spin_lock_bh(&eth->tx_lock);
++		if (!(READ_ONCE(eth->datapath_users) &
++		      ZX279133_DATAPATH_USER_LAN) ||
++		    !READ_ONCE(eth->lan_datapath_ready) ||
++		    !READ_ONCE(eth->hardware_prepared) ||
++		    READ_ONCE(eth->datapath_failed)) {
++			netif_stop_subqueue(ndev, queue);
++			spin_unlock_bh(&eth->tx_lock);
++			return NETDEV_TX_BUSY;
++		}
++		spin_unlock_bh(&eth->tx_lock);
++	}
+ 
+ 	skb->dev = eth->ndev;
+ 	ret = zx279133_start_xmit_common(skb, eth->ndev, ndev, 0);
+@@ -2533,6 +2635,12 @@ static bool zx279133_lan_control_begin(struct zx279133_lan_service *service)
+ 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
+ 
+ 	mutex_lock(&eth->lan_control_lock);
++	mutex_lock(&eth->datapath_lock);
++	if (!eth->hardware_prepared || eth->datapath_failed) {
++		mutex_unlock(&eth->datapath_lock);
++		mutex_unlock(&eth->lan_control_lock);
++		return false;
++	}
+ 	return true;
+ }
+ 
+@@ -2540,6 +2648,7 @@ static void zx279133_lan_control_end(struct zx279133_lan_service *service)
+ {
+ 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
+ 
++	mutex_unlock(&eth->datapath_lock);
+ 	mutex_unlock(&eth->lan_control_lock);
+ }
+ 
+@@ -2585,6 +2694,20 @@ static int zx279133_lan_port_wan_set(struct zx279133_lan_service *service,
+ 					  vid, wan);
+ }
+ 
++static int zx279133_lan_port_isolate_set(struct zx279133_lan_service *service,
++					 u16 vid, bool isolated)
++{
++	return zx279133_9132_port_isolate_set(zx279133_lan_service_to_eth(service),
++					      vid, isolated);
++}
++
++static int zx279133_lan_port_br_isolate_set(struct zx279133_lan_service *service,
++					    u16 vid, bool isolated)
++{
++	return zx279133_9132_port_br_isolate_set(zx279133_lan_service_to_eth(service),
++						 vid, isolated);
++}
++
+ static int zx279133_lan_vlan_sync(struct zx279133_lan_service *service,
+ 				  const unsigned long *vids)
+ {
+@@ -2616,5 +2739,7 @@ const struct zx279133_lan_service_ops zx279133_lan_service_ops = {
+ 	.netdev_change_mtu = zx279133_lan_netdev_change_mtu,
+ 	.netdev_setup_tc = zx279133_lan_netdev_setup_tc,
+ 	.port_wan_set = zx279133_lan_port_wan_set,
++	.port_isolate_set = zx279133_lan_port_isolate_set,
++	.port_br_isolate_set = zx279133_lan_port_br_isolate_set,
+ 	.vlan_sync = zx279133_lan_vlan_sync,
+ };

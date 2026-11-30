@@ -49,6 +49,11 @@ PROBE_SCRIPT=$RUNDIR/sk-wan-probe.sh
 # point it into their own directory.
 PROBE_DIR=$PREFIX/tmp
 PROBE_INTERVAL=${SKW_PROBE_INTERVAL:-60}
+# Re-probe backoff in seconds for ports whose link stays continuously up with
+# no DHCP offer.  Default 0 means edge-triggered only (re-probe only after the
+# port's carrier drops and comes back up), avoiding periodic nomaster/master
+# flapping that triggers NETDEV_CHANGEUPPER and flushes NPU ACL #164 flows.
+REPROBE_INTERVAL=${SKW_REPROBE_INTERVAL:-0}
 FAILOVER_INTERVAL=${SKW_FAILOVER_INTERVAL:-30}
 # How many rounds the script runs before it stops.  Zero means it runs
 # until it is killed, which is what the board does; a test needs it to
@@ -242,10 +247,89 @@ failover() {
 	save_state
 }
 
+probe_marker() {
+	echo "$RUNDIR/sk-wan-adapt.probed.$1"
+}
+
+port_carrier() {
+	f="$PREFIX/sys/class/net/$1/carrier"
+	[ -r "$f" ] || return 0
+	tr -d ' \t\r\n' <"$f" 2>/dev/null
+}
+
+# True when a bridge member port has learned any non-local LAN client MAC.
+port_has_lan_fdb() {
+	p=$1
+	pno_file="$PREFIX/sys/class/net/$BRIDGE/brif/$p/port_no"
+	[ -r "$pno_file" ] || return 1
+	pno=$(cat "$pno_file" 2>/dev/null)
+	[ -n "$pno" ] || return 1
+	pno=$((pno))
+	brctl showmacs "$BRIDGE" 2>/dev/null |
+		awk -v pno="$pno" '
+			$1 == pno && $2 ~ /^[0-9a-fA-F][0-9a-fA-F]:/ && tolower($3) != "yes" {
+				found = 1
+				exit
+			}
+			END { exit !found }
+		'
+}
+
+# Edge-triggered probe guard:
+# - Require carrier=1 before detaching a port (blocks both unplugged carrier=0
+#   and admin-down carrier="" EINVAL reads), and clear its probed marker so a
+#   subsequent link-up edge triggers a fresh probe.
+# - Never detach a bridge port carrying active LAN FDB clients.
+# - Do not re-probe a port that already failed to answer DHCP while its link
+#   remains unchanged (unless SKW_REPROBE_INTERVAL > 0 explicitly enables
+#   slow backoff re-probing).
+should_probe() {
+	p=$1
+	marker=$(probe_marker "$p")
+	if [ -e "$PREFIX/sys/class/net/$p/carrier" ] || [ -z "$PREFIX" ]; then
+		carrier=$(port_carrier "$p")
+		if [ "$carrier" != "1" ]; then
+			rm -f "$marker" 2>/dev/null
+			return 1
+		fi
+	fi
+	if port_has_lan_fdb "$p"; then
+		return 1
+	fi
+	if [ -f "$marker" ]; then
+		if [ "$REPROBE_INTERVAL" -gt 0 ] 2>/dev/null; then
+			now=$(date +%s 2>/dev/null || echo 0)
+			prev=$(cat "$marker" 2>/dev/null || echo 0)
+			case "$now:$prev" in
+			[0-9]*:[0-9]*)
+				[ $((now - prev)) -ge "$REPROBE_INTERVAL" ] && return 0
+				;;
+			esac
+		fi
+		return 1
+	fi
+	return 0
+}
+
+mark_probed() {
+	now=$(date +%s 2>/dev/null || echo 0)
+	echo "$now" >"$(probe_marker "$1")" 2>/dev/null
+}
+
 # The search for an uplink.
 search() {
 	auto=$($UCI -q get sk_wan.wan.auto 2>/dev/null)
 	[ "$auto" = 1 ] || return 0
+
+	# Track carrier-down edges across all panel ports so unplugging and
+	# replugging a jack resets its probe state cleanly.
+	for p in $PANEL_PORTS; do
+		if [ -e "$PREFIX/sys/class/net/$p/carrier" ] || [ -z "$PREFIX" ]; then
+			if [ "$(port_carrier "$p")" != "1" ]; then
+				rm -f "$(probe_marker "$p")" 2>/dev/null
+			fi
+		fi
+	done
 
 	current=$($UCI -q get network.wan2.device 2>/dev/null)
 	# A second WAN that is working is left alone.  A second WAN that is
@@ -269,11 +353,15 @@ search() {
 	list=$(candidates "$exclude" "$current" "$mgmt")
 	[ -n "$list" ] || return 0
 
+	probed=0
 	for p in $list; do
+		should_probe "$p" || continue
+		probed=1
 		log "asking $p whether anything is there"
 		if probe_port "$p"; then
 			log "$p answered; it is the second WAN"
 			echo "$p answered DHCP" >"$LAST"
+			rm -f "$(probe_marker "$p")" 2>/dev/null
 			out=$(sh "$SWITCH" apply-wan2 --device "$p" --proto dhcp 2>&1)
 			rc=$?
 			if [ "$rc" = 0 ]; then
@@ -293,15 +381,19 @@ search() {
 				fi
 				log "$p did not come up; the change is taken back"
 				sh "$SWITCH" rollback >/dev/null 2>&1
+				mark_probed "$p"
 			else
 				log "the change did not land: $out"
+				put_back "$p"
+				mark_probed "$p"
 			fi
 			return 0
 		fi
 		put_back "$p"
-		log "$p did not answer"
+		mark_probed "$p"
+		log "$p did not answer; skipping until link state changes"
 	done
-	echo "no port answered" >"$LAST"
+	[ "$probed" = 1 ] && echo "no port answered" >"$LAST"
 	return 0
 }
 

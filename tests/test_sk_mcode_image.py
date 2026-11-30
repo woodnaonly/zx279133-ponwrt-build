@@ -18,13 +18,15 @@ would pass this file for the same reason it refuses a broken tree, so each
 case here checks *which* check turned red, not merely that something did.
 
 The last case is the one that cannot be faked.  The driver takes two blobs:
-this board's own, and the SR1010's, which is the one the RX-hash hook was
-calibrated against.  So the check that reads the driver is green for both,
-and the only thing that can refuse the SR1010's blob is the check against
-this board's own CRC - the one that does not ask the driver at all.  A gate
-that had only the driver check would pass an image carrying the other
-board's firmware, and that image is the one that leaves the board with no
-frames (docs/75).
+this board's own SK-D840N ONU blob (0xc839b946, paired with the guarded
+2-queue IPv4/IPv6 ONU RX-hash stub at PC 4196 = 0x0290822a00068007 / stub
+PC 6000..6039 / first == 5166) and the SR1010's blob (0xef1d7647, paired
+with the legacy SR1010 RX-hash hook).  So the check that reads the driver is
+green for both, and the only thing that can refuse the SR1010's blob is the
+check against this board's own CRC - the one that does not ask the driver at
+all.  A gate that had only the driver check would pass an image carrying the
+other board's firmware, and that image is the one that leaves the board with
+no frames (docs/75).
 
 And the gate must not know the answer by itself: the crc32 it accepts is read
 out of the driver's source, so a tree whose driver names another crc must
@@ -59,9 +61,10 @@ NAMES = 'the image names the firmware'
 FIRMWARE_NAME = 'zte/zx279133/mcode_intel.bin'
 
 # The driver the tree is stood up with: it knows both blobs, the way the
-# 7.3 driver does after the microcode patch.  The board's own crc and the
-# RX-hash hook's crc are both named, so a blob with either of them passes
-# the driver check.
+# 7.3 driver does after the microcode and ONU RX-hash patches.  This board's
+# ONU crc (0xc839b946, 2-queue ONU RX-hash stub) and the SR1010 legacy
+# RX-hash crc (0xef1d7647) are both named, so a blob with either of them
+# passes the driver check.
 DRIVER_TEXT = (
     'if (fw_crc != 0xc839b946) { release_firmware(fw); return -ESTALE; }\n'
     'if (fw_crc != 0xef1d7647) { release_firmware(fw); return -ESTALE; }\n'
@@ -132,12 +135,34 @@ def main():
             check('the SR1010 fixture is the other board\'s blob', False,
                   'crc32 0x%08x' % tree_gate.crc32_le(other))
             return 1
+
+        # Verify the shipped SK-D840N ONU blob satisfies the ONU 2-queue
+        # RX-hash stub layout invariants (first == 5166, PC 4196 instruction
+        # word, and free idle-fill stub range PC 6000..6039).
+        first = int.from_bytes(good[12:16], 'big')
+        hook_word = int.from_bytes(
+            good[tree_gate.ONU_HOOK_OFFSET:tree_gate.ONU_HOOK_OFFSET + 8], 'big')
+        stub_ok = all(
+            int.from_bytes(good[16 + pc * 8:16 + (pc + 1) * 8], 'big') == tree_gate.ONU_IDLE_FILL
+            for pc in range(tree_gate.ONU_STUB_START,
+                            tree_gate.ONU_STUB_START + tree_gate.ONU_STUB_LEN)
+        )
+        check('the shipped ONU blob matches PC 4196 hook / PC 6000..6039 idle-fill / first == 5166',
+              first == tree_gate.ONU_EXPECT_FIRST
+              and hook_word == tree_gate.ONU_HOOK_EXPECTED
+              and stub_ok,
+              'first=%d hook=0x%016x stub_ok=%s' % (first, hook_word, stub_ok))
+
         tree_blob = tree / 'firmware/zte/zx279133/mcode_intel.bin'
         tree_blob.write_bytes(good)
 
         broken = bytearray(good)
         broken[64] ^= 0xFF
         broken = bytes(broken)
+
+        broken_hook = bytearray(good)
+        broken_hook[tree_gate.ONU_HOOK_OFFSET] ^= 0x01
+        broken_hook = bytes(broken_hook)
 
         # 1. an image carrying the right blob passes
         image_ok = tmp / 'ok.uImage'
@@ -191,6 +216,16 @@ def main():
         code, failed, text = red_on(gate, ['--image', str(image_broken),
                                             '--tree', str(tree)])
         check('an image carrying a blob one byte off is refused on the carry check',
+              code != 0 and failed == [CARRIES],
+              '; '.join(failed) or 'no failure')
+
+        # 4b. an image carrying a blob with PC 4196 mutated: the carry check turns red
+        image_broken_hook = tmp / 'broken-hook.uImage'
+        image_broken_hook.write_bytes(uimage(b'kernel text ' + broken_hook + b'\0' +
+                                         FIRMWARE_NAME.encode()))
+        code, failed, text = red_on(gate, ['--image', str(image_broken_hook),
+                                            '--tree', str(tree)])
+        check('an image carrying a blob with PC 4196 mutated is refused on the carry check',
               code != 0 and failed == [CARRIES],
               '; '.join(failed) or 'no failure')
 

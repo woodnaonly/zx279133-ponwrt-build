@@ -19,6 +19,11 @@ way to show that is to take the repair away and watch the gate bite:
   * the 7.3 copy with the conduit-removal taken out of it - the gate has to
     name lan-cpu0 as still held, because a bridge that holds the conduit
     takes no user port at all.
+  * the 7.3 copy with the conduit-removal rewritten to `uci set
+    "network.@device[$i].ports=$keep"` (the C-08 regression) - `uci set`
+    turns `list ports` into a single whitespace-joined scalar `option ports`
+    that netifd cannot attach; the gate has to fail and say `ports` is no
+    longer a UCI list.
   * the 7.3 copy, unchanged, on a bridge that already holds the five user
     ports - the gate has to pass, or the script would keep rewriting the
     list on every boot.
@@ -199,6 +204,41 @@ def main(argv=None):
                                 "for the script that leaves it in:\n%s" % out)
             if args.verbose:
                 print("no conduit removal: rc=%d %s" % (rc, out.strip()))
+
+        # ---- C-08 regression: rewriting list ports with `uci set` --------
+        # Real OpenWrt uci turns `list ports` into a scalar `option ports
+        # 'lan0 lan1 lan2 lan3 lan4'` when written via `uci set`, which netifd
+        # cannot attach as individual bridge members.  If someone ever reverts
+        # sk-bridge's delete + add_list loop back to `uci set ...=$keep`, the
+        # gate must turn red and name the UCI type regression.
+        body = SHIPPED.read_text(encoding="utf-8")
+        try:
+            conduit_idx = body.index(REPAIR_END)
+            del_anchor = '\t\t\t\tuci -q delete "network.@device[$i].ports"\n'
+            done_anchor = "\t\t\t\tdone\n"
+            i = body.index(del_anchor, conduit_idx)
+            j = body.index(done_anchor, i + len(del_anchor)) + len(done_anchor)
+            regressed = (body[:i] +
+                         '\t\t\t\tuci set "network.@device[$i].ports=$keep"\n' +
+                         body[j:])
+        except ValueError as exc:
+            failures.append("the delete+add_list rewrite block was not found "
+                            "in the shipped sk-bridge (%s); the C-08 control "
+                            "cannot be constructed" % exc)
+        else:
+            broken = tmp / "sk-bridge-uci-set-regression"
+            broken.write_text(regressed, encoding="utf-8", newline="\n")
+            rc, out = run(broken)
+            checks += 1
+            if rc == 0:
+                failures.append("the gate passed on a sk-bridge that overwrote "
+                                "list ports with `uci set` (C-08 regression)")
+            checks += 1
+            if "not a UCI list" not in out or "option" not in out:
+                failures.append("the gate did not diagnose scalar option "
+                                "overwrite on C-08 regression:\n%s" % out)
+            if args.verbose:
+                print("uci set regression (C-08): rc=%d %s" % (rc, out.strip()))
 
         # ---- the environment the gate runs in must not decide the answer --
         # GitHub Actions sets CI=true in every step, and the shipped script

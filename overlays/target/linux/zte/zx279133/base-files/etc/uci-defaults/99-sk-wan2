@@ -53,10 +53,12 @@ uci set network.wan2.metric=20
 # package, because the package root is a build directory on some hosts and
 # a config file that arrives with the package would be overwritten by the
 # user's own changes on the next upgrade.
+# Adaptive probing defaults to off so unused LAN jacks are not detached from
+# br-lan periodically (which triggers NETDEV_CHANGEUPPER and flushes NPU flows).
 if [ ! -f /etc/config/sk_wan ]; then
 	{
 		echo "config settings 'wan'"
-		echo "	option auto '1'"
+		echo "	option auto '0'"
 		echo "	option primary 'wan'"
 		echo "	option exclude ''"
 	} >/etc/config/sk_wan

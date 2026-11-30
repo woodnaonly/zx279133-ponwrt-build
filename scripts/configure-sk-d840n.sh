@@ -106,13 +106,21 @@ pin_y MODULE_UNLOAD
 # module_init in one module, which does not link.
 pin_y ZTE_ZX279133_SWITCH
 
-# The RGMII MAC's register block (0x15900000).  It is the MAC behind this
-# board's 2.5G jack - the board's U-Boot moves traffic through that jack with
-# it - and this tree has no driver for it, so this pins the read-only probe
-# that makes the block visible from the console.  It has to be built in: the
-# board device tree names the node, and a module would have to be loaded
-# before the node could bind, which nothing in the RAM image does.
-pin_y ZTE_ZX279133_RGMII
+# debugfs and the NPU native hardware debug endpoint (/sys/kernel/debug/zte-npu-*/native).
+# ACL #164, 9132 console, fnoffload, and PON SerDes diagnostics all depend on DEBUG_FS,
+# and ZTE_ZX279133_NATIVE_DEBUG depends on ZTE_ZX279133_ETH && DEBUG_FS.
+pin_y DEBUG_FS
+pin_y ZTE_ZX279133_NATIVE_DEBUG
+
+# Built-in PPP/PPPoE and IPv6 support: this target has no kmod repository,
+# so dial-up WAN and IPv6 must not depend on loadable modules or upstream
+# fragment defaults.  SLHC is selected by PPP as a tristate, so pin it =y
+# explicitly in case an upstream fragment sets it to =m or "is not set".
+pin_y PPP
+pin_y SLHC
+pin_y PPPOE
+pin_y PPPOX
+pin_y IPV6
 
 # The panel beacon needs the LED class devices to exist *in the RAM image*, and =m means
 # they only appear if something loads kmod-leds-gpio first - which is exactly the
@@ -639,6 +647,11 @@ pin_y_build() {
 		exit 1; }
 }
 pin_y_build KERNEL_DEVMEM
+# Same merge-order guard for DEBUG_FS: if the build-root .config carries
+# "# CONFIG_KERNEL_DEBUG_FS is not set", OpenWrt appends it after $KCFG and
+# disables debugfs (breaking ACL #164, 9132 console, fnoffload, PON serdes
+# and ZTE_ZX279133_NATIVE_DEBUG).
+pin_y_build KERNEL_DEBUG_FS
 # The fragment pin for DYNAMIC_DEBUG above is not enough on its own, and this
 # is the DEVMEM trap again.  LINUX_CONF_CMD runs "$(LINUX_CONF_CMD) >
 # .config.target" (the fragments) and then appends every CONFIG_KERNEL_* line

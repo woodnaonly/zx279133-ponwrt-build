@@ -77,13 +77,14 @@ RUNDIR=$PREFIX/run
 STATE=$RUNDIR/sk-wan-switch.state
 TOKENFILE=$RUNDIR/sk-wan-switch.token
 CONFIRMED=$RUNDIR/sk-wan-switch.confirmed
+RELOAD_LOCKFILE=$RUNDIR/sk-wan-switch.reload.lock
 LOCKFILE=$RUNDIR/sk-wan-switch.lock
 
 BRIDGE=br-lan
-# The panel jacks.  lan0 is the 9132's jackless port and lan-cpu0 is the
-# DSA conduit: neither is a jack a user can plug a cable into, and the
-# conduit must never leave the bridge - a bridge without it forwards between
-# the jacks and never reaches the router.
+# The panel jacks.  lan0 is the 9132's jackless DSA user port and lan-cpu0 is
+# the DSA conduit: neither is a jack a user can plug a cable into, and on the
+# 7.3 DSA kernel the conduit MUST NOT be added to br-lan alongside DSA user
+# ports (the kernel rejects mixing conduit and user ports with -EINVAL).
 PANEL_PORTS="lan1 lan2 lan3 lan4"
 CONDUIT=lan-cpu0
 
@@ -162,6 +163,7 @@ compute_ports() {
 	out=""
 	for p in $cur; do
 		[ "$p" = "$new_wan2" ] && continue
+		[ "$p" = "$CONDUIT" ] && continue
 		case " $out " in *" $p "*) continue ;; esac
 		out="$out${out:+ }$p"
 	done
@@ -355,8 +357,10 @@ restore() {
 	fi
 	$UCI set network.wan.metric="$WAN_METRIC"
 	$UCI set network.wan2.metric="$WAN2_METRIC"
+	[ -n "$PRIMARY" ] && $UCI set sk_wan.wan.primary="$PRIMARY"
 	$UCI commit network
 	$UCI commit firewall
+	$UCI commit sk_wan
 }
 
 # The network service is reloaded, and the firewall after it: the zone of
@@ -371,7 +375,18 @@ reload_network() {
 		[ -x "$PORTS_SCRIPT" ] && "$PORTS_SCRIPT" >/dev/null 2>&1
 		return 0
 	fi
-	setsid /bin/sh -c "$NET_INIT reload; sleep 5; $FW_INIT reload; [ -x '$PORTS_SCRIPT' ] && '$PORTS_SCRIPT' >/dev/null 2>&1" >/dev/null 2>&1 &
+	# Close the inherited config lock (fd 9) so foreground callers do not
+	# stall behind the detached reload, serialize concurrent reloads with a
+	# dedicated reload lockfile (fd 8), and close fd 8 on every child command
+	# so long-lived daemons (netifd/udhcpc/fw4) never inherit and pin it.
+	setsid /bin/sh -c '
+		exec 8>"$1"
+		flock 8 2>/dev/null
+		"$2" reload 8>&-
+		sleep 5 8>&-
+		"$3" reload 8>&-
+		[ -x "$4" ] && "$4" 8>&- >/dev/null 2>&1
+	' _ "$RELOAD_LOCKFILE" "$NET_INIT" "$FW_INIT" "$PORTS_SCRIPT" 9>&- >/dev/null 2>&1 &
 	return 0
 }
 
@@ -408,7 +423,7 @@ apply_wan2() {
 	esac
 
 	mkdir -p "$RUNDIR" 2>/dev/null
-	exec 9>"$LOCKFILE" 2>/dev/null
+	exec 9>"$LOCKFILE"
 	flock 9 2>/dev/null
 
 	cur=$(bridge_ports)
@@ -487,6 +502,7 @@ apply_wan2() {
 	write_firewall
 	$UCI commit network
 	$UCI commit firewall
+	$UCI commit sk_wan
 
 	verify_committed "$device" "$new_ports" || {
 		restore
@@ -505,8 +521,9 @@ apply_wan2() {
 		# The watchdog is started through the shell: a helper that
 		# lost its executable bit is a helper that cannot watch
 		# anything, and the change it watches would then stay
-		# unconfirmed for ever.
-		setsid /bin/sh "$SELF" watchdog 90 "$token" >/dev/null 2>&1 &
+		# unconfirmed for ever.  Close inherited fd 9 so the sleeping
+		# watchdog does not hold the config lock for 90 seconds.
+		setsid /bin/sh "$SELF" watchdog 90 "$token" 9>&- >/dev/null 2>&1 &
 	fi
 
 	reload_network
@@ -519,7 +536,7 @@ apply_wan2() {
 
 reset_wan() {
 	mkdir -p "$RUNDIR" 2>/dev/null
-	exec 9>"$LOCKFILE" 2>/dev/null
+	exec 9>"$LOCKFILE"
 	flock 9 2>/dev/null
 
 	cur=$(bridge_ports)
@@ -557,6 +574,8 @@ reset_wan() {
 	$UCI set sk_wan.wan.primary=wan
 	$UCI commit network
 	$UCI commit firewall
+	$UCI commit sk_wan
+	rm -f "$TOKENFILE" "$CONFIRMED"
 	reload_network
 	log "the wan2 is gone and the optical port is the wan again"
 	printf '{"ok":true,"changed":true,"wan2_device":"","reset":true}\n'
@@ -564,6 +583,9 @@ reset_wan() {
 }
 
 confirm_change() {
+	mkdir -p "$RUNDIR" 2>/dev/null
+	exec 9>"$LOCKFILE"
+	flock 9 2>/dev/null
 	[ -f "$TOKENFILE" ] || {
 		printf '{"ok":true,"confirmed":false,"reason":"nothing to confirm"}\n'
 		return 0
@@ -573,7 +595,7 @@ confirm_change() {
 	return 0
 }
 
-rollback_change() {
+do_rollback() {
 	[ -f "$STATE" ] || {
 		printf '{"ok":true,"rolled_back":false,"reason":"there is no saved state"}\n'
 		return 0
@@ -586,11 +608,21 @@ rollback_change() {
 	return 0
 }
 
+rollback_change() {
+	mkdir -p "$RUNDIR" 2>/dev/null
+	exec 9>"$LOCKFILE"
+	flock 9 2>/dev/null
+	do_rollback
+}
+
 watchdog() {
 	seconds=$1
 	token=$2
 	[ -n "$seconds" ] && [ -n "$token" ] || exit 0
 	sleep "$seconds"
+	mkdir -p "$RUNDIR" 2>/dev/null
+	exec 9>"$LOCKFILE"
+	flock 9 2>/dev/null
 	current=""
 	[ -f "$TOKENFILE" ] && current=$(cat "$TOKENFILE" 2>/dev/null)
 	confirmed=""
@@ -600,7 +632,7 @@ watchdog() {
 	[ "$current" = "$token" ] || exit 0
 	[ "$confirmed" = "$token" ] && exit 0
 	log "nobody confirmed the change; the old configuration comes back"
-	rollback_change >/dev/null 2>&1
+	do_rollback >/dev/null 2>&1
 	exit 0
 }
 

@@ -136,10 +136,32 @@ apply_bridge() {
 	command -v uci >/dev/null 2>&1 || return 0
 	[ -s /etc/config/network ] || return 0
 
+	target=""
+	fallback=""
+	any_named_bridge=0
 	i=0
 	while uci -q get "network.@device[$i]" >/dev/null 2>&1; do
 		typ=$(uci -q get "network.@device[$i].type")
 		if [ "$typ" = bridge ]; then
+			name=$(uci -q get "network.@device[$i].name")
+			if [ "$name" = "br-lan" ]; then
+				target=$i
+				break
+			elif [ -n "$name" ]; then
+				any_named_bridge=1
+			elif [ -z "$fallback" ]; then
+				fallback=$i
+			fi
+		fi
+		i=$((i + 1))
+	done
+	if [ -z "$target" ] && [ "$any_named_bridge" = 0 ]; then
+		target=$fallback
+	fi
+
+	while [ -n "$target" ]; do
+		i=$target
+		if [ -n "$i" ]; then
 			ports=$(uci -q get "network.@device[$i].ports")
 
 			# THE DEGENERATE CASE: the bridge holds none of the DSA
@@ -161,19 +183,38 @@ apply_bridge() {
 			# ports, and the kernel refuses a list that holds
 			# both.  The generation puts the conduit there, so
 			# it has to come out again.
+			has_scalar_ports=0
+			case "$ports" in
+			*"'"*) has_scalar_ports=1 ;;
+			esac
+			if awk -v idx="$i" '
+				/^config[[:space:]]+device([[:space:]]|$)/ {
+					in_dev = (dev_idx == idx)
+					dev_idx++
+					next
+				}
+				/^config[[:space:]]+/ { in_dev = 0; next }
+				in_dev && /^[[:space:]]*option[[:space:]]+ports([[:space:]]|$)/ { found = 1; exit }
+				END { exit !found }
+			' /etc/config/network 2>/dev/null; then
+				has_scalar_ports=1
+			fi
 			old=$(echo $ports)
 			keep=""
-			for p in $ports; do
+			for p in $(printf '%s' "$ports" | tr -d "'"); do
 				[ "$p" = lan-cpu0 ] && continue
 				keep="$keep $p"
 			done
 			keep=$(echo $keep)
-			if [ -n "$keep" ] && [ "$keep" != "$old" ]; then
-				uci set "network.@device[$i].ports=$keep"
+			if [ -n "$keep" ] && { [ "$keep" != "$old" ] || [ "$has_scalar_ports" = 1 ]; }; then
+				uci -q delete "network.@device[$i].ports"
+				for p in $keep; do
+					uci add_list "network.@device[$i].ports=$p"
+				done
 			fi
 			break
 		fi
-		i=$((i + 1))
+		break
 	done
 
 	if ! uci -q get network.wan >/dev/null 2>&1; then

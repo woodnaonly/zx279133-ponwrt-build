@@ -60,6 +60,23 @@ TABLES = {
     0x25: "the port PVID table",
 }
 
+# Core SDT tables required by the ACL #164 offload / flow / MAC / stats path:
+#   - 0x6f..0x72: ERAM #111..#114 (type 1)
+#   - 0x30..0x31: STAT #48..#49   (type 4)
+#   - 0x32:       MAC hash #50    (type 3)
+#   - 0xa4:       Multi-Hash #164 (type 3)
+# Each entry maps SDT id -> (expected type, description).
+ACL164_TABLES = {
+    0x6f: (1, "ACL #164 ERAM #111"),
+    0x70: (1, "ACL #164 ERAM #112"),
+    0x71: (1, "ACL #164 ERAM #113"),
+    0x72: (1, "ACL #164 ERAM #114"),
+    0x30: (4, "ACL #164 STAT #48"),
+    0x31: (4, "ACL #164 STAT #49"),
+    0x32: (3, "ACL #164 MAC #50"),
+    0xa4: (3, "ACL #164 Multi-Hash #164"),
+}
+
 # The width of an entry, chosen by p3.
 BIT_LEN = {0: 1, 1: 32, 2: 64, 3: 128, 4: 2, 5: 4, 6: 8, 7: 16}
 
@@ -211,6 +228,45 @@ def compare_lists(report, tree, reference):
     return True
 
 
+def check_acl164_tables(report, tree_tables, ref_tables=None):
+    """Verify the core SDT tables required by ACL #164 exist with expected types."""
+    print("the ACL #164 dependency tables")
+    for sid in sorted(ACL164_TABLES):
+        want_type, what = ACL164_TABLES[sid]
+        got = tree_tables.get(sid)
+        if not report.require(got is not None,
+                              "the table set has 0x%02x (%s)" % (sid, what)):
+            continue
+        if not report.require(got["type"] == want_type,
+                              "table 0x%02x (%s) is type %d, expected %d"
+                              % (sid, what, got["type"], want_type)):
+            continue
+        if want_type in (1, 4):
+            report.require(got["base"] is not None and got["base"] != 0,
+                           "table 0x%02x (%s) has base %s"
+                           % (sid, what,
+                              "none" if got["base"] is None else got["base"]))
+        if ref_tables is not None:
+            want = ref_tables.get(sid)
+            if want is not None:
+                if want_type in (1, 4) and want.get("base") is not None:
+                    report.require(
+                        got["base"] == want["base"]
+                        and got["bit_len"] == want["bit_len"]
+                        and got["depth"] == want["depth"],
+                        "table 0x%02x (%s) is at %s with %s bits per entry, "
+                        "the vendor's allocation says %s with %s"
+                        % (sid, what, got["base"], got["bit_len"],
+                           want["base"], want["bit_len"]))
+                elif want_type == 3:
+                    report.require(
+                        got["p3"] == want["p3"] and got["num"] == want["num"],
+                        "table 0x%02x (%s) has p3=%s num=%s, the vendor's has "
+                        "p3=%s num=%s"
+                        % (sid, what, got["p3"], got["num"],
+                           want["p3"], want["num"]))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tree", required=True,
@@ -243,6 +299,8 @@ def main():
                        "the repository carries the 6.18 generation's reference")
     if not reference:
         report.note("no reference: the table set is only checked for shape")
+        tree_tables, _, _ = allocate(tree_entries)
+        check_acl164_tables(report, tree_tables)
         return finish(report)
 
     print("the table set")
@@ -288,6 +346,8 @@ def main():
         report.require(got["base"] == published,
                        "table 0x%02x (%s) is at %s, the board measured %s"
                        % (sid, what, got["base"], published))
+
+    check_acl164_tables(report, tree_tables, ref_tables)
 
     print("no table base is written down as a constant")
     constants = re.findall(r"#\s*define\s+(ZX279133_\w*ERAM_BASE_BLOCK)\b",

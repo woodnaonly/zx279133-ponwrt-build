@@ -147,6 +147,50 @@ def main() -> int:
         check("the board measured" in out,
               "the gate names the measured base", out[-400:])
 
+        print("ACL #164 dependency tables are missing (even if tree and reference drop them together)")
+        acl164_removals = (
+            ("0x6f", "{ 0x6f, 1, 0x3, 0x400 },"),
+            ("0x70", "{ 0x70, 1, 0x3, 0x200 },"),
+            ("0x71", "{ 0x71, 1, 0x3, 0x200 },"),
+            ("0x72", "{ 0x72, 1, 0x3, 0x200 },"),
+            ("0x30", "{ 0x30, 4, 0x200, 0x20000000 },"),
+            ("0x31", "{ 0x31, 4, 0xc18, 0x60000000 },"),
+            ("0x32", "{ 0x32, 3, 0x8, 0x64 },"),
+            ("0xa4", "{ 0xa4, 3, 0x0, 0x3d },"),
+        )
+        for sid_hex, snippet in acl164_removals:
+            mutated = original.replace(snippet, "")
+            check(mutated != original, "found %s entry in reference" % sid_hex)
+            put(mutated, mutated)
+            result = run_gate(tree, repo)
+            out = result.stdout + result.stderr
+            check(result.returncode != 0,
+                  "the gate fails when ACL #164 table %s is removed" % sid_hex)
+            check("[FAIL] the table set has %s (ACL #164" % sid_hex in out,
+                  "the gate names missing ACL #164 table %s" % sid_hex,
+                  out[-400:])
+
+        print("ACL #164 Multi-Hash table 0xa4 is declared with wrong type")
+        wrong_type = original.replace("{ 0xa4, 3, 0x0, 0x3d },", "{ 0xa4, 1, 0x0, 0x3d },")
+        put(wrong_type, wrong_type)
+        result = run_gate(tree, repo)
+        out = result.stdout + result.stderr
+        check(result.returncode != 0,
+              "the gate fails when ACL #164 table 0xa4 has wrong type")
+        check("[FAIL] table 0xa4 (ACL #164 Multi-Hash #164) is type 1, expected 3" in out,
+              "the gate names wrong type for ACL #164 table 0xa4", out[-400:])
+
+        print("ACL #164 STAT table 0x30 is declared with wrong type")
+        wrong_stat = original.replace("{ 0x30, 4, 0x200, 0x20000000 },",
+                                      "{ 0x30, 3, 0x200, 0x20000000 },")
+        put(wrong_stat, wrong_stat)
+        result = run_gate(tree, repo)
+        out = result.stdout + result.stderr
+        check(result.returncode != 0,
+              "the gate fails when ACL #164 table 0x30 has wrong type")
+        check("[FAIL] table 0x30 (ACL #164 STAT #48) is type 3, expected 4" in out,
+              "the gate names wrong type for ACL #164 table 0x30", out[-400:])
+
     print("%d checks, %d failed" % (checks, len(failures)))
     return 1 if failures else 0
 

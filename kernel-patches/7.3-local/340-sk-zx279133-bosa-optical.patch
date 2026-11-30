@@ -221,7 +221,7 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +	bool rx_los;
 +};
 +
-+#if IS_ENABLED(CONFIG_ZX279133_BOSA)
++#if IS_REACHABLE(CONFIG_ZX279133_BOSA)
 +u32 zx279133_bosa_get_caps(void);
 +int zx279133_bosa_get_diag(struct zx279133_bosa_diag *out);
 +#else

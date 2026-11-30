@@ -1,0 +1,208 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Lightweight ZX279133 NPU / flow-offload / RX-hash status diagnostic CLI.
+
+DEBUGFS=${SK_DEBUGFS:-/sys/kernel/debug}
+PROCDIR=${SK_PROC:-/proc}
+SYSDIR=${SK_SYS:-/sys}
+UCI=${SK_UCI:-uci}
+VERBOSE=0
+
+usage() {
+	cat <<'EOF'
+Usage: sk-npu-status [-v|--verbose] [-h|--help]
+
+Display a concise runtime summary of ZX279133 NPU offloading and RX-hash:
+  - UCI firewall.@defaults[0] flow_offloading / flow_offloading_hw
+  - nftables flowtables (nft list flowtables)
+  - /sys/kernel/debug/zx279133-acl164 (ACL #164 rules, MAC #50, ERAM, STAT #49)
+  - /sys/kernel/debug/zx279133-9132 and zx279133-flows-*
+  - /proc/interrupts dual-core RX-hash distribution & ethtool -S eth0 key stats
+EOF
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-v|--verbose)
+		VERBOSE=1
+		shift
+		;;
+	-h|--help)
+		usage
+		exit 0
+		;;
+	*)
+		echo "sk-npu-status: unknown option '$1'" >&2
+		usage >&2
+		exit 2
+		;;
+	esac
+done
+
+section() {
+	printf '\n=== %s ===\n' "$1"
+}
+
+printf 'SK-D840N ZX279133 NPU Status\n'
+
+# 1. UCI firewall flow_offloading settings
+section "UCI Firewall Flow Offloading"
+if command -v "$UCI" >/dev/null 2>&1; then
+	fo=$("$UCI" -q get firewall.@defaults[0].flow_offloading 2>/dev/null)
+	fo_hw=$("$UCI" -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null)
+	printf 'flow_offloading    : %s\n' "${fo:-unset}"
+	printf 'flow_offloading_hw : %s\n' "${fo_hw:-unset}"
+else
+	printf 'uci: unavailable\n'
+fi
+
+# 2. nftables flowtables
+section "nftables Flowtables"
+if command -v nft >/dev/null 2>&1; then
+	ft=$(nft list flowtables 2>/dev/null)
+	if [ -n "$ft" ]; then
+		printf '%s\n' "$ft"
+	else
+		printf '(none)\n'
+	fi
+else
+	printf 'nft: unavailable\n'
+fi
+
+# 3. ACL #164 hardware offload state
+section "NPU ACL #164 ($DEBUGFS/zx279133-acl164)"
+acl_file="$DEBUGFS/zx279133-acl164"
+if [ -r "$acl_file" ]; then
+	acl_raw=$(cat "$acl_file" 2>/dev/null)
+	if [ -z "$acl_raw" ]; then
+		printf '(empty or busy)\n'
+	else
+		printf '%s\n' "$acl_raw" | awk -v verbose="$VERBOSE" '
+			/^onu_active:/ { print "state   : " $0; next }
+			/^eram_base:/  { print "eram    : " $0; next }
+			/^usage:/      { print "usage   : " $0; next }
+			/^\[mac50\]/   { sec = "mac50"; next }
+			/^\[acl164_rules\]/ { sec = "rules"; next }
+			/^\[last\]/    { sec = "last"; next }
+			sec == "mac50" && /^[[:space:]]*mac=/ {
+				mac50++
+				mac_lines[mac50] = $0
+				next
+			}
+			sec == "rules" && /^[[:space:]]*id=/ {
+				rules++
+				rule_lines[rules] = $0
+				if (match($0, /pkts=[0-9]+/)) {
+					total_pkts += substr($0, RSTART + 5, RLENGTH - 5) + 0
+				}
+				if (match($0, /bytes=[0-9]+/)) {
+					total_bytes += substr($0, RSTART + 6, RLENGTH - 6) + 0
+				}
+				next
+			}
+			sec == "last" && NF > 0 {
+				last_msg = last_msg (last_msg ? " | " : "") $0
+			}
+			END {
+				printf "summary : mac50=%d rules=%d stat49_pkts=%.0f stat49_bytes=%.0f\n",
+					mac50 + 0, rules + 0, total_pkts + 0, total_bytes + 0
+				if (last_msg != "")
+					print "last    : " last_msg
+				limit = verbose ? rules : (rules > 16 ? 16 : rules)
+				if (mac50 > 0) {
+					print "[mac50]"
+					mlim = verbose ? mac50 : (mac50 > 8 ? 8 : mac50)
+					for (i = 1; i <= mlim; i++) print mac_lines[i]
+					if (mac50 > mlim) printf "  ... (%d more; use -v for full list)\n", mac50 - mlim
+				}
+				if (rules > 0) {
+					print "[acl164_rules]"
+					for (i = 1; i <= limit; i++) print rule_lines[i]
+					if (rules > limit) printf "  ... (%d more; use -v for full list)\n", rules - limit
+				}
+			}
+		'
+	fi
+else
+	printf 'unavailable (debugfs not mounted or ACL164 not loaded)\n'
+fi
+
+# 4. 9132 switch console & native flow offload tables
+section "9132 Switch & Native Flows ($DEBUGFS/zx279133-9132, zx279133-flows-*)"
+sw_file="$DEBUGFS/zx279133-9132"
+if [ -r "$sw_file" ]; then
+	printf '[zx279133-9132]\n'
+	if [ "$VERBOSE" = "1" ]; then
+		cat "$sw_file" 2>/dev/null
+	else
+		head -n 24 "$sw_file" 2>/dev/null
+	fi
+else
+	printf '[zx279133-9132]: unavailable\n'
+fi
+
+found_flows=0
+for ff in "$DEBUGFS"/zx279133-flows-*; do
+	[ -r "$ff" ] || continue
+	found_flows=1
+	printf '[%s]\n' "${ff##*/}"
+	if [ "$VERBOSE" = "1" ]; then
+		cat "$ff" 2>/dev/null
+	else
+		head -n 24 "$ff" 2>/dev/null
+	fi
+done
+[ "$found_flows" = "0" ] && printf '[zx279133-flows-*]: unavailable\n'
+
+if [ -r "$SYSDIR/class/net/eth0/device/wan_ports" ]; then
+	wp=$(tr '\n' ' ' <"$SYSDIR/class/net/eth0/device/wan_ports" 2>/dev/null)
+	printf 'nppt_wan_ports : %s\n' "${wp:-none}"
+fi
+if [ -r "$SYSDIR/module/zx279133_switch/parameters/wan_type" ]; then
+	wt=$(cat "$SYSDIR/module/zx279133_switch/parameters/wan_type" 2>/dev/null)
+	printf 'switch_wan_type: %s\n' "${wt:-unknown}"
+fi
+
+# 5. Dual-core RX-hash IRQ distribution & ethtool -S eth0 key stats
+section "Dual-Core RX-Hash Interrupts ($PROCDIR/interrupts)"
+if [ -r "$PROCDIR/interrupts" ]; then
+	awk '
+		NR == 1 { print; next }
+		/zx279133-idm-local|19000000\.ethernet|zx279133-eth|local-test/ {
+			print
+			matched = 1
+		}
+		END {
+			if (!matched) print "(no zx279133 RX/local-test interrupts found)"
+		}
+	' "$PROCDIR/interrupts" 2>/dev/null
+else
+	printf 'unavailable\n'
+fi
+
+section "ethtool -S eth0 Key NPU/CSUM/RX-Hash Counters"
+if command -v ethtool >/dev/null 2>&1; then
+	eth_stats=$(ethtool -S eth0 2>/dev/null)
+	if [ -n "$eth_stats" ]; then
+		if [ "$VERBOSE" = "1" ]; then
+			printf '%s\n' "$eth_stats"
+		else
+			printf '%s\n' "$eth_stats" | awk '
+				/^[[:space:]]*(rx_hash_active|rx_hash_loads|rx_hw_hash_packets|rx_hw_csum_packets|tx_hw_csum_packets|tx_sw_csum_packets|rx_irq_count|idm_local_irq_count|rx_hw_queue_[0-9]+_descs|rx_napi_[01]_(polls|cpu0|cpu1|overlaps|foreign_pages|lan_descs|wan_descs)|rx_errors|rx_dropped|tx_errors|tx_dropped|nppt_xmac_err):/ {
+					print
+					matched = 1
+				}
+				END {
+					if (!matched) print "(no matching eth0 counters)"
+				}
+			'
+		fi
+	else
+		printf 'ethtool -S eth0: unavailable\n'
+	fi
+else
+	printf 'ethtool: unavailable\n'
+fi
+
+exit 0

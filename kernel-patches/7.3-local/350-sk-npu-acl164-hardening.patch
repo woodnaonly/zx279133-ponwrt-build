@@ -1,0 +1,2321 @@
+diff --git a/drivers/net/ethernet/zte/zx279133-acl164.c b/drivers/net/ethernet/zte/zx279133-acl164.c
+index 90d0257..4b0ba95 100644
+--- a/drivers/net/ethernet/zte/zx279133-acl164.c
++++ b/drivers/net/ethernet/zte/zx279133-acl164.c
+@@ -13,10 +13,13 @@
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/list.h>
++#include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/rcupdate.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
++#include <linux/spinlock.h>
+ #include <linux/string.h>
+ #include <linux/uaccess.h>
+ #include <linux/unaligned.h>
+@@ -90,11 +93,54 @@ struct zx279133_acl164_rule {
+ 	u16 stat_idx;
+ };
+ 
++struct zx279133_acl164_src_key {
++	bool ipv6;
++	bool snat_ip;
++	bool rewrite_smac;
++	u8 smac[ETH_ALEN];
++	__be32 new_sip4;
++	struct in6_addr new_sip6;
++};
++
++struct zx279133_acl164_src_slot {
++	struct zx279133_acl164_src_key key;
++	u32 refcount;
++};
++
++struct zx279133_acl164_nh_key {
++	bool ipv6;
++	bool dnat_ip;
++	bool rewrite_dmac;
++	u8 dmac[ETH_ALEN];
++	__be32 new_dip4;
++	struct in6_addr new_dip6;
++};
++
++struct zx279133_acl164_nh_slot {
++	struct zx279133_acl164_nh_key key;
++	u32 refcount;
++};
++
++struct zx279133_acl164_v6mac_key {
++	bool rewrite_smac;
++	bool rewrite_dmac;
++	u8 smac[ETH_ALEN];
++	u8 dmac[ETH_ALEN];
++};
++
++struct zx279133_acl164_v6mac_slot {
++	struct zx279133_acl164_v6mac_key key;
++	u32 refcount;
++};
++
+ struct zx279133_acl164_state {
+ 	struct zx279133_eth *eth;
+ 	struct mutex lock;
++	/* Leaf lock protecting mac50_list for atomic switchdev FDB lookups. */
++	spinlock_t mac50_lock;
+ 	bool initialized;
+ 	u32 next_rule_id;
++	u32 mac50_moves;
+ 
+ 	struct list_head mac50_list;
+ 	struct list_head rule_list;
+@@ -111,12 +157,21 @@ struct zx279133_acl164_state {
+ 	DECLARE_BITMAP(stat49_used, ZX279133_ACL164_STAT49_DEPTH);
+ 	DECLARE_BITMAP(age_used, ZX279133_ACL164_AGE_DEPTH);
+ 
++	struct zx279133_acl164_src_slot src_slots[ZX279133_ACL164_SRC_DEPTH];
++	struct zx279133_acl164_nh_slot nh_slots[ZX279133_ACL164_NH_DEPTH];
++	struct zx279133_acl164_v6mac_slot v6mac_slots[ZX279133_ACL164_V6MAC_DEPTH];
++
+ #ifdef CONFIG_DEBUG_FS
+ 	struct dentry *debugfs;
+ 	char last_msg[512];
+ #endif
+ };
+ 
++static int zx279133_acl164_rule_remove_locked(struct zx279133_acl164_state *st,
++					      struct zx279133_acl164_rule *rule,
++					      bool hw_clear,
++					      u64 *packets, u64 *bytes);
++
+ /* ---------- CRC helpers ---------- */
+ 
+ /* Mode-1 IPv6 SPA digest: MSB-first CRC32(addr16 || zeros16), init 0, no xor */
+@@ -182,12 +237,57 @@ bool zx279133_acl164_eth_active(struct zx279133_eth *eth)
+ bool zx279133_acl164_active(struct zte_nppt *np)
+ {
+ 	struct zx279133_eth *eth = np ? zte_nppt_eth(np) : NULL;
++	struct zx279133_acl164_state *st = eth ? READ_ONCE(eth->acl164) : NULL;
+ 
+-	return zx279133_acl164_eth_active(eth) && eth->acl164 &&
+-	       READ_ONCE(eth->acl164->initialized);
++	return zx279133_acl164_eth_active(eth) && st &&
++	       READ_ONCE(st->initialized);
+ }
+ EXPORT_SYMBOL_GPL(zx279133_acl164_active);
+ 
++bool zx279133_acl164_has_mac(struct zx279133_eth *eth, const u8 mac[ETH_ALEN])
++{
++	struct zx279133_acl164_state *st;
++	struct zx279133_acl164_mac50 *entry;
++	unsigned long flags;
++	bool found = false;
++
++	if (!eth || !mac)
++		return false;
++
++	rcu_read_lock();
++	st = READ_ONCE(eth->acl164);
++	if (st && READ_ONCE(st->initialized)) {
++		spin_lock_irqsave(&st->mac50_lock, flags);
++		list_for_each_entry(entry, &st->mac50_list, node) {
++			if (ether_addr_equal(entry->mac, mac)) {
++				found = true;
++				break;
++			}
++		}
++		spin_unlock_irqrestore(&st->mac50_lock, flags);
++	}
++	rcu_read_unlock();
++	return found;
++}
++
++bool zx279133_acl164_has_rules(struct zx279133_eth *eth)
++{
++	struct zx279133_acl164_state *st;
++	bool active;
++
++	if (!eth)
++		return false;
++	st = READ_ONCE(eth->acl164);
++	if (!st)
++		return false;
++
++	mutex_lock(&st->lock);
++	active = st->initialized &&
++		 (!list_empty(&st->rule_list) || !list_empty(&st->mac50_list));
++	mutex_unlock(&st->lock);
++	return active;
++}
++
+ /* ---------- Low-level ZCAM / DDR / ERAM / STAT accessors ---------- */
+ 
+ static int zx279133_acl164_zcam_write(struct zx279133_eth *eth,
+@@ -202,6 +302,7 @@ static int zx279133_acl164_zcam_write(struct zx279133_eth *eth,
+ 	    !words || words > 16 || (words % 4))
+ 		return -EINVAL;
+ 
++	mutex_lock(&eth->np_ind_lock);
+ 	agclk = readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+ 	if (agclk & ZX279133_SE_HASH_AGCLK)
+ 		writel(agclk & ~ZX279133_SE_HASH_AGCLK,
+@@ -224,6 +325,7 @@ static int zx279133_acl164_zcam_write(struct zx279133_eth *eth,
+ 		writel(readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) |
+ 		       ZX279133_SE_HASH_AGCLK,
+ 		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++	mutex_unlock(&eth->np_ind_lock);
+ 
+ 	return ret;
+ }
+@@ -433,6 +535,8 @@ static int zx279133_acl164_mac50_add_locked(struct zx279133_acl164_state *st,
+ {
+ 	u8 hash_input[ZX279133_ACL164_HASH_INPUT_LEN] = {};
+ 	struct zx279133_acl164_mac50 *entry;
++	struct zx279133_acl164_rule *rule, *rnext;
++	unsigned long flags;
+ 	u32 w[4];
+ 	int ret;
+ 
+@@ -443,6 +547,8 @@ static int zx279133_acl164_mac50_add_locked(struct zx279133_acl164_state *st,
+ 		if (!ether_addr_equal(entry->mac, mac))
+ 			continue;
+ 		if (entry->port != port) {
++			u8 old_port = entry->port;
++
+ 			zx279133_acl164_mac50_build(w, mac, port);
+ 			ret = zx279133_acl164_zcam_write(st->eth, entry->zblock,
+ 							 entry->zcell,
+@@ -450,6 +556,26 @@ static int zx279133_acl164_mac50_add_locked(struct zx279133_acl164_state *st,
+ 			if (ret)
+ 				return ret;
+ 			entry->port = port;
++			st->mac50_moves++;
++			dev_info(st->eth->dev,
++				 "ACL164: mac50 %pM moved port %u -> %u; invalidating stale rules\n",
++				 mac, old_port, port);
++			/* Drop stale #164 rules still forwarding to old_port. */
++			list_for_each_entry_safe(rule, rnext, &st->rule_list, node) {
++				if (rule->spec.rewrite_dmac &&
++				    rule->spec.out_port == old_port &&
++				    ether_addr_equal(rule->spec.new_dmac, mac)) {
++					int rm_ret;
++
++					rm_ret = zx279133_acl164_rule_remove_locked(st, rule,
++										    true,
++										    NULL, NULL);
++					if (rm_ret)
++						dev_warn_ratelimited(st->eth->dev,
++								     "ACL164: failed to remove stale rule %u after mac50 %pM move: %d\n",
++								     rule->id, mac, rm_ret);
++				}
++			}
+ 		}
+ 		entry->users++;
+ 		return 0;
+@@ -497,7 +623,9 @@ static int zx279133_acl164_mac50_add_locked(struct zx279133_acl164_state *st,
+ 	ether_addr_copy(entry->mac, mac);
+ 	entry->port = port;
+ 	entry->users = 1;
++	spin_lock_irqsave(&st->mac50_lock, flags);
+ 	list_add_tail(&entry->node, &st->mac50_list);
++	spin_unlock_irqrestore(&st->mac50_lock, flags);
+ 	return 0;
+ }
+ 
+@@ -506,6 +634,7 @@ static int zx279133_acl164_mac50_del_locked(struct zx279133_acl164_state *st,
+ {
+ 	static const u32 zeros[4] = {};
+ 	struct zx279133_acl164_mac50 *entry;
++	unsigned long flags;
+ 	int ret;
+ 
+ 	list_for_each_entry(entry, &st->mac50_list, node) {
+@@ -522,7 +651,9 @@ static int zx279133_acl164_mac50_del_locked(struct zx279133_acl164_state *st,
+ 			return ret;
+ 		zx279133_acl164_zcam_free(st, entry->zblock, entry->zcell,
+ 					  entry->zaddr);
++		spin_lock_irqsave(&st->mac50_lock, flags);
+ 		list_del(&entry->node);
++		spin_unlock_irqrestore(&st->mac50_lock, flags);
+ 		kfree(entry);
+ 		return 0;
+ 	}
+@@ -693,76 +824,301 @@ static void zx279133_acl164_pack_mac(const u8 mac[ETH_ALEN], u32 *h16, u32 *l32)
+ 	       ((u32)mac[4] << 8) | mac[5];
+ }
+ 
+-static int zx279133_acl164_write_aux_eram(struct zx279133_eth *eth,
+-					  const struct zx279133_acl164_rule *rule)
++static bool
++zx279133_acl164_src_key_equal(const struct zx279133_acl164_src_key *a,
++			      const struct zx279133_acl164_src_key *b)
+ {
+-	const struct zx279133_acl164_rule_spec *spec = &rule->spec;
+-	u32 data[4];
++	return a->ipv6 == b->ipv6 &&
++	       a->snat_ip == b->snat_ip &&
++	       a->rewrite_smac == b->rewrite_smac &&
++	       ether_addr_equal(a->smac, b->smac) &&
++	       a->new_sip4 == b->new_sip4 &&
++	       !memcmp(&a->new_sip6, &b->new_sip6, sizeof(a->new_sip6));
++}
++
++static bool
++zx279133_acl164_nh_key_equal(const struct zx279133_acl164_nh_key *a,
++			     const struct zx279133_acl164_nh_key *b)
++{
++	return a->ipv6 == b->ipv6 &&
++	       a->dnat_ip == b->dnat_ip &&
++	       a->rewrite_dmac == b->rewrite_dmac &&
++	       ether_addr_equal(a->dmac, b->dmac) &&
++	       a->new_dip4 == b->new_dip4 &&
++	       !memcmp(&a->new_dip6, &b->new_dip6, sizeof(a->new_dip6));
++}
++
++static bool
++zx279133_acl164_v6mac_key_equal(const struct zx279133_acl164_v6mac_key *a,
++				const struct zx279133_acl164_v6mac_key *b)
++{
++	return a->rewrite_smac == b->rewrite_smac &&
++	       a->rewrite_dmac == b->rewrite_dmac &&
++	       ether_addr_equal(a->smac, b->smac) &&
++	       ether_addr_equal(a->dmac, b->dmac);
++}
++
++static int zx279133_acl164_src_get(struct zx279133_acl164_state *st,
++				   const struct zx279133_acl164_rule_spec *spec,
++				   u16 *out)
++{
++	struct zx279133_acl164_src_key key = {};
++	u32 data[4] = {};
+ 	u32 h16, l32;
++	unsigned long bit;
++	u16 idx;
+ 	int ret;
+ 
+-	if (rule->src_idx) {
+-		memset(data, 0, sizeof(data));
+-		if (spec->ipv6) {
+-			data[3] = be32_to_cpu(spec->new_sip6.s6_addr32[0]);
+-			data[2] = be32_to_cpu(spec->new_sip6.s6_addr32[1]);
+-			data[1] = be32_to_cpu(spec->new_sip6.s6_addr32[2]);
+-			data[0] = be32_to_cpu(spec->new_sip6.s6_addr32[3]);
+-		} else {
+-			if (spec->snat_ip)
+-				data[1] = ntohl(spec->new_sip4);
+-			if (spec->rewrite_smac) {
+-				zx279133_acl164_pack_mac(spec->new_smac, &h16, &l32);
+-				data[2] = l32;
+-				data[3] = h16;
+-			}
+-		}
+-		ret = zx279133_acl164_eram_write128(eth, ZX279133_ACL164_SDT_SRC,
+-						    rule->src_idx, data);
+-		if (ret)
+-			return ret;
++	key.ipv6 = spec->ipv6;
++	key.snat_ip = spec->snat_ip;
++	if (spec->ipv6) {
++		if (spec->snat_ip)
++			key.new_sip6 = spec->new_sip6;
++	} else {
++		if (spec->snat_ip)
++			key.new_sip4 = spec->new_sip4;
++		key.rewrite_smac = spec->rewrite_smac;
++		if (spec->rewrite_smac)
++			ether_addr_copy(key.smac, spec->new_smac);
+ 	}
+ 
+-	if (rule->nh_idx) {
+-		memset(data, 0, sizeof(data));
+-		if (spec->ipv6) {
+-			data[3] = be32_to_cpu(spec->new_dip6.s6_addr32[0]);
+-			data[2] = be32_to_cpu(spec->new_dip6.s6_addr32[1]);
+-			data[1] = be32_to_cpu(spec->new_dip6.s6_addr32[2]);
+-			data[0] = be32_to_cpu(spec->new_dip6.s6_addr32[3]);
+-		} else {
+-			if (spec->dnat_ip)
+-				data[1] = ntohl(spec->new_dip4);
+-			if (spec->rewrite_dmac) {
+-				zx279133_acl164_pack_mac(spec->new_dmac, &h16, &l32);
+-				data[2] = l32;
+-				data[3] = h16;
+-			}
+-		}
+-		ret = zx279133_acl164_eram_write128(eth, ZX279133_ACL164_SDT_NH,
+-						    rule->nh_idx, data);
+-		if (ret)
+-			return ret;
++	bit = 1;
++	for_each_set_bit_from(bit, st->src_used, ZX279133_ACL164_SRC_DEPTH) {
++		if (!st->src_slots[bit].refcount)
++			continue;
++		if (!zx279133_acl164_src_key_equal(&st->src_slots[bit].key, &key))
++			continue;
++		if (st->src_slots[bit].refcount == U32_MAX)
++			return -EOVERFLOW;
++		st->src_slots[bit].refcount++;
++		*out = (u16)bit;
++		return 0;
+ 	}
+ 
+-	if (rule->v6mac_idx) {
+-		memset(data, 0, sizeof(data));
+-		if (spec->rewrite_smac) {
+-			zx279133_acl164_pack_mac(spec->new_smac, &h16, &l32);
+-			data[0] = l32;
+-			data[1] = h16;
++	ret = zx279133_acl164_idx_alloc(st->src_used, ZX279133_ACL164_SRC_DEPTH,
++					&idx);
++	if (ret)
++		return ret;
++
++	if (key.ipv6) {
++		data[3] = be32_to_cpu(key.new_sip6.s6_addr32[0]);
++		data[2] = be32_to_cpu(key.new_sip6.s6_addr32[1]);
++		data[1] = be32_to_cpu(key.new_sip6.s6_addr32[2]);
++		data[0] = be32_to_cpu(key.new_sip6.s6_addr32[3]);
++	} else {
++		if (key.snat_ip)
++			data[1] = ntohl(key.new_sip4);
++		if (key.rewrite_smac) {
++			zx279133_acl164_pack_mac(key.smac, &h16, &l32);
++			data[2] = l32;
++			data[3] = h16;
+ 		}
+-		if (spec->rewrite_dmac) {
+-			zx279133_acl164_pack_mac(spec->new_dmac, &h16, &l32);
++	}
++
++	ret = zx279133_acl164_eram_write128(st->eth, ZX279133_ACL164_SDT_SRC,
++					    idx, data);
++	if (ret) {
++		clear_bit(idx, st->src_used);
++		return ret;
++	}
++
++	st->src_slots[idx].key = key;
++	st->src_slots[idx].refcount = 1;
++	*out = idx;
++	return 0;
++}
++
++static void zx279133_acl164_src_put(struct zx279133_acl164_state *st, u16 idx,
++				    bool clear_hw)
++{
++	static const u32 zeros[4] = {};
++
++	if (!idx || WARN_ON_ONCE(idx >= ZX279133_ACL164_SRC_DEPTH))
++		return;
++	if (WARN_ON_ONCE(!st->src_slots[idx].refcount))
++		return;
++	if (--st->src_slots[idx].refcount)
++		return;
++	if (clear_hw)
++		zx279133_acl164_eram_write128(st->eth, ZX279133_ACL164_SDT_SRC,
++					      idx, zeros);
++	memset(&st->src_slots[idx], 0, sizeof(st->src_slots[idx]));
++	clear_bit(idx, st->src_used);
++}
++
++static int zx279133_acl164_nh_get(struct zx279133_acl164_state *st,
++				  const struct zx279133_acl164_rule_spec *spec,
++				  u16 *out)
++{
++	struct zx279133_acl164_nh_key key = {};
++	u32 data[4] = {};
++	u32 h16, l32;
++	unsigned long bit;
++	u16 idx;
++	int ret;
++
++	key.ipv6 = spec->ipv6;
++	key.dnat_ip = spec->dnat_ip;
++	if (spec->ipv6) {
++		if (spec->dnat_ip)
++			key.new_dip6 = spec->new_dip6;
++	} else {
++		if (spec->dnat_ip)
++			key.new_dip4 = spec->new_dip4;
++		key.rewrite_dmac = spec->rewrite_dmac;
++		if (spec->rewrite_dmac)
++			ether_addr_copy(key.dmac, spec->new_dmac);
++	}
++
++	bit = 1;
++	for_each_set_bit_from(bit, st->nh_used, ZX279133_ACL164_NH_DEPTH) {
++		if (!st->nh_slots[bit].refcount)
++			continue;
++		if (!zx279133_acl164_nh_key_equal(&st->nh_slots[bit].key, &key))
++			continue;
++		if (st->nh_slots[bit].refcount == U32_MAX)
++			return -EOVERFLOW;
++		st->nh_slots[bit].refcount++;
++		*out = (u16)bit;
++		return 0;
++	}
++
++	ret = zx279133_acl164_idx_alloc(st->nh_used, ZX279133_ACL164_NH_DEPTH,
++					&idx);
++	if (ret)
++		return ret;
++
++	if (key.ipv6) {
++		data[3] = be32_to_cpu(key.new_dip6.s6_addr32[0]);
++		data[2] = be32_to_cpu(key.new_dip6.s6_addr32[1]);
++		data[1] = be32_to_cpu(key.new_dip6.s6_addr32[2]);
++		data[0] = be32_to_cpu(key.new_dip6.s6_addr32[3]);
++	} else {
++		if (key.dnat_ip)
++			data[1] = ntohl(key.new_dip4);
++		if (key.rewrite_dmac) {
++			zx279133_acl164_pack_mac(key.dmac, &h16, &l32);
+ 			data[2] = l32;
+ 			data[3] = h16;
+ 		}
+-		ret = zx279133_acl164_eram_write128(eth, ZX279133_ACL164_SDT_V6MAC,
+-						    rule->v6mac_idx, data);
+-		if (ret)
+-			return ret;
+ 	}
+ 
++	ret = zx279133_acl164_eram_write128(st->eth, ZX279133_ACL164_SDT_NH,
++					    idx, data);
++	if (ret) {
++		clear_bit(idx, st->nh_used);
++		return ret;
++	}
++
++	st->nh_slots[idx].key = key;
++	st->nh_slots[idx].refcount = 1;
++	*out = idx;
++	return 0;
++}
++
++static void zx279133_acl164_nh_put(struct zx279133_acl164_state *st, u16 idx,
++				   bool clear_hw)
++{
++	static const u32 zeros[4] = {};
++
++	if (!idx || WARN_ON_ONCE(idx >= ZX279133_ACL164_NH_DEPTH))
++		return;
++	if (WARN_ON_ONCE(!st->nh_slots[idx].refcount))
++		return;
++	if (--st->nh_slots[idx].refcount)
++		return;
++	if (clear_hw)
++		zx279133_acl164_eram_write128(st->eth, ZX279133_ACL164_SDT_NH,
++					      idx, zeros);
++	memset(&st->nh_slots[idx], 0, sizeof(st->nh_slots[idx]));
++	clear_bit(idx, st->nh_used);
++}
++
++static int zx279133_acl164_v6mac_get(struct zx279133_acl164_state *st,
++				     const struct zx279133_acl164_rule_spec *spec,
++				     u16 *out)
++{
++	struct zx279133_acl164_v6mac_key key = {};
++	u32 data[4] = {};
++	u32 h16, l32;
++	unsigned long bit;
++	u16 idx;
++	int ret;
++
++	key.rewrite_smac = spec->rewrite_smac;
++	if (spec->rewrite_smac)
++		ether_addr_copy(key.smac, spec->new_smac);
++	key.rewrite_dmac = spec->rewrite_dmac;
++	if (spec->rewrite_dmac)
++		ether_addr_copy(key.dmac, spec->new_dmac);
++
++	bit = 1;
++	for_each_set_bit_from(bit, st->v6mac_used, ZX279133_ACL164_V6MAC_DEPTH) {
++		if (!st->v6mac_slots[bit].refcount)
++			continue;
++		if (!zx279133_acl164_v6mac_key_equal(&st->v6mac_slots[bit].key, &key))
++			continue;
++		if (st->v6mac_slots[bit].refcount == U32_MAX)
++			return -EOVERFLOW;
++		st->v6mac_slots[bit].refcount++;
++		*out = (u16)bit;
++		return 0;
++	}
++
++	ret = zx279133_acl164_idx_alloc(st->v6mac_used, ZX279133_ACL164_V6MAC_DEPTH,
++					&idx);
++	if (ret)
++		return ret;
++
++	if (key.rewrite_smac) {
++		zx279133_acl164_pack_mac(key.smac, &h16, &l32);
++		data[0] = l32;
++		data[1] = h16;
++	}
++	if (key.rewrite_dmac) {
++		zx279133_acl164_pack_mac(key.dmac, &h16, &l32);
++		data[2] = l32;
++		data[3] = h16;
++	}
++
++	ret = zx279133_acl164_eram_write128(st->eth, ZX279133_ACL164_SDT_V6MAC,
++					    idx, data);
++	if (ret) {
++		clear_bit(idx, st->v6mac_used);
++		return ret;
++	}
++
++	st->v6mac_slots[idx].key = key;
++	st->v6mac_slots[idx].refcount = 1;
++	*out = idx;
++	return 0;
++}
++
++static void zx279133_acl164_v6mac_put(struct zx279133_acl164_state *st, u16 idx,
++				      bool clear_hw)
++{
++	static const u32 zeros[4] = {};
++
++	if (!idx || WARN_ON_ONCE(idx >= ZX279133_ACL164_V6MAC_DEPTH))
++		return;
++	if (WARN_ON_ONCE(!st->v6mac_slots[idx].refcount))
++		return;
++	if (--st->v6mac_slots[idx].refcount)
++		return;
++	if (clear_hw)
++		zx279133_acl164_eram_write128(st->eth, ZX279133_ACL164_SDT_V6MAC,
++					      idx, zeros);
++	memset(&st->v6mac_slots[idx], 0, sizeof(st->v6mac_slots[idx]));
++	clear_bit(idx, st->v6mac_used);
++}
++
++static int zx279133_acl164_write_vlan_stat(struct zx279133_eth *eth,
++					   const struct zx279133_acl164_rule *rule)
++{
++	const struct zx279133_acl164_rule_spec *spec = &rule->spec;
++	u32 data[4];
++	int ret;
++
+ 	if (rule->vlan_idx) {
+ 		data[0] = ((u32)spec->vlan_inner_tpid << 16) | spec->vlan_inner_tci;
+ 		data[1] = ((u32)spec->vlan_outer_tpid << 16) | spec->vlan_outer_tci;
+@@ -799,27 +1155,15 @@ static void zx279133_acl164_release_rule_res(struct zx279133_acl164_state *st,
+ 		rule->vlan_idx = 0;
+ 	}
+ 	if (rule->src_idx) {
+-		if (clear_hw_aux)
+-			zx279133_acl164_eram_write128(st->eth,
+-						      ZX279133_ACL164_SDT_SRC,
+-						      rule->src_idx, zeros);
+-		clear_bit(rule->src_idx, st->src_used);
++		zx279133_acl164_src_put(st, rule->src_idx, clear_hw_aux);
+ 		rule->src_idx = 0;
+ 	}
+ 	if (rule->nh_idx) {
+-		if (clear_hw_aux)
+-			zx279133_acl164_eram_write128(st->eth,
+-						      ZX279133_ACL164_SDT_NH,
+-						      rule->nh_idx, zeros);
+-		clear_bit(rule->nh_idx, st->nh_used);
++		zx279133_acl164_nh_put(st, rule->nh_idx, clear_hw_aux);
+ 		rule->nh_idx = 0;
+ 	}
+ 	if (rule->v6mac_idx) {
+-		if (clear_hw_aux)
+-			zx279133_acl164_eram_write128(st->eth,
+-						      ZX279133_ACL164_SDT_V6MAC,
+-						      rule->v6mac_idx, zeros);
+-		clear_bit(rule->v6mac_idx, st->v6mac_used);
++		zx279133_acl164_v6mac_put(st, rule->v6mac_idx, clear_hw_aux);
+ 		rule->v6mac_idx = 0;
+ 	}
+ 	if (rule->stat_idx) {
+@@ -831,6 +1175,30 @@ static void zx279133_acl164_release_rule_res(struct zx279133_acl164_state *st,
+ 	clear_bit(rule->age_idx, st->age_used);
+ }
+ 
++static u32 zx279133_acl164_alloc_rule_id(struct zx279133_acl164_state *st)
++{
++	struct zx279133_acl164_rule *existing;
++	u32 candidate;
++	bool collision;
++
++	do {
++		if (!st->next_rule_id)
++			st->next_rule_id = 1;
++		candidate = st->next_rule_id++;
++		if (!st->next_rule_id)
++			st->next_rule_id = 1;
++		collision = false;
++		list_for_each_entry(existing, &st->rule_list, node) {
++			if (existing->id == candidate) {
++				collision = true;
++				break;
++			}
++		}
++	} while (collision);
++
++	return candidate;
++}
++
+ static int zx279133_acl164_rule_add_locked(struct zx279133_acl164_state *st,
+ 					   const struct zx279133_acl164_rule_spec *spec,
+ 					   u32 *rule_id)
+@@ -877,24 +1245,19 @@ static int zx279133_acl164_rule_add_locked(struct zx279133_acl164_state *st,
+ 	need_v6mac = spec->ipv6 && (spec->rewrite_smac || spec->rewrite_dmac);
+ 	need_vlan = spec->vlan_action >= ZX279133_ACL164_VLAN_PUSH1;
+ 
++	/* Acquire/dedup ERAM #112/#113/#114 before publishing the #164 hash row. */
+ 	if (need_src) {
+-		ret = zx279133_acl164_idx_alloc(st->src_used,
+-						ZX279133_ACL164_SRC_DEPTH,
+-						&rule->src_idx);
++		ret = zx279133_acl164_src_get(st, spec, &rule->src_idx);
+ 		if (ret)
+ 			goto err_res;
+ 	}
+ 	if (need_nh) {
+-		ret = zx279133_acl164_idx_alloc(st->nh_used,
+-						ZX279133_ACL164_NH_DEPTH,
+-						&rule->nh_idx);
++		ret = zx279133_acl164_nh_get(st, spec, &rule->nh_idx);
+ 		if (ret)
+ 			goto err_res;
+ 	}
+ 	if (need_v6mac) {
+-		ret = zx279133_acl164_idx_alloc(st->v6mac_used,
+-						ZX279133_ACL164_V6MAC_DEPTH,
+-						&rule->v6mac_idx);
++		ret = zx279133_acl164_v6mac_get(st, spec, &rule->v6mac_idx);
+ 		if (ret)
+ 			goto err_res;
+ 	}
+@@ -913,8 +1276,8 @@ static int zx279133_acl164_rule_add_locked(struct zx279133_acl164_state *st,
+ 			goto err_res;
+ 	}
+ 
+-	/* Write auxiliary ERAM/STAT entries before publishing the #164 hash row. */
+-	ret = zx279133_acl164_write_aux_eram(st->eth, rule);
++	/* Write VLAN ERAM / clear STAT #49 before publishing the #164 hash row. */
++	ret = zx279133_acl164_write_vlan_stat(st->eth, rule);
+ 	if (ret)
+ 		goto err_res;
+ 
+@@ -977,9 +1340,7 @@ static int zx279133_acl164_rule_add_locked(struct zx279133_acl164_state *st,
+ 	if (ret)
+ 		goto err_slot;
+ 
+-	rule->id = st->next_rule_id++;
+-	if (!st->next_rule_id)
+-		st->next_rule_id = 1;
++	rule->id = zx279133_acl164_alloc_rule_id(st);
+ 	list_add_tail(&rule->node, &st->rule_list);
+ 	if (rule_id)
+ 		*rule_id = rule->id;
+@@ -1002,7 +1363,8 @@ err_res:
+ 
+ static int zx279133_acl164_rule_remove_locked(struct zx279133_acl164_state *st,
+ 					      struct zx279133_acl164_rule *rule,
+-					      bool hw_clear)
++					      bool hw_clear,
++					      u64 *packets, u64 *bytes)
+ {
+ 	static const u32 zeros[16] = {};
+ 	int ret = 0;
+@@ -1019,6 +1381,22 @@ static int zx279133_acl164_rule_remove_locked(struct zx279133_acl164_state *st,
+ 							 ARRAY_SIZE(zeros));
+ 		if (ret)
+ 			return ret;
++
++		/* Read final STAT #49 after HW rule invalidation and before clear. */
++		if (packets && bytes) {
++			if (rule->stat_idx) {
++				ret = zx279133_acl164_stat49_read(st->eth,
++								  rule->stat_idx,
++								  packets, bytes);
++				if (ret) {
++					*packets = 0;
++					*bytes = 0;
++				}
++			} else {
++				*packets = 0;
++				*bytes = 0;
++			}
++		}
+ 	}
+ 
+ 	if (rule->in_ddr) {
+@@ -1036,13 +1414,15 @@ static int zx279133_acl164_rule_remove_locked(struct zx279133_acl164_state *st,
+ }
+ 
+ static int zx279133_acl164_rule_del_locked(struct zx279133_acl164_state *st,
+-					   u32 rule_id)
++					   u32 rule_id,
++					   u64 *packets, u64 *bytes)
+ {
+ 	struct zx279133_acl164_rule *rule;
+ 
+ 	list_for_each_entry(rule, &st->rule_list, node) {
+ 		if (rule->id == rule_id)
+-			return zx279133_acl164_rule_remove_locked(st, rule, true);
++			return zx279133_acl164_rule_remove_locked(st, rule, true,
++								  packets, bytes);
+ 	}
+ 	return -ENOENT;
+ }
+@@ -1053,10 +1433,12 @@ static int zx279133_acl164_flush_locked(struct zx279133_acl164_state *st,
+ 	static const u32 zeros4[4] = {};
+ 	struct zx279133_acl164_rule *rule, *rnext;
+ 	struct zx279133_acl164_mac50 *mac, *mnext;
++	unsigned long flags;
+ 	int ret = 0, r;
+ 
+ 	list_for_each_entry_safe(rule, rnext, &st->rule_list, node) {
+-		r = zx279133_acl164_rule_remove_locked(st, rule, hw_clear);
++		r = zx279133_acl164_rule_remove_locked(st, rule, hw_clear,
++						       NULL, NULL);
+ 		if (r && !ret)
+ 			ret = r;
+ 	}
+@@ -1065,12 +1447,18 @@ static int zx279133_acl164_flush_locked(struct zx279133_acl164_state *st,
+ 			r = zx279133_acl164_zcam_write(st->eth, mac->zblock,
+ 						       mac->zcell, mac->zaddr,
+ 						       zeros4, 4);
+-			if (r && !ret)
+-				ret = r;
++			if (r) {
++				if (!ret)
++					ret = r;
++				/* Keep slot quarantined if hardware clear failed. */
++				continue;
++			}
+ 		}
+ 		zx279133_acl164_zcam_free(st, mac->zblock, mac->zcell,
+ 					  mac->zaddr);
++		spin_lock_irqsave(&st->mac50_lock, flags);
+ 		list_del(&mac->node);
++		spin_unlock_irqrestore(&st->mac50_lock, flags);
+ 		kfree(mac);
+ 	}
+ 	return ret;
+@@ -1098,7 +1486,8 @@ int zx279133_acl164_rule_add(struct zte_nppt *np,
+ }
+ EXPORT_SYMBOL_GPL(zx279133_acl164_rule_add);
+ 
+-int zx279133_acl164_rule_del(struct zte_nppt *np, u32 rule_id)
++int zx279133_acl164_rule_del_stats(struct zte_nppt *np, u32 rule_id,
++				   u64 *packets, u64 *bytes)
+ {
+ 	struct zx279133_eth *eth = np ? zte_nppt_eth(np) : NULL;
+ 	struct zx279133_acl164_state *st;
+@@ -1112,10 +1501,16 @@ int zx279133_acl164_rule_del(struct zte_nppt *np, u32 rule_id)
+ 		mutex_unlock(&st->lock);
+ 		return -ENETDOWN;
+ 	}
+-	ret = zx279133_acl164_rule_del_locked(st, rule_id);
++	ret = zx279133_acl164_rule_del_locked(st, rule_id, packets, bytes);
+ 	mutex_unlock(&st->lock);
+ 	return ret;
+ }
++EXPORT_SYMBOL_GPL(zx279133_acl164_rule_del_stats);
++
++int zx279133_acl164_rule_del(struct zte_nppt *np, u32 rule_id)
++{
++	return zx279133_acl164_rule_del_stats(np, rule_id, NULL, NULL);
++}
+ EXPORT_SYMBOL_GPL(zx279133_acl164_rule_del);
+ 
+ int zx279133_acl164_rule_stats(struct zte_nppt *np, u32 rule_id,
+@@ -1186,23 +1581,24 @@ zx279133_acl164_ensure_state(struct zx279133_eth *eth)
+ 	if (eth->acl164)
+ 		return eth->acl164;
+ 
+-	st = kzalloc(sizeof(*st), GFP_KERNEL);
++	st = kvzalloc(sizeof(*st), GFP_KERNEL);
+ 	if (!st)
+ 		return NULL;
+ 
+ 	st->ddr_used = bitmap_zalloc(ZX279133_ACL164_DDR_BUCKETS, GFP_KERNEL);
+ 	if (!st->ddr_used) {
+-		kfree(st);
++		kvfree(st);
+ 		return NULL;
+ 	}
+ 
+ 	st->eth = eth;
+ 	st->next_rule_id = 1;
+ 	mutex_init(&st->lock);
++	spin_lock_init(&st->mac50_lock);
+ 	INIT_LIST_HEAD(&st->mac50_list);
+ 	INIT_LIST_HEAD(&st->rule_list);
+ 
+-	eth->acl164 = st;
++	WRITE_ONCE(eth->acl164, st);
+ 	if (devm_add_action_or_reset(eth->dev, zx279133_acl164_devm_release, eth))
+ 		return NULL;
+ 
+@@ -1265,6 +1661,24 @@ static int zx279133_acl164_program_parser(struct zx279133_eth *eth)
+ 					    &idx_v6, 1);
+ }
+ 
++static void zx279133_acl164_clear_shadows_locked(struct zx279133_acl164_state *st)
++{
++	bitmap_zero(st->zcam_used, ZX279133_ACL164_ZCAM_SLOTS);
++	bitmap_zero(st->ddr_used, ZX279133_ACL164_DDR_BUCKETS);
++	bitmap_zero(st->vlan_used, ZX279133_ACL164_VLAN_DEPTH);
++	bitmap_zero(st->src_used, ZX279133_ACL164_SRC_DEPTH);
++	bitmap_zero(st->nh_used, ZX279133_ACL164_NH_DEPTH);
++	bitmap_zero(st->v6mac_used, ZX279133_ACL164_V6MAC_DEPTH);
++	bitmap_zero(st->stat49_used, ZX279133_ACL164_STAT49_DEPTH);
++	bitmap_zero(st->age_used, ZX279133_ACL164_AGE_DEPTH);
++	memset(st->src_slots, 0, sizeof(st->src_slots));
++	memset(st->nh_slots, 0, sizeof(st->nh_slots));
++	memset(st->v6mac_slots, 0, sizeof(st->v6mac_slots));
++	st->acl164_zcam_count = 0;
++	st->acl164_ddr_count = 0;
++	st->mac50_moves = 0;
++}
++
+ int zx279133_acl164_init(struct zx279133_eth *eth)
+ {
+ 	struct zx279133_acl164_state *st;
+@@ -1278,22 +1692,25 @@ int zx279133_acl164_init(struct zx279133_eth *eth)
+ 		return -ENOMEM;
+ 
+ 	mutex_lock(&st->lock);
+-	/* Hardware was just initialized; drop any prior software shadows. */
+-	zx279133_acl164_flush_locked(st, false);
+-	bitmap_zero(st->zcam_used, ZX279133_ACL164_ZCAM_SLOTS);
+-	bitmap_zero(st->ddr_used, ZX279133_ACL164_DDR_BUCKETS);
+-	bitmap_zero(st->vlan_used, ZX279133_ACL164_VLAN_DEPTH);
+-	bitmap_zero(st->src_used, ZX279133_ACL164_SRC_DEPTH);
+-	bitmap_zero(st->nh_used, ZX279133_ACL164_NH_DEPTH);
+-	bitmap_zero(st->v6mac_used, ZX279133_ACL164_V6MAC_DEPTH);
+-	bitmap_zero(st->stat49_used, ZX279133_ACL164_STAT49_DEPTH);
+-	bitmap_zero(st->age_used, ZX279133_ACL164_AGE_DEPTH);
+-	st->acl164_zcam_count = 0;
+-	st->acl164_ddr_count = 0;
++	if (st->initialized) {
++		/* Re-entry while active: clear live hardware tables first. */
++		ret = zx279133_acl164_flush_locked(st, true);
++		if (ret) {
++			mutex_unlock(&st->lock);
++			dev_err(eth->dev,
++				"ACL164: failed to clear live hardware on re-init: %d\n",
++				ret);
++			return ret;
++		}
++	} else {
++		/* Hardware was freshly initialized; drop any prior shadows. */
++		zx279133_acl164_flush_locked(st, false);
++	}
++	zx279133_acl164_clear_shadows_locked(st);
+ 
+ 	ret = zx279133_acl164_program_parser(eth);
+ 	if (!ret)
+-		st->initialized = true;
++		WRITE_ONCE(st->initialized, true);
+ 	mutex_unlock(&st->lock);
+ 
+ 	if (ret) {
+@@ -1313,6 +1730,23 @@ int zx279133_acl164_init(struct zx279133_eth *eth)
+ 	return 0;
+ }
+ 
++void zx279133_acl164_restore_reset(struct zx279133_eth *eth)
++{
++	struct zx279133_acl164_state *st = eth ? READ_ONCE(eth->acl164) : NULL;
++
++	if (!st)
++		return;
++
++	mutex_lock(&st->lock);
++	if (eth->hardware_prepared)
++		zx279133_acl164_flush_locked(st, true);
++	/* Ensure all software shadows are released before NP reset completes. */
++	zx279133_acl164_flush_locked(st, false);
++	zx279133_acl164_clear_shadows_locked(st);
++	WRITE_ONCE(st->initialized, false);
++	mutex_unlock(&st->lock);
++}
++
+ void zx279133_acl164_deinit(struct zx279133_eth *eth)
+ {
+ 	struct zx279133_acl164_state *st = eth ? eth->acl164 : NULL;
+@@ -1323,14 +1757,17 @@ void zx279133_acl164_deinit(struct zx279133_eth *eth)
+ 	debugfs_remove(st->debugfs);
+ 	st->debugfs = NULL;
+ #endif
++	WRITE_ONCE(eth->acl164, NULL);
++	synchronize_rcu();
++
+ 	mutex_lock(&st->lock);
+ 	zx279133_acl164_flush_locked(st, false);
+-	st->initialized = false;
++	zx279133_acl164_clear_shadows_locked(st);
++	WRITE_ONCE(st->initialized, false);
+ 	mutex_unlock(&st->lock);
+ 
+ 	bitmap_free(st->ddr_used);
+-	eth->acl164 = NULL;
+-	kfree(st);
++	kvfree(st);
+ }
+ 
+ /* ---------- debugfs /sys/kernel/debug/zx279133-acl164 ---------- */
+@@ -1346,6 +1783,16 @@ static int zx279133_acl164_parse_ipv4(const char *s, __be32 *out)
+ 	return 0;
+ }
+ 
++static int zx279133_acl164_parse_ipv6(const char *s, struct in6_addr *out)
++{
++	u8 addr[16];
++
++	if (!in6_pton(s, -1, addr, -1, NULL))
++		return -EINVAL;
++	memcpy(out->s6_addr, addr, 16);
++	return 0;
++}
++
+ static int zx279133_acl164_parse_proto(const char *s, u8 *out)
+ {
+ 	if (!strcasecmp(s, "udp")) {
+@@ -1393,9 +1840,14 @@ static int zx279133_acl164_show(struct seq_file *s, void *unused)
+ 		   zx279133_eram_base_of(ZX279133_ACL164_SDT_V6MAC),
+ 		   ZX279133_ACL164_STAT48_BASE,
+ 		   ZX279133_ACL164_STAT49_BASE);
+-	seq_printf(s, "usage: zcam=%u acl164_zcam=%u acl164_ddr=%u\n",
++	seq_printf(s, "usage: zcam=%u acl164_zcam=%u acl164_ddr=%u eram=#111:%u #112:%u #113:%u #114:%u mac50_moves=%u\n",
+ 		   bitmap_weight(st->zcam_used, ZX279133_ACL164_ZCAM_SLOTS),
+-		   st->acl164_zcam_count, st->acl164_ddr_count);
++		   st->acl164_zcam_count, st->acl164_ddr_count,
++		   bitmap_weight(st->vlan_used, ZX279133_ACL164_VLAN_DEPTH),
++		   bitmap_weight(st->src_used, ZX279133_ACL164_SRC_DEPTH),
++		   bitmap_weight(st->nh_used, ZX279133_ACL164_NH_DEPTH),
++		   bitmap_weight(st->v6mac_used, ZX279133_ACL164_V6MAC_DEPTH),
++		   st->mac50_moves);
+ 
+ 	seq_puts(s, "\n[mac50]\n");
+ 	list_for_each_entry(mac, &st->mac50_list, node) {
+@@ -1487,7 +1939,7 @@ static ssize_t zx279133_acl164_write(struct file *file,
+ {
+ 	struct zx279133_eth *eth = file_inode(file)->i_private;
+ 	struct zx279133_acl164_state *st = eth->acl164;
+-	char buf[384], *p, *tok[16];
++	char buf[512], *p, *tok[16];
+ 	int ntok = 0;
+ 	int ret = 0;
+ 
+@@ -1628,6 +2080,95 @@ static ssize_t zx279133_acl164_write(struct file *file,
+ 				}
+ 			}
+ 		}
++	} else if (!strcmp(tok[0], "add6")) {
++		struct zx279133_acl164_rule_spec spec = {};
++		struct zx279133_acl164_rule *rule;
++		u16 sport, dport, nsport, ndport;
++		u32 rule_id = 0;
++
++		/*
++		 * add6 <sip6> <dip6> <proto:udp|tcp> <sport> <dport> <out_port>
++		 *      <set_sip6> <set_dip6> <set_smac> <set_dmac> <set_sport> <set_dport>
++		 */
++		if (!st->initialized) {
++			ret = -EOPNOTSUPP;
++		} else if (ntok != 13) {
++			ret = -EINVAL;
++		} else {
++			spec.ipv6 = true;
++			spec.use_stat = true;
++			spec.pri = 1;
++			ret = zx279133_acl164_parse_ipv6(tok[1], &spec.sip6);
++			if (!ret)
++				ret = zx279133_acl164_parse_ipv6(tok[2], &spec.dip6);
++			if (!ret)
++				ret = zx279133_acl164_parse_proto(tok[3], &spec.ip_proto);
++			if (!ret)
++				ret = kstrtou16(tok[4], 0, &sport);
++			if (!ret)
++				ret = kstrtou16(tok[5], 0, &dport);
++			if (!ret)
++				ret = kstrtou8(tok[6], 0, &spec.out_port);
++			if (!ret) {
++				spec.sport = htons(sport);
++				spec.dport = htons(dport);
++			}
++			if (!ret && strcmp(tok[7], "-")) {
++				ret = zx279133_acl164_parse_ipv6(tok[7], &spec.new_sip6);
++				spec.snat_ip = !ret;
++			}
++			if (!ret && strcmp(tok[8], "-")) {
++				ret = zx279133_acl164_parse_ipv6(tok[8], &spec.new_dip6);
++				spec.dnat_ip = !ret;
++			}
++			if (!ret && strcmp(tok[9], "-")) {
++				if (!mac_pton(tok[9], spec.new_smac))
++					ret = -EINVAL;
++				else
++					spec.rewrite_smac = true;
++			}
++			if (!ret && strcmp(tok[10], "-")) {
++				if (!mac_pton(tok[10], spec.new_dmac))
++					ret = -EINVAL;
++				else
++					spec.rewrite_dmac = true;
++			}
++			if (!ret && strcmp(tok[11], "-")) {
++				ret = kstrtou16(tok[11], 0, &nsport);
++				if (!ret) {
++					spec.new_sport = htons(nsport);
++					spec.snat_port = true;
++				}
++			}
++			if (!ret && strcmp(tok[12], "-")) {
++				ret = kstrtou16(tok[12], 0, &ndport);
++				if (!ret) {
++					spec.new_dport = htons(ndport);
++					spec.dnat_port = true;
++				}
++			}
++			if (!ret)
++				ret = zx279133_acl164_rule_add_locked(st, &spec,
++								      &rule_id);
++			if (!ret) {
++				list_for_each_entry(rule, &st->rule_list, node) {
++					if (rule->id != rule_id)
++						continue;
++					scnprintf(st->last_msg, sizeof(st->last_msg),
++						  "add6 ok id=%u #112=%u #113=%u #114=%u #49=%u age=%u %s=%u/%u/%u",
++						  rule->id, rule->src_idx,
++						  rule->nh_idx, rule->v6mac_idx,
++						  rule->stat_idx, rule->age_idx,
++						  rule->in_ddr ? "ddr" : "zcam",
++						  rule->in_ddr ? rule->ddr_bucket : rule->zblock,
++						  rule->in_ddr ? 0U : rule->zcell,
++						  rule->in_ddr ? 0U : rule->zaddr);
++					dev_info(eth->dev, "ACL164: %s\n",
++						 st->last_msg);
++					break;
++				}
++			}
++		}
+ 	} else if (!strcmp(tok[0], "del") && ntok == 2) {
+ 		u32 rule_id;
+ 
+@@ -1636,7 +2177,8 @@ static ssize_t zx279133_acl164_write(struct file *file,
+ 		else if (kstrtou32(tok[1], 0, &rule_id))
+ 			ret = -EINVAL;
+ 		else
+-			ret = zx279133_acl164_rule_del_locked(st, rule_id);
++			ret = zx279133_acl164_rule_del_locked(st, rule_id,
++							      NULL, NULL);
+ 		if (!ret)
+ 			scnprintf(st->last_msg, sizeof(st->last_msg),
+ 				  "del id=%u ok", rule_id);
+diff --git a/drivers/net/ethernet/zte/zx279133-acl164.h b/drivers/net/ethernet/zte/zx279133-acl164.h
+index b5bbfbf..64c4aa7 100644
+--- a/drivers/net/ethernet/zte/zx279133-acl164.h
++++ b/drivers/net/ethernet/zte/zx279133-acl164.h
+@@ -108,8 +108,11 @@ struct zx279133_acl164_rule_spec {
+ /* Internal npu lifecycle helpers */
+ int zx279133_acl164_init(struct zx279133_eth *eth);
+ void zx279133_acl164_deinit(struct zx279133_eth *eth);
++void zx279133_acl164_restore_reset(struct zx279133_eth *eth);
+ int zx279133_acl164_debugfs_init(struct zx279133_eth *eth);
+ bool zx279133_acl164_eth_active(struct zx279133_eth *eth);
++bool zx279133_acl164_has_mac(struct zx279133_eth *eth, const u8 mac[ETH_ALEN]);
++bool zx279133_acl164_has_rules(struct zx279133_eth *eth);
+ 
+ int zx279133_acl164_mac50_add(struct zx279133_eth *eth,
+ 			      const u8 mac[ETH_ALEN], u8 port);
+@@ -133,6 +136,8 @@ int zx279133_acl164_rule_add(struct zte_nppt *np,
+ 			     const struct zx279133_acl164_rule_spec *spec,
+ 			     u32 *rule_id);
+ int zx279133_acl164_rule_del(struct zte_nppt *np, u32 rule_id);
++int zx279133_acl164_rule_del_stats(struct zte_nppt *np, u32 rule_id,
++				   u64 *packets, u64 *bytes);
+ int zx279133_acl164_rule_stats(struct zte_nppt *np, u32 rule_id,
+ 			       u64 *packets, u64 *bytes);
+ int zx279133_acl164_flush(struct zte_nppt *np);
+diff --git a/drivers/net/ethernet/zte/zx279133-host.c b/drivers/net/ethernet/zte/zx279133-host.c
+index 3e2ed78..cb122c6 100644
+--- a/drivers/net/ethernet/zte/zx279133-host.c
++++ b/drivers/net/ethernet/zte/zx279133-host.c
+@@ -24,7 +24,7 @@
+ #define ZX279133_HOST_SELECTOR	0x00
+ #define ZX279133_HOST_FLAGS	0xa0000000
+ #define ZX279133_HOST_PORT_MIN	59
+-#define ZX279133_HOST_PORT_MAX	62
++#define ZX279133_HOST_PORT_MAX	63
+ 
+ struct zte_nppt_host {
+ 	struct list_head node;
+@@ -382,6 +382,12 @@ static int zx279133_hosts_fdb_event(struct notifier_block *nb,
+ 			break;
+ 		}
+ 	spin_unlock_bh(&manager->event_lock);
++	if (!affected) {
++		struct zx279133_eth *eth = zte_nppt_eth(manager->np);
++
++		if (eth && zx279133_acl164_has_mac(eth, info->addr))
++			affected = true;
++	}
+ 	if (affected)
+ 		zx279133_hosts_queue_sync(manager);
+ 	/* Observe topology only; never claim full FDB offload or reflect events. */
+diff --git a/drivers/net/ethernet/zte/zx279133-native.c b/drivers/net/ethernet/zte/zx279133-native.c
+index a9285dd..95bc4fe 100644
+--- a/drivers/net/ethernet/zte/zx279133-native.c
++++ b/drivers/net/ethernet/zte/zx279133-native.c
+@@ -389,6 +389,8 @@ int zx279133_native_ssch_global_set(struct zx279133_eth *eth,
+ {
+ 	u32 value;
+ 
++	if (zx279133_is_board_onu_mcode(eth))
++		return -EOPNOTSUPP;
+ 	if (!config || config->fill_time > ZX279133_SSCH_FILL_TIME_MASK)
+ 		return -EINVAL;
+ 	mutex_lock(&eth->np_ind_lock);
+@@ -431,6 +433,8 @@ int zx279133_native_ssch_mode_get(struct zx279133_eth *eth, u8 port, u8 queue,
+ int zx279133_native_ssch_mode_set(struct zx279133_eth *eth, u8 port, u8 queue,
+ 				  u8 mode_bit)
+ {
++	if (zx279133_is_board_onu_mcode(eth))
++		return -EOPNOTSUPP;
+ 	return zx279133_ssch_mode_io(eth, port, queue, &mode_bit, true);
+ }
+ 
+@@ -457,6 +461,8 @@ int zx279133_native_ssch_weight_get(struct zx279133_eth *eth, u8 port, u8 queue,
+ int zx279133_native_ssch_weight_set(struct zx279133_eth *eth, u8 port, u8 queue,
+ 				    u32 weight)
+ {
++	if (zx279133_is_board_onu_mcode(eth))
++		return -EOPNOTSUPP;
+ 	return zx279133_ssch_weight_io(eth, port, queue, &weight, true);
+ }
+ 
+@@ -517,6 +523,8 @@ int zx279133_native_ssch_queue_set(struct zx279133_eth *eth, u8 port, u8 queue,
+ {
+ 	struct zte_nppt_ssch_shaper config;
+ 
++	if (zx279133_is_board_onu_mcode(eth))
++		return -EOPNOTSUPP;
+ 	if (!shaper)
+ 		return -EINVAL;
+ 	config = *shaper;
+@@ -534,6 +542,8 @@ int zx279133_native_ssch_port_set(struct zx279133_eth *eth, u8 port,
+ {
+ 	struct zte_nppt_ssch_shaper config;
+ 
++	if (zx279133_is_board_onu_mcode(eth))
++		return -EOPNOTSUPP;
+ 	if (!shaper)
+ 		return -EINVAL;
+ 	config = *shaper;
+@@ -673,8 +683,19 @@ static bool zx279133_native_port_valid(u8 port)
+ 		(port >= 16 && port <= 48) || (port >= 57 && port <= 63);
+ }
+ 
++static u32 zx279133_native_invlan_bit(const struct zx279133_eth *eth)
++{
++	/*
++	 * On ONU board microcode, SPA word 19 / SDT 0x7d word 0 bit 18 is
++	 * input VLAN check enable (bit 27 is port isolate enable).
++	 * On SR1010 microcode, bit 27 is input VLAN check enable.
++	 */
++	return zx279133_is_board_onu_mcode(eth) ? BIT(18) : BIT(27);
++}
++
+ int zx279133_native_invlan_get(struct zx279133_eth *eth, u8 mem, bool *enabled)
+ {
++	u32 bit = zx279133_native_invlan_bit(eth);
+ 	u32 word;
+ 	int ret;
+ 
+@@ -682,7 +703,7 @@ int zx279133_native_invlan_get(struct zx279133_eth *eth, u8 mem, bool *enabled)
+ 		return -EINVAL;
+ 	ret = zx279133_native_spa_io(eth, mem, 19, &word, false);
+ 	if (!ret)
+-		*enabled = !!(word & BIT(27));
++		*enabled = !!(word & bit);
+ 	return ret;
+ }
+ 
+@@ -690,6 +711,7 @@ int zx279133_native_invlan_set(struct zx279133_eth *eth, u8 mem, bool enabled)
+ {
+ 	bool onu_mf = !!zx279133_eram_base_of(ZX279133_MF_ERAM_SDT_ID);
+ 	u32 mf_sdt = onu_mf ? ZX279133_MF_ERAM_SDT_ID : 0x32;
++	u32 bit = zx279133_native_invlan_bit(eth);
+ 	u32 row[4], word;
+ 	int ret;
+ 
+@@ -701,12 +723,15 @@ int zx279133_native_invlan_set(struct zx279133_eth *eth, u8 mem, bool enabled)
+ 	ret = zx279133_native_sdt128_io(eth, mf_sdt, mem, row, false);
+ 	if (ret)
+ 		return ret;
+-	/* OEM modifies bit 3 of byte 3 of the selector-0x47 word: bit 27. */
+-	word = (word & ~BIT(27)) | (enabled ? BIT(27) : 0);
++	word = (word & ~bit) | (enabled ? bit : 0);
+ 	ret = zx279133_native_spa_io(eth, mem, 19, &word, true);
+ 	if (ret)
+ 		return ret;
+-	if (mem == 0 || mem == 5) {
++	/*
++	 * On ONU microcode, mem 5 is the 2.5G UNI5 LAN port rather than an
++	 * SR1010 mirror pair, so skip mirroring mem 5 onto mem 10.
++	 */
++	if (mem == 0 || (mem == 5 && !zx279133_is_board_onu_mcode(eth))) {
+ 		ret = zx279133_native_spa_io(eth, mem ? 10 : 14, 19, &word, true);
+ 		if (ret)
+ 			return ret;
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
+index fab7846..cd75864 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -145,21 +145,26 @@ EXPORT_SYMBOL_GPL(zte_nppt_end);
+ 
+ void zte_nppt_get_info(struct zte_nppt *np, struct zte_nppt_info *info)
+ {
++	bool onu = np->eth && zx279133_is_board_onu_mcode(np->eth);
++	u64 caps = ZTE_NPPT_CAP_ZCAM | ZTE_NPPT_CAP_DDR |
++		   ZTE_NPPT_CAP_STATS | ZTE_NPPT_CAP_AGE |
++		   ZTE_NPPT_CAP_PPU_MCODE;
++
++	if (!onu)
++		caps |= ZTE_NPPT_CAP_HOST_VID0 | ZTE_NPPT_CAP_WANID;
++	if (np->eth && READ_ONCE(np->eth->vid_key_active))
++		caps |= ZTE_NPPT_CAP_LAN_VID_KEY | ZTE_NPPT_CAP_WAN_VID_KEY;
++
+ 	*info = (struct zte_nppt_info) {
+ 		.api_version = ZTE_NPPT_API_VERSION,
+ 		.ikey_depth = ZTE_NPPT_FAST_IKEY_DEPTH,
+-		.capabilities = ZTE_NPPT_CAP_ZCAM | ZTE_NPPT_CAP_DDR |
+-				ZTE_NPPT_CAP_HOST_VID0 | ZTE_NPPT_CAP_WANID |
+-				ZTE_NPPT_CAP_STATS | ZTE_NPPT_CAP_AGE |
+-				ZTE_NPPT_CAP_PPU_MCODE |
+-				(np->eth && READ_ONCE(np->eth->vid_key_active) ?
+-				 ZTE_NPPT_CAP_LAN_VID_KEY |
+-				 ZTE_NPPT_CAP_WAN_VID_KEY : 0),
++		.capabilities = caps,
+ 		.ppu_version_major = np->eth ? np->eth->ppu_version_major : 0,
+ 		.ppu_version_minor = np->eth ? np->eth->ppu_version_minor : 0,
+ 		.ppu_version_valid = np->eth && np->eth->ppu_mcode_prepared &&
+ 				     np->eth->ppu_version_valid,
+-		.stat_depth = ZX279133_FAST_STAT_DEPTH,
++		.stat_depth = onu ? ZX279133_ACL164_STAT49_DEPTH :
++				    ZX279133_FAST_STAT_DEPTH,
+ 		.age_depth = ZX279133_FAST_AGE_DEPTH,
+ 		.ddr_bytes = ZTE_NPPT_DDR_BYTES,
+ 		.generation = np->generation,
+@@ -276,13 +281,13 @@ int zx279133_flow_offload_setup_tc(struct zx279133_eth *eth,
+ bool zx279133_flow_offload_active(struct zx279133_eth *eth)
+ {
+ 	struct zte_nppt *np = eth->flow_offload;
+-	bool active = false;
++	bool active = zx279133_acl164_has_rules(eth);
+ 
+ 	if (!np)
+-		return false;
++		return active;
+ 	down_read(&np->driver_lock);
+ 	if (np->ops)
+-		active = np->ops->active(np->client);
++		active |= np->ops->active(np->client);
+ 	active |= zx279133_hosts_active(np->hosts);
+ 	up_read(&np->driver_lock);
+ 	return active;
+@@ -292,7 +297,7 @@ int zx279133_flow_offload_reset(struct zx279133_eth *eth)
+ {
+ 	struct zte_nppt *np = eth->flow_offload;
+ 	int ret = 0;
+-	int host_ret;
++	int host_ret, acl_ret;
+ 
+ 	if (!np)
+ 		return 0;
+@@ -304,6 +309,13 @@ int zx279133_flow_offload_reset(struct zx279133_eth *eth)
+ 		else
+ 			ret = np->ops->reset(np->client);
+ 	}
++	/* Also clear any residual debugfs ACL #164 rules and #50 MACs. */
++	if (!eth->hardware_prepared && zx279133_acl164_has_rules(eth))
++		acl_ret = -EBUSY;
++	else
++		acl_ret = zx279133_acl164_flush(np);
++	if (!ret)
++		ret = acl_ret;
+ 	host_ret = zx279133_hosts_reap(np->hosts, eth->hardware_prepared);
+ 	if (!ret)
+ 		ret = host_ret;
+@@ -460,6 +472,7 @@ int zte_nppt_zcam_write(struct zte_nppt *np,
+ 	if (zblock >= 4 || zcell >= 5 || !words || words > 16 || words % 4)
+ 		return -EINVAL;
+ 
++	mutex_lock(&eth->np_ind_lock);
+ 	agclk = readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+ 	if (agclk & ZX279133_SE_HASH_AGCLK)
+ 		writel(agclk & ~ZX279133_SE_HASH_AGCLK,
+@@ -479,7 +492,10 @@ int zte_nppt_zcam_write(struct zte_nppt *np,
+ 
+ out_restore_clock:
+ 	if (agclk & ZX279133_SE_HASH_AGCLK)
+-		writel(agclk, eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++		writel(readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) |
++		       ZX279133_SE_HASH_AGCLK,
++		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++	mutex_unlock(&eth->np_ind_lock);
+ 
+ 	return ret;
+ }
+@@ -1047,10 +1063,12 @@ static int zx279133_vlan_config_apply(struct zte_nppt *np,
+ 		return -EUCLEAN;
+ 	if (test_bit(0, vids) || test_bit(4095, vids))
+ 		return -EINVAL;
+-	for (vid = ZX279133_LAN_TRANSPORT_VID_MIN;
+-	     vid <= ZX279133_LAN_TRANSPORT_VID_MAX; vid++)
+-		if (test_bit(vid, vids))
+-			return -EBUSY;
++	if (!zx279133_is_board_onu_mcode(eth)) {
++		for (vid = ZX279133_LAN_TRANSPORT_VID_MIN;
++		     vid <= ZX279133_LAN_TRANSPORT_VID_MAX; vid++)
++			if (test_bit(vid, vids))
++				return -EBUSY;
++	}
+ 	bitmap_xor(changed, vids, np->configured_vlans, VLAN_N_VID);
+ 	count = bitmap_weight(changed, VLAN_N_VID);
+ 	if (!count)
+@@ -1140,10 +1158,15 @@ int zx279133_vlan_config_sync(struct zx279133_eth *eth,
+ {
+ 	struct zte_nppt *np = eth->flow_offload;
+ 	DECLARE_BITMAP(merged, VLAN_N_VID);
++	unsigned long vid;
+ 	int ret;
+ 
+ 	if (!np)
+ 		return -ENODEV;
++	for (vid = ZX279133_LAN_TRANSPORT_VID_MIN;
++	     vid <= ZX279133_LAN_TRANSPORT_VID_MAX; vid++)
++		if (test_bit(vid, vids))
++			return -EBUSY;
+ 	/* LAN callers must release the switch MDIO lock before this boundary. */
+ 	mutex_lock(&np->access);
+ 	mutex_lock(&eth->datapath_lock);
+@@ -1795,7 +1818,7 @@ struct zte_nppt_host *zte_nppt_host_lookup_get(struct zte_nppt *np, const u8 *ma
+ 		if (!port || !netif_running(port) || !netif_carrier_ok(port))
+ 			continue;
+ 		if (zte_nppt_dev_port(np, port, &candidate) != ZX279133_FLOW_PORT_LAN ||
+-		    candidate < 59 || candidate > 62)
++		    candidate < 59 || candidate > 63)
+ 			continue;
+ 		if (logical && logical != candidate) {
+ 			logical = 0;
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-debug.h b/drivers/net/ethernet/zte/zx279133-offload-debug.h
+index 5611eeb..f5b2d35 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload-debug.h
++++ b/drivers/net/ethernet/zte/zx279133-offload-debug.h
+@@ -275,6 +275,20 @@ static void zx279133_diag_entry(struct zx279133_diag_file *s,
+ 				    e->stat_group->refs);
+ 	if (e->retired || e->refused)
+ 		return;
++	if (e->acl164) {
++		zx279133_diag_print(s, "backend=acl164 rule_id=%u mac50=%u dmac=%pM stat_valid=%u cached_packets=%llu cached_raw_bytes=%llu\n",
++				    e->acl164_rule_id, e->acl164_mac50,
++				    e->acl164_dmac, e->has_stat,
++				    e->packets, e->bytes);
++		if (live && e->has_stat) {
++			ret = zx279133_acl164_rule_stats(o->np,
++							 e->acl164_rule_id,
++							 &packets, &bytes);
++			zx279133_diag_print(s, "counter_rc=%d raw_packets=%llu raw_bytes=%llu counter_sample_jiffies=%lu\n",
++					    ret, packets, bytes, jiffies);
++		}
++		return;
++	}
+ 	zx279133_diag_print(s, "storage=%s full=%u zcam=%u/%u/%u ddr=%u ikey=%u wanid=%u stat_valid=%u stat=%u age=%u cached_packets=%llu cached_raw_bytes=%llu\n",
+ 			    e->in_ddr ? "ddr" : "zcam", e->full, e->zblock, e->zcell, e->zaddr,
+ 			    e->ddr_bucket, e->ikey, e->wanid, e->has_stat, e->stat, e->age,
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index f92f2c9..2645c8f 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -7,6 +7,7 @@
+ #include <linux/capability.h>
+ #include <linux/debugfs.h>
+ #include <linux/etherdevice.h>
++#include <linux/if_arp.h>
+ #include <linux/ip.h>
+ #include <linux/if_vlan.h>
+ #include <linux/if_pppox.h>
+@@ -94,6 +95,8 @@ MODULE_PARM_DESC(police_burst_unit, "Experimental bytes per CBS token (hypothesi
+ #define ZX279133_FAST_MULTI_FOOTER	0xc1
+ #define ZX279133_FAST_FULL_SELECTOR	0x00
+ #define ZX279133_FAST_FULL_FOOTER	0xe0
++#define ZX279133_REFUSED_TOMBSTONE_MAX	1024
++#define ZX279133_REFUSED_TOMBSTONE_TTL	(30 * HZ)
+ 
+ #include "zx279133-offload-debug-types.h"
+ 
+@@ -178,11 +181,14 @@ struct zx279133_flow_entry {
+ 	bool upstream;
+ 	/* Out of a LAN port, a second WAN, rather than the WAN port. */
+ 	bool lan_routed;
++	unsigned long cookie;
++	struct list_head refused_node;
+ 	/*
+ 	 * Kept out of the hardware, holding nothing there: only remembers,
+ 	 * by its reply key, that the other half of the flow comes in PPPoE.
+ 	 */
+ 	bool refused;
++	bool refused_listed;
+ 	bool reply_indexed;
+ 	bool full;
+ 	bool in_ddr;
+@@ -224,6 +230,8 @@ struct zx279133_flow_offload {
+ 	struct xarray flows;
+ 	struct rhashtable key_flows;
+ 	struct rhashtable reply_flows;
++	struct list_head refused_list;
++	u32 refused_count;
+ 	struct list_head block_cb_list;
+ 	unsigned long *ddr_used;
+ 	DECLARE_BITMAP(ikey_used, ZX279133_FAST_IKEY_DEPTH);
+@@ -692,10 +700,16 @@ static int zx279133_flow_mangle_ports(const struct flow_action_entry *act,
+ 
+ 	switch (act->mangle.offset) {
+ 	case 0:
+-		if (act->mangle.mask == ~htonl(0xffff))
++		if (act->mangle.mask == 0) {
++			tuple->src_port = cpu_to_be16(val >> 16);
+ 			tuple->dst_port = cpu_to_be16(val);
+-		else
++		} else if (act->mangle.mask == ~htonl(0xffff)) {
++			tuple->dst_port = cpu_to_be16(val);
++		} else if (act->mangle.mask == ~htonl(0xffff0000U)) {
+ 			tuple->src_port = cpu_to_be16(val >> 16);
++		} else {
++			return -EOPNOTSUPP;
++		}
+ 		break;
+ 	case 2:
+ 		tuple->dst_port = cpu_to_be16(val);
+@@ -763,6 +777,53 @@ static int zx279133_flow_vlan_push(const struct flow_action_entry *act,
+ 	return 0;
+ }
+ 
++static int zx279133_upper_is_ppp(struct net_device *dev,
++				 struct netdev_nested_priv *priv)
++{
++	return dev->type == ARPHRD_PPP && (dev->flags & IFF_UP);
++}
++
++static bool zx279133_dev_has_ppp_rcu(struct net_device *dev, u16 vid)
++{
++	struct netdev_nested_priv priv = {};
++	struct net_device *upper;
++	struct list_head *iter;
++
++	if (!dev)
++		return false;
++	if (dev->type == ARPHRD_PPP)
++		return true;
++	if (is_vlan_dev(dev)) {
++		if (vid && vlan_dev_vlan_id(dev) != vid)
++			return false;
++		return !!netdev_walk_all_upper_dev_rcu(dev,
++						       zx279133_upper_is_ppp,
++						       &priv);
++	}
++	if (vid) {
++		netdev_for_each_upper_dev_rcu(dev, upper, iter) {
++			if (!is_vlan_dev(upper) ||
++			    vlan_dev_vlan_id(upper) != vid)
++				continue;
++			if (netdev_walk_all_upper_dev_rcu(upper,
++							  zx279133_upper_is_ppp,
++							  &priv))
++				return true;
++		}
++		return false;
++	}
++	/*
++	 * Untagged flow on a physical device: only match a direct ARPHRD_PPP
++	 * upper so a PPPoE session on a VLAN sub-interface does not block
++	 * untagged or different-VLAN IPoE flows on the same physical port.
++	 */
++	netdev_for_each_upper_dev_rcu(dev, upper, iter) {
++		if (zx279133_upper_is_ppp(upper, &priv))
++			return true;
++	}
++	return false;
++}
++
+ static int
+ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		    struct net_device *bind_dev, struct flow_cls_offload *f,
+@@ -770,7 +831,8 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		    struct zx279133_flow_tuple *xlate,
+ 		    enum zx279133_flow_port *ingress,
+ 		    enum zx279133_flow_port *egress, u16 *gemport,
+-		    u8 *ip_proto, u16 *pppoe_sid, bool *ipv6)
++		    u8 *ip_proto, u16 *pppoe_sid, bool *ipv6, bool *ppp_dev,
++		    bool *ingress_bridge_port)
+ {
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+ 	struct flow_match_ipv4_addrs addrs;
+@@ -784,6 +846,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 	struct net_device *idev;
+ 	struct net_device *odev = NULL;
+ 	bool vlan_inner_ipv4 = false;
++	bool acl164_on = zx279133_acl164_active(offload->np);
+ 	u16 igemport;
+ 	int i, ret;
+ 	const u64 supported_keys = BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
+@@ -795,6 +858,9 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		BIT_ULL(FLOW_DISSECTOR_KEY_META) |
+ 		BIT_ULL(FLOW_DISSECTOR_KEY_VLAN);
+ 
++	*ppp_dev = false;
++	*ingress_bridge_port = false;
++
+ 	/* Normalize exact VID policy first; do not equate SDT0 with a VID key. */
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN)) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "NPPT stacked VLAN classification is unsupported");
+@@ -858,10 +924,20 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 					    meta.key->ingress_ifindex);
+ 		*ingress = zte_nppt_dev_port(offload->np, idev,
+ 						  &igemport);
++		if (zx279133_dev_has_ppp_rcu(idev, data->vlan.tagged ?
++						   data->vlan.vid : 0))
++			*ppp_dev = true;
++		*ingress_bridge_port = idev && netif_is_bridge_port(idev);
+ 		rcu_read_unlock();
+ 	} else {
++		rcu_read_lock();
+ 		*ingress = zte_nppt_dev_port(offload->np, idev,
+ 						  &igemport);
++		if (zx279133_dev_has_ppp_rcu(idev, data->vlan.tagged ?
++						   data->vlan.vid : 0))
++			*ppp_dev = true;
++		*ingress_bridge_port = idev && netif_is_bridge_port(idev);
++		rcu_read_unlock();
+ 	}
+ 	if (*ingress == ZX279133_FLOW_PORT_NONE) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported ingress device");
+@@ -1012,14 +1088,18 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "missing redirect or Ethernet rewrite");
+ 		return -EOPNOTSUPP;
+ 	}
++	rcu_read_lock();
++	if (zx279133_dev_has_ppp_rcu(odev, zx279133_vlan_egress_vid(data)))
++		*ppp_dev = true;
++	rcu_read_unlock();
++
+ 	/*
+ 	 * Besides LAN <-> WAN, a flow may be routed between two LAN ports,
+ 	 * as when one of them serves as a second WAN.
+ 	 */
+ 	*egress = zte_nppt_dev_port(offload->np, odev, gemport);
+ 	if (*egress == ZX279133_FLOW_PORT_NONE ||
+-	    (!*gemport && !(*egress == ZX279133_FLOW_PORT_WAN &&
+-			    zx279133_acl164_active(offload->np))) ||
++	    (!*gemport && !(*egress == ZX279133_FLOW_PORT_WAN && acl164_on)) ||
+ 	    (*ingress == ZX279133_FLOW_PORT_WAN &&
+ 	     *egress == ZX279133_FLOW_PORT_WAN)) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported egress or WAN-to-WAN path");
+@@ -1029,7 +1109,12 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "PPPoE push requires LAN ingress");
+ 		return -EOPNOTSUPP;
+ 	}
+-	if (data->vlan.tagged &&
++	/*
++	 * In ONU ACL #164 mode, let upstream PPPoE flows reach
++	 * zx279133_acl164_flow_replace() so their refused reply-key tombstone
++	 * is recorded before returning -EOPNOTSUPP (even for PPPoE-over-VLAN).
++	 */
++	if (data->vlan.tagged && !(acl164_on && *pppoe_sid) &&
+ 	    (*ipv6 || *pppoe_sid || *ingress == *egress ||
+ 	     (*ingress == ZX279133_FLOW_PORT_WAN &&
+ 	      !zx279133_wan_vlan_enabled(offload->np)))) {
+@@ -1037,7 +1122,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 			"NPPT VLAN ingress requires IPv4 LAN/WAN routing and the direction's VID key");
+ 		return -EOPNOTSUPP;
+ 	}
+-	if (data->vlan_push &&
++	if (data->vlan_push && !(acl164_on && *pppoe_sid) &&
+ 	    (!zte_nppt_is_wan(offload->np, odev) ||
+ 	     *ingress != ZX279133_FLOW_PORT_LAN || *pppoe_sid) &&
+ 	    !(zx279133_vlan_enabled(offload->np) && !*ipv6 && !*pppoe_sid &&
+@@ -1233,28 +1318,135 @@ static int zx279133_acl164_out_port(enum zx279133_flow_port egress,
+ 	return -EOPNOTSUPP;
+ }
+ 
++static int zx279133_acl164_counter_apply(struct zx279133_flow_entry *entry,
++					 struct flow_stats *stats,
++					 u64 raw_packets, u64 raw_bytes)
++{
++	u32 dpkt = (u32)raw_packets - (u32)entry->packets;
++	u64 dbytes;
++
++	if (raw_bytes < entry->bytes)
++		return -EIO;
++	dbytes = raw_bytes - entry->bytes;
++	if (dpkt || dbytes)
++		entry->lastused = jiffies;
++	flow_stats_update(stats,
++			  zx279133_flow_ip_bytes(entry, dpkt, dbytes),
++			  dpkt, 0, entry->lastused,
++			  FLOW_ACTION_HW_STATS_DELAYED);
++	entry->packets += dpkt;
++	entry->bytes = raw_bytes;
++	return 0;
++}
++
+ static int zx279133_acl164_counter_collect(struct zx279133_flow_offload *offload,
+ 					   struct zx279133_flow_entry *entry,
+ 					   struct flow_stats *stats)
+ {
+-	u64 packets = entry->packets, bytes = entry->bytes;
++	u64 raw_packets = 0, raw_bytes = 0;
+ 	int ret;
+ 
+ 	ret = zx279133_acl164_rule_stats(offload->np, entry->acl164_rule_id,
+-					 &packets, &bytes);
++					 &raw_packets, &raw_bytes);
+ 	if (ret)
+ 		return ret;
+-	if (packets < entry->packets || bytes < entry->bytes)
+-		return -EIO;
+-	if (packets != entry->packets || bytes != entry->bytes)
+-		entry->lastused = jiffies;
+-	flow_stats_update(stats,
+-			  zx279133_flow_ip_bytes(entry, packets - entry->packets,
+-						 bytes - entry->bytes),
+-			  packets - entry->packets, 0, entry->lastused,
+-			  FLOW_ACTION_HW_STATS_DELAYED);
+-	entry->packets = packets;
+-	entry->bytes = bytes;
++	return zx279133_acl164_counter_apply(entry, stats, raw_packets,
++					     raw_bytes);
++}
++
++static void zx279133_flow_entry_unindex(struct zx279133_flow_offload *offload,
++					struct zx279133_flow_entry *entry)
++{
++	if (entry->reply_indexed) {
++		rhashtable_remove_fast(&offload->reply_flows,
++				       &entry->reply_node,
++				       zx279133_flow_reply_ht_params);
++		entry->reply_indexed = false;
++	}
++}
++
++static void
++zx279133_refused_tombstone_unlink_locked(struct zx279133_flow_offload *offload,
++					 struct zx279133_flow_entry *entry)
++{
++	if (!entry->refused_listed)
++		return;
++	list_del_init(&entry->refused_node);
++	entry->refused_listed = false;
++	if (offload->refused_count)
++		offload->refused_count--;
++}
++
++static void
++zx279133_refused_tombstone_drop_locked(struct zx279133_flow_offload *offload,
++				       struct zx279133_flow_entry *entry)
++{
++	zx279133_refused_tombstone_unlink_locked(offload, entry);
++	zx279133_flow_entry_unindex(offload, entry);
++	if (xa_load(&offload->flows, entry->cookie) == entry)
++		xa_erase(&offload->flows, entry->cookie);
++	kfree(entry);
++}
++
++static bool
++zx279133_refused_tombstone_expired(const struct zx279133_flow_entry *entry,
++				   unsigned long now)
++{
++	return entry->refused &&
++	       time_after_eq(now, entry->lastused + ZX279133_REFUSED_TOMBSTONE_TTL);
++}
++
++static void
++zx279133_refused_tombstones_gc_locked(struct zx279133_flow_offload *offload)
++{
++	struct zx279133_flow_entry *entry, *next;
++	unsigned long now = jiffies;
++
++	list_for_each_entry_safe(entry, next, &offload->refused_list,
++				 refused_node) {
++		if (!zx279133_refused_tombstone_expired(entry, now) &&
++		    offload->refused_count <= ZX279133_REFUSED_TOMBSTONE_MAX)
++			break;
++		zx279133_refused_tombstone_drop_locked(offload, entry);
++	}
++}
++
++static int
++zx279133_refused_tombstone_insert_locked(struct zx279133_flow_offload *offload,
++					 struct zx279133_flow_entry *entry,
++					 unsigned long cookie)
++{
++	struct zx279133_flow_entry *stale;
++	int ret;
++
++	zx279133_refused_tombstones_gc_locked(offload);
++	while (offload->refused_count >= ZX279133_REFUSED_TOMBSTONE_MAX &&
++	       !list_empty(&offload->refused_list)) {
++		stale = list_first_entry(&offload->refused_list,
++					 struct zx279133_flow_entry,
++					 refused_node);
++		zx279133_refused_tombstone_drop_locked(offload, stale);
++	}
++
++	stale = rhashtable_lookup_fast(&offload->reply_flows, entry->reply_key,
++				       zx279133_flow_reply_ht_params);
++	if (stale && stale->refused)
++		zx279133_refused_tombstone_drop_locked(offload, stale);
++
++	entry->cookie = cookie;
++	entry->refused = true;
++	entry->pppoe = true;
++	entry->lastused = jiffies;
++	ret = xa_err(xa_store(&offload->flows, cookie, entry, GFP_KERNEL));
++	if (ret)
++		return ret;
++	entry->reply_indexed =
++		!rhashtable_lookup_insert_fast(&offload->reply_flows,
++					       &entry->reply_node,
++					       zx279133_flow_reply_ht_params);
++	list_add_tail(&entry->refused_node, &offload->refused_list);
++	entry->refused_listed = true;
++	offload->refused_count++;
+ 	return 0;
+ }
+ 
+@@ -1266,29 +1458,169 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 					enum zx279133_flow_port ingress,
+ 					enum zx279133_flow_port egress,
+ 					u16 gemport, u8 ip_proto,
+-					u16 pppoe_sid, bool ipv6)
++					u16 pppoe_sid, bool ipv6, bool ppp_dev,
++					bool ingress_bridge_port)
+ {
++	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+ 	struct zx279133_acl164_rule_spec spec = {};
+-	struct zx279133_flow_entry *entry, *existing;
++	struct zx279133_flow_entry *entry, *existing, *peer;
++	bool is_pppoe;
+ 	u32 rule_id = 0;
+ 	u8 out_port = 0;
+ 	int ret;
+ 
+-	if (pppoe_sid) {
++	is_pppoe = pppoe_sid || ppp_dev ||
++		   flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PPPOE) ||
++		   flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_CONTROL);
++
++	if (!is_pppoe) {
++		if (data->police_set) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "ONU ACL164 backend does not offload policers yet");
++			return -EOPNOTSUPP;
++		}
++		ret = zx279133_acl164_out_port(egress, gemport, &out_port);
++		if (ret) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "ONU ACL164 unsupported egress port mapping");
++			return ret;
++		}
++	}
++
++	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
++	if (!entry) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack,
+-				   "ONU ACL164 backend does not offload PPPoE yet");
+-		return -EOPNOTSUPP;
++				   "cannot allocate ONU ACL164 flow state");
++		return -ENOMEM;
+ 	}
+-	if (data->police_set) {
++	INIT_LIST_HEAD(&entry->refused_node);
++	entry->cookie = f->cookie;
++
++	if (ipv6)
++		zx279133_fast_key_build_v6(entry->key, data, ip_proto);
++	else
++		zx279133_fast_key_build(entry->key, &data->tuple, ip_proto);
++
++	entry->acl164 = true;
++	entry->fblock = block->fblock;
++	entry->flowtable = block->flowtable;
++	entry->spec.data = *data;
++	entry->spec.xlate = *xlate;
++	entry->spec.ingress = ingress;
++	entry->spec.egress = egress;
++	entry->spec.gemport = gemport;
++	entry->spec.pppoe_sid = pppoe_sid;
++	entry->spec.ip_proto = ip_proto;
++	entry->spec.ipv6 = ipv6;
++#ifdef CONFIG_DEBUG_FS
++	{
++		struct zte_nppt_info info;
++
++		zte_nppt_get_info(offload->np, &info);
++		entry->debug_cookie = f->cookie;
++		entry->debug_generation = info.generation;
++	}
++#endif
++	entry->upstream = ingress == ZX279133_FLOW_PORT_LAN &&
++			  egress == ZX279133_FLOW_PORT_WAN;
++	entry->lan_routed = ingress == ZX279133_FLOW_PORT_LAN &&
++			    egress == ZX279133_FLOW_PORT_LAN;
++	if (entry->upstream || entry->lan_routed)
++		zx279133_fast_reply_key_build(entry->reply_key, data, xlate,
++					      ip_proto, ipv6, 0);
++
++	mutex_lock(&offload->lock);
++	zx279133_refused_tombstones_gc_locked(offload);
++	existing = xa_load(&offload->flows, f->cookie);
++	if (existing) {
++		if (!existing->retired && existing->stale) {
++			mutex_unlock(&offload->lock);
++			kfree(entry);
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "ONU ACL164 rule awaits failed-delete recovery");
++			return -EIO;
++		}
++		if (existing->acl164 && !existing->retired && !existing->stale &&
++		    existing->fblock == block->fblock &&
++		    zx279133_flow_spec_equal(&existing->spec, &entry->spec)) {
++			ret = existing->refused ? -EOPNOTSUPP : 0;
++			if (existing->refused) {
++				existing->lastused = jiffies;
++				if (existing->refused_listed)
++					list_move_tail(&existing->refused_node,
++						       &offload->refused_list);
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "ONU ACL164 backend does not offload PPPoE");
++			}
++			mutex_unlock(&offload->lock);
++			kfree(entry);
++			return ret;
++		}
++		ret = zx279133_flow_entry_remove(offload, existing, f->cookie,
++						 &f->stats, false);
++		if (ret) {
++			mutex_unlock(&offload->lock);
++			kfree(entry);
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "ONU ACL164 failed to replace existing flow");
++			return ret;
++		}
++	}
++
++	/*
++	 * Refuse PPPoE in both directions. For upstream/LAN-routed PPPoE, keep
++	 * a bounded refused tombstone indexed by reply_key so the downstream
++	 * half is refused too instead of slipping into ACL #164 without PPPoE
++	 * decapsulation.
++	 */
++	if (is_pppoe) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack,
+-				   "ONU ACL164 backend does not offload policers yet");
++				   "ONU ACL164 backend does not offload PPPoE");
++		if (entry->upstream || entry->lan_routed) {
++			if (!zx279133_refused_tombstone_insert_locked(offload,
++								      entry,
++								      f->cookie))
++				entry = NULL;
++		}
++		mutex_unlock(&offload->lock);
++		kfree(entry);
+ 		return -EOPNOTSUPP;
+ 	}
+-	ret = zx279133_acl164_out_port(egress, gemport, &out_port);
+-	if (ret) {
+-		NL_SET_ERR_MSG_MOD(f->common.extack,
+-				   "ONU ACL164 unsupported egress port mapping");
+-		return ret;
++
++	if (entry->lan_routed && ingress_bridge_port) {
++		peer = rhashtable_lookup_fast(&offload->reply_flows, entry->key,
++					      zx279133_flow_reply_ht_params);
++		if (peer && (peer->pppoe || peer->refused)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "ONU ACL164 peer PPPoE flow is unsupported");
++			mutex_unlock(&offload->lock);
++			kfree(entry);
++			return -EOPNOTSUPP;
++		}
++	} else if (!entry->upstream) {
++		/*
++		 * A downstream WAN->LAN (or WAN2->LAN from a non-bridge panel
++		 * port) rule does not carry FLOW_ACTION_PPPOE_PUSH and may not
++		 * match FLOW_DISSECTOR_KEY_PPPOE. Require the upstream peer in
++		 * reply_flows to confirm this connection is not PPPoE.
++		 */
++		peer = rhashtable_lookup_fast(&offload->reply_flows, entry->key,
++					      zx279133_flow_reply_ht_params);
++		ret = zx279133_flow_peer_validate(peer, block->fblock,
++						  block->flowtable,
++						  f->common.extack);
++		if (ret) {
++			mutex_unlock(&offload->lock);
++			kfree(entry);
++			return ret;
++		}
++		if (peer->pppoe) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "ONU ACL164 downstream PPPoE flow is unsupported");
++			mutex_unlock(&offload->lock);
++			kfree(entry);
++			return -EOPNOTSUPP;
++		}
+ 	}
+ 
+ 	spec.ipv6 = ipv6;
+@@ -1326,10 +1658,16 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 	spec.rewrite_dmac = true;
+ 	ether_addr_copy(spec.new_dmac, data->eth.h_dest);
+ 
+-	if (data->vlan_push) {
++	if (data->vlan.edit == ZX_VLAN_REPLACE) {
++		spec.vlan_action = ZX279133_ACL164_VLAN_MOD_OUTER;
++		spec.vlan_outer_tpid = ETH_P_8021Q;
++		spec.vlan_outer_tci = data->vlan.tci;
++		spec.vlan_outer_en = 1;
++	} else if (data->vlan_push) {
+ 		spec.vlan_action = ZX279133_ACL164_VLAN_PUSH1;
+ 		spec.vlan_outer_tpid = ETH_P_8021Q;
+ 		spec.vlan_outer_tci = data->vlan_tci;
++		spec.vlan_outer_en = 1;
+ 	} else if (data->vlan.edit == ZX_VLAN_POP) {
+ 		spec.vlan_action = ZX279133_ACL164_VLAN_POP1;
+ 	}
+@@ -1338,53 +1676,13 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 		spec.dscp = data->traffic_class;
+ 	}
+ 
+-	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+-	if (!entry) {
+-		NL_SET_ERR_MSG_MOD(f->common.extack,
+-				   "cannot allocate ONU ACL164 flow state");
+-		return -ENOMEM;
+-	}
+-
+-	entry->acl164 = true;
+-	entry->fblock = block->fblock;
+-	entry->flowtable = block->flowtable;
+-	entry->spec.data = *data;
+-	entry->spec.xlate = *xlate;
+-	entry->spec.ingress = ingress;
+-	entry->spec.egress = egress;
+-	entry->spec.gemport = gemport;
+-	entry->spec.pppoe_sid = pppoe_sid;
+-	entry->spec.ip_proto = ip_proto;
+-	entry->spec.ipv6 = ipv6;
+-	entry->upstream = ingress == ZX279133_FLOW_PORT_LAN &&
+-			  egress == ZX279133_FLOW_PORT_WAN;
+-	entry->lan_routed = ingress == ZX279133_FLOW_PORT_LAN &&
+-			    egress == ZX279133_FLOW_PORT_LAN;
+ 	entry->snat = spec.snat_ip || spec.snat_port;
+-	entry->wan_vlan = data->vlan_push;
++	entry->wan_vlan = ingress == ZX279133_FLOW_PORT_WAN ?
++		data->vlan.tagged : egress == ZX279133_FLOW_PORT_WAN &&
++		zx279133_vlan_egress_vid(data);
+ 	entry->has_stat = true;
+ 	entry->lastused = jiffies;
+ 
+-	mutex_lock(&offload->lock);
+-	existing = xa_load(&offload->flows, f->cookie);
+-	if (existing) {
+-		if (existing->acl164 && !existing->retired && !existing->stale &&
+-		    zx279133_flow_spec_equal(&existing->spec, &entry->spec)) {
+-			mutex_unlock(&offload->lock);
+-			kfree(entry);
+-			return 0;
+-		}
+-		ret = zx279133_flow_entry_remove(offload, existing, f->cookie,
+-						 &f->stats, false);
+-		if (ret) {
+-			mutex_unlock(&offload->lock);
+-			kfree(entry);
+-			NL_SET_ERR_MSG_MOD(f->common.extack,
+-					   "ONU ACL164 failed to replace existing flow");
+-			return ret;
+-		}
+-	}
+-
+ 	ret = zx279133_acl164_mac50_add_np(offload->np, spec.new_dmac, out_port);
+ 	if (ret) {
+ 		mutex_unlock(&offload->lock);
+@@ -1418,6 +1716,20 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 		return ret;
+ 	}
+ 
++	if (entry->upstream || entry->lan_routed) {
++		struct zx279133_flow_entry *stale;
++
++		stale = rhashtable_lookup_fast(&offload->reply_flows,
++					       entry->reply_key,
++					       zx279133_flow_reply_ht_params);
++		if (stale && stale->refused)
++			zx279133_refused_tombstone_drop_locked(offload, stale);
++		entry->reply_indexed =
++			!rhashtable_lookup_insert_fast(&offload->reply_flows,
++						       &entry->reply_node,
++						       zx279133_flow_reply_ht_params);
++	}
++
+ 	__module_get(THIS_MODULE);
+ 	entry->module_pinned = true;
+ 	mutex_unlock(&offload->lock);
+@@ -1437,7 +1749,7 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	u8 fast[ZX279133_FAST_DATA_SIZE];
+ 	u32 ikey[ZX279133_FAST_IKEY_SIZE / sizeof(u32)];
+ 	u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
+-	bool ipv6, pppoe, full, snat;
++	bool ipv6, pppoe, full, snat, ppp_dev, ingress_bridge_port;
+ 	unsigned int table_words;
+ 	u16 gemport, pppoe_sid = 0;
+ 	u8 ip_proto;
+@@ -1451,7 +1763,8 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	}
+ 	ret = zx279133_flow_parse(offload, bind_dev, f, &data, &xlate,
+ 				  &ingress, &egress, &gemport, &ip_proto,
+-				  &pppoe_sid, &ipv6);
++				  &pppoe_sid, &ipv6, &ppp_dev,
++				  &ingress_bridge_port);
+ 	if (ret) {
+ 		int remove_ret = 0;
+ 
+@@ -1474,13 +1787,16 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 		return zx279133_acl164_flow_replace(offload, block, f, &data,
+ 						    &xlate, ingress, egress,
+ 						    gemport, ip_proto,
+-						    pppoe_sid, ipv6);
++						    pppoe_sid, ipv6, ppp_dev,
++						    ingress_bridge_port);
+ 
+ 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+ 	if (!entry) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "cannot allocate NPPT flow state");
+ 		return -ENOMEM;
+ 	}
++	INIT_LIST_HEAD(&entry->refused_node);
++	entry->cookie = f->cookie;
+ 	if (ipv6)
+ 		zx279133_fast_key_build_v6(entry->key, &data, ip_proto);
+ 	else
+@@ -1515,6 +1831,7 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 			zx279133_vlan_egress_vid(&data) : 0);
+ 
+ 	mutex_lock(&offload->lock);
++	zx279133_refused_tombstones_gc_locked(offload);
+ 	peer = xa_load(&offload->flows, f->cookie);
+ 	if (peer) {
+ 		if (!peer->retired && peer->stale) {
+@@ -1525,9 +1842,14 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 		}
+ 		if (!peer->retired && peer->fblock == block->fblock &&
+ 		    zx279133_flow_spec_equal(&peer->spec, &entry->spec)) {
+-			if (peer->refused)
++			if (peer->refused) {
++				peer->lastused = jiffies;
++				if (peer->refused_listed)
++					list_move_tail(&peer->refused_node,
++						       &offload->refused_list);
+ 				NL_SET_ERR_MSG_MOD(f->common.extack,
+ 						   "PPPoE LAN route is unsupported");
++			}
+ 			ret = peer->refused ? -EOPNOTSUPP : 0;
+ 			goto out_free;
+ 		}
+@@ -1550,18 +1872,12 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	 */
+ 	if (entry->lan_routed && pppoe_sid) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "PPPoE LAN route is unsupported");
+-		entry->refused = true;
+-		entry->pppoe = true;
+-		ret = xa_err(xa_store(&offload->flows, f->cookie, entry,
+-				      GFP_KERNEL));
++		ret = zx279133_refused_tombstone_insert_locked(offload, entry,
++							       f->cookie);
+ 		if (ret) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack, "cannot remember refused PPPoE peer");
+ 			goto out_free;
+ 		}
+-		entry->reply_indexed =
+-			!rhashtable_lookup_insert_fast(&offload->reply_flows,
+-						       &entry->reply_node,
+-						       zx279133_flow_reply_ht_params);
+ 		entry = NULL;
+ 		ret = -EOPNOTSUPP;
+ 		goto out_free;
+@@ -1571,13 +1887,20 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 		ret = -EEXIST;
+ 		goto out_free;
+ 	}
+-	if (entry->upstream && (data.vlan.tagged || data.vlan_push) &&
+-	    rhashtable_lookup_fast(&offload->reply_flows, entry->reply_key,
+-				  zx279133_flow_reply_ht_params)) {
+-		NL_SET_ERR_MSG_MOD(f->common.extack,
+-			"NPPT VLAN flow has an ambiguous reverse tuple");
+-		ret = -EEXIST;
+-		goto out_free;
++	if (entry->upstream && (data.vlan.tagged || data.vlan_push)) {
++		struct zx279133_flow_entry *stale;
++
++		stale = rhashtable_lookup_fast(&offload->reply_flows,
++					       entry->reply_key,
++					       zx279133_flow_reply_ht_params);
++		if (stale && stale->refused) {
++			zx279133_refused_tombstone_drop_locked(offload, stale);
++		} else if (stale) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"NPPT VLAN flow has an ambiguous reverse tuple");
++			ret = -EEXIST;
++			goto out_free;
++		}
+ 	}
+ 	if (entry->upstream) {
+ 		pppoe = pppoe_sid;
+@@ -1783,6 +2106,13 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	}
+ 	/* An unindexed entry only keeps its reply in software. */
+ 	if (entry->upstream) {
++		struct zx279133_flow_entry *stale;
++
++		stale = rhashtable_lookup_fast(&offload->reply_flows,
++					       entry->reply_key,
++					       zx279133_flow_reply_ht_params);
++		if (stale && stale->refused)
++			zx279133_refused_tombstone_drop_locked(offload, stale);
+ 		ret = rhashtable_lookup_insert_fast(&offload->reply_flows,
+ 						  &entry->reply_node,
+ 						  zx279133_flow_reply_ht_params);
+@@ -1866,15 +2196,6 @@ zx279133_flow_entry_hw_clear(struct zx279133_flow_offload *offload,
+ 	return 0;
+ }
+ 
+-static void zx279133_flow_entry_unindex(struct zx279133_flow_offload *offload,
+-					struct zx279133_flow_entry *entry)
+-{
+-	if (entry->reply_indexed)
+-		rhashtable_remove_fast(&offload->reply_flows,
+-				       &entry->reply_node,
+-				       zx279133_flow_reply_ht_params);
+-}
+-
+ /* Take one entry out of the hardware and the driver; offload->lock held. */
+ static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
+ 				      struct zx279133_flow_entry *entry,
+@@ -1893,23 +2214,39 @@ static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
+ 		return 0;
+ 	}
+ 	if (entry->refused) {
++		zx279133_refused_tombstone_unlink_locked(offload, entry);
+ 		zx279133_flow_entry_unindex(offload, entry);
+ 		xa_erase(&offload->flows, cookie);
+ 		kfree(entry);
+ 		return 0;
+ 	}
+ 	if (entry->acl164) {
+-		if (stats || retire)
+-			zx279133_acl164_counter_collect(offload, entry,
+-							&entry->final_stats);
+-		ret = zx279133_acl164_rule_del(offload->np, entry->acl164_rule_id);
++		u64 raw_packets = 0, raw_bytes = 0;
++		bool want_stats = stats || retire;
++
++		/* Delete HW rule first, then capture final STAT #49 counter. */
++		ret = zx279133_acl164_rule_del_stats(offload->np,
++						     entry->acl164_rule_id,
++						     want_stats ? &raw_packets : NULL,
++						     want_stats ? &raw_bytes : NULL);
+ 		if (ret && ret != -ENOENT && ret != -ENETDOWN) {
+ 			entry->stale = true;
+ 			return ret;
+ 		}
++		if (!ret && want_stats)
++			zx279133_acl164_counter_apply(entry, &entry->final_stats,
++						      raw_packets, raw_bytes);
++		zx279133_flow_entry_unindex(offload, entry);
+ 		if (entry->acl164_mac50) {
+-			zx279133_acl164_mac50_del_np(offload->np,
+-						     entry->acl164_dmac);
++			int mac_ret = zx279133_acl164_mac50_del_np(offload->np,
++								   entry->acl164_dmac);
++
++			if (mac_ret && mac_ret != -ENOENT &&
++			    mac_ret != -ENETDOWN)
++				dev_warn_ratelimited(offload->dev,
++						     "ONU #50 MAC %pM cleanup failed: %d\n",
++						     entry->acl164_dmac,
++						     mac_ret);
+ 			entry->acl164_mac50 = false;
+ 		}
+ 		if (stats) {
+@@ -1917,6 +2254,7 @@ static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
+ 			memset(&entry->final_stats, 0, sizeof(entry->final_stats));
+ 		}
+ 		if (retire) {
++			entry->reply_indexed = false;
+ 			entry->has_stat = false;
+ 			entry->retired = true;
+ 			entry->stale = false;
+@@ -2118,7 +2456,13 @@ static int zx279133_flow_command(struct zx279133_flow_offload *offload,
+ 		ret = zx279133_flow_stats(offload, f);
+ 		break;
+ 	case FLOW_CLS_STATS_AGGREGATE:
+-		ret = zx279133_stat_groups_collect(offload, f->stats_scope.domain);
++		if (zx279133_acl164_active(offload->np)) {
++			f->aggregate_stats_supported = false;
++			ret = -EOPNOTSUPP;
++		} else {
++			ret = zx279133_stat_groups_collect(offload,
++							   f->stats_scope.domain);
++		}
+ 		break;
+ 	default:
+ 		ret = -EOPNOTSUPP;
+@@ -2145,7 +2489,7 @@ static int zx279133_flow_block_cb(enum tc_setup_type type, void *type_data,
+ 	if (type != TC_SETUP_CLSFLOWER)
+ 		return -EOPNOTSUPP;
+ 	if (f->command == FLOW_CLS_STATS_AGGREGATE) {
+-		if (!block->flowtable)
++		if (!block->flowtable || zx279133_acl164_active(block->offload->np))
+ 			return -EOPNOTSUPP;
+ 		f->aggregate_stats_supported = true;
+ 	}
+@@ -2311,7 +2655,8 @@ static int zx279133_flows_show(struct seq_file *s, void *unused)
+ 			continue;
+ 		}
+ 		if (entry->refused) {
+-			seq_printf(s, "%16phN lan refused pppoe\n", entry->key);
++			seq_printf(s, "%16phN %s refused pppoe\n", entry->key,
++				   entry->lan_routed ? "lan" : "wan");
+ 			continue;
+ 		}
+ 		if (entry->acl164) {
+@@ -2378,7 +2723,8 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
+ 	zte_nppt_get_info(np, &info);
+ 	if (info.api_version != ZTE_NPPT_API_VERSION ||
+ 	    info.ikey_depth != ZX279133_FAST_IKEY_DEPTH ||
+-	    info.stat_depth != ZX279133_FAST_STAT_DEPTH ||
++	    (info.stat_depth != ZX279133_FAST_STAT_DEPTH &&
++	     info.stat_depth != ZX279133_ACL164_STAT49_DEPTH) ||
+ 	    info.age_depth != ZX279133_FAST_AGE_DEPTH ||
+ 	    info.ddr_bytes != ZTE_NPPT_DDR_BYTES)
+ 		return ERR_PTR(-EPROTONOSUPPORT);
+@@ -2402,6 +2748,7 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
+ 	ret = rhashtable_init(&offload->reply_flows, &zx279133_flow_reply_ht_params);
+ 	if (ret)
+ 		goto keys;
++	INIT_LIST_HEAD(&offload->refused_list);
+ 	INIT_LIST_HEAD(&offload->block_cb_list);
+ 	zte_nppt_get(np);
+ 	zx279133_flows_debugfs_init(offload);

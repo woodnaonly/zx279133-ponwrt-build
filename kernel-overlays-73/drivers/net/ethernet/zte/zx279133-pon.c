@@ -18,6 +18,7 @@
 #include <linux/leds.h>
 #include <linux/phy/phy.h>
 #include <linux/phy/phy-zx279133-pon.h>
+#include <linux/spinlock.h>
 #include <linux/zx279133-bosa.h>
 #include <net/genetlink.h>
 #include <net/netlink.h>
@@ -113,36 +114,60 @@ static enum zxpon_mode zxpon_auto_default_mode(u32 bosa_caps)
 
 static void zxpon_apply_carrier(void)
 {
-	int o5;
+	struct net_device *wan = NULL;
+	int o5 = 0;
 
 	mutex_lock(&zx_pon_lock);
-	o5 = zxpon_state(&zx_state) == ZXPON_O5;
-	mutex_unlock(&zx_pon_lock);
-	if (zx_wan) {
-		if (o5)
-			netif_carrier_on(zx_wan);
-		else if (netif_carrier_ok(zx_wan))
-			netif_carrier_off(zx_wan);
+	if (zx_alive) {
+		o5 = zxpon_state(&zx_state) == ZXPON_O5;
+		if (zx_wan) {
+			wan = zx_wan;
+			dev_hold(wan);
+		}
+		if (zx_green)
+			led_trigger_event(zx_green, o5 ? LED_FULL : LED_OFF);
 	}
-	led_trigger_event(zx_green, o5 ? LED_FULL : LED_OFF);
+	mutex_unlock(&zx_pon_lock);
+
+	if (wan) {
+		if (o5)
+			netif_carrier_on(wan);
+		else if (netif_carrier_ok(wan))
+			netif_carrier_off(wan);
+		dev_put(wan);
+	}
 }
 
 static void zxpon_tick_work(struct work_struct *work)
 {
+	bool alive;
+
 	mutex_lock(&zx_pon_lock);
-	if (zx_alive)
+	alive = zx_alive;
+	if (alive)
 		zxpon_tick(&zx_state, 100);
 	mutex_unlock(&zx_pon_lock);
+
+	if (!alive)
+		return;
+
 	zxpon_apply_carrier();
+
+	mutex_lock(&zx_pon_lock);
 	if (zx_alive)
 		schedule_delayed_work(&zx_tick, msecs_to_jiffies(100));
+	mutex_unlock(&zx_pon_lock);
 }
 
 static int zxpon_net_event(struct notifier_block *nb, unsigned long event, void *ptr)
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	bool match;
 
-	if (!zx_wan || dev != zx_wan)
+	mutex_lock(&zx_pon_lock);
+	match = zx_alive && zx_wan && dev == zx_wan;
+	mutex_unlock(&zx_pon_lock);
+	if (!match)
 		return NOTIFY_DONE;
 	if (event == NETDEV_CHANGE || event == NETDEV_UP)
 		zxpon_apply_carrier();
@@ -261,7 +286,8 @@ static bool zxpon_omci_channel(u16 *gem)
 	bool ready;
 
 	mutex_lock(&zx_pon_lock);
-	ready = zxpon_state(&zx_state) == ZXPON_O5 &&
+	ready = zx_alive &&
+		zxpon_state(&zx_state) == ZXPON_O5 &&
 		zxpon_omcc_gem(&zx_state, gem);
 	mutex_unlock(&zx_pon_lock);
 	return ready;
@@ -273,15 +299,20 @@ static ssize_t omci_transport_show(struct device *dev,
 	struct zx279133_eth *eth = netdev_priv(to_net_dev(dev));
 	u16 gem;
 	bool ready = zxpon_omci_channel(&gem);
-	ssize_t length;
+	u64 submitted, completed;
+	int error;
 
 	mutex_lock(&eth->datapath_lock);
+	spin_lock_bh(&eth->tx_lock);
 	ready = ready && eth->tx_prepared && !eth->tx_stopping;
-	length = sysfs_emit(buf, "implemented=1 ready=%u rx_ready=0 mic_ready=0 submitted=%llu completed=%llu error=%d\n",
-		ready, eth->omci_submitted, eth->omci_completed,
-		ready ? eth->omci_error : -ENOLINK);
+	submitted = eth->omci_submitted;
+	completed = eth->omci_completed;
+	error = eth->omci_error;
+	spin_unlock_bh(&eth->tx_lock);
 	mutex_unlock(&eth->datapath_lock);
-	return length;
+	return sysfs_emit(buf, "implemented=1 ready=%u rx_ready=0 mic_ready=0 submitted=%llu completed=%llu error=%d\n",
+			  ready, submitted, completed,
+			  ready ? error : -ENOLINK);
 }
 static DEVICE_ATTR_RO(omci_transport);
 
@@ -374,6 +405,7 @@ static int zxpon_get_caps_cmd(struct sk_buff *skb, struct genl_info *info)
 
 static int zxpon_set_mode_cmd(struct sk_buff *skb, struct genl_info *info)
 {
+	struct net_device *wan = NULL;
 	struct zx279133_eth *eth;
 	enum zxpon_mode req_mode, target_mode;
 	enum zx279133_pon_serdes_mode serdes_mode;
@@ -394,27 +426,47 @@ static int zxpon_set_mode_cmd(struct sk_buff *skb, struct genl_info *info)
 		      zxpon_auto_default_mode(bosa_caps) : req_mode;
 	serdes_mode = zxpon_to_serdes_mode(target_mode);
 
-	if (zx_wan) {
-		eth = netdev_priv(zx_wan);
+	mutex_lock(&zx_pon_lock);
+	if (zx_alive && zx_wan) {
+		wan = zx_wan;
+		dev_hold(wan);
+	}
+	mutex_unlock(&zx_pon_lock);
+
+	if (wan) {
+		eth = netdev_priv(wan);
 		if (eth && eth->serdes && serdes_mode != ZX279133_PON_SERDES_NONE) {
+			/* Keep lock order datapath_lock -> xmac_lock. */
 			mutex_lock(&eth->datapath_lock);
+			mutex_lock(&eth->xmac_lock);
 			ret = zx279133_pon_serdes_set_pon_mode(eth->serdes,
 							       serdes_mode);
+			mutex_unlock(&eth->xmac_lock);
 			mutex_unlock(&eth->datapath_lock);
-			if (ret)
+			if (ret) {
+				dev_put(wan);
 				return ret;
+			}
 		}
 	}
 
 	mutex_lock(&zx_pon_lock);
+	if (!zx_alive) {
+		mutex_unlock(&zx_pon_lock);
+		if (wan)
+			dev_put(wan);
+		return -ENODEV;
+	}
 	zx_configured_mode = req_mode;
 	zx_active_mode = target_mode;
 	mutex_unlock(&zx_pon_lock);
 
-	if (zx_wan)
-		dev_info(&zx_wan->dev, "PON mode set: configured=%s active=%s (bosa_caps=0x%02x)\n",
+	if (wan) {
+		dev_info(&wan->dev, "PON mode set: configured=%s active=%s (bosa_caps=0x%02x)\n",
 			 zxpon_mode_name(req_mode), zxpon_mode_name(target_mode),
 			 bosa_caps);
+		dev_put(wan);
+	}
 
 	zxpon_apply_carrier();
 	return 0;
@@ -466,9 +518,11 @@ static int zxpon_set_key_cmd(struct sk_buff *skb, struct genl_info *info)
 
 static int zxpon_omci_tx_cmd(struct sk_buff *skb, struct genl_info *info)
 {
+	struct net_device *wan = NULL;
 	const u8 *frame;
 	size_t frame_len;
 	u16 gem;
+	int ret;
 
 	if (info->attrs[ZXPON_A_OMCI_FRAME]) {
 		frame = nla_data(info->attrs[ZXPON_A_OMCI_FRAME]);
@@ -494,9 +548,21 @@ static int zxpon_omci_tx_cmd(struct sk_buff *skb, struct genl_info *info)
 		return -EINVAL;
 	}
 
-	if (!zx_wan || !zxpon_omci_channel(&gem))
+	mutex_lock(&zx_pon_lock);
+	if (zx_alive && zx_wan &&
+	    zxpon_state(&zx_state) == ZXPON_O5 &&
+	    zxpon_omcc_gem(&zx_state, &gem)) {
+		wan = zx_wan;
+		dev_hold(wan);
+	}
+	mutex_unlock(&zx_pon_lock);
+
+	if (!wan)
 		return -ENOLINK;
-	return zx279133_omci_send(netdev_priv(zx_wan), gem, frame, frame_len);
+
+	ret = zx279133_omci_send(netdev_priv(wan), gem, frame, frame_len);
+	dev_put(wan);
+	return ret;
 }
 
 static int zxpon_oam_tx_cmd(struct sk_buff *skb, struct genl_info *info)
@@ -655,34 +721,49 @@ static void zxpon_oam_setup(struct net_device *dev)
 
 void zx279133_pon_note_rxsd(int light)
 {
-	if (!zx_alive)
-		return;
+	bool alive;
+
 	mutex_lock(&zx_pon_lock);
-	zxpon_set_los(&zx_state, light ? 0 : 1);
+	alive = zx_alive;
+	if (alive)
+		zxpon_set_los(&zx_state, light ? 0 : 1);
 	mutex_unlock(&zx_pon_lock);
-	zxpon_apply_carrier();
+	if (alive)
+		zxpon_apply_carrier();
 }
 
 void zx279133_pon_carrier_kick(struct net_device *ndev)
 {
-	if (!zx_alive)
-		return;
-	if (ndev)
+	bool alive;
+
+	mutex_lock(&zx_pon_lock);
+	alive = zx_alive;
+	if (alive && ndev && !zx_wan)
 		zx_wan = ndev;
-	zxpon_apply_carrier();
+	mutex_unlock(&zx_pon_lock);
+	if (alive)
+		zxpon_apply_carrier();
 }
 
 void zx279133_pon_attach(struct net_device *ndev)
 {
+	struct led_trigger *green = NULL;
+	struct net_device *omci = NULL;
+	struct net_device *oam = NULL;
 	int rc;
 
-	if (zx_alive)
+	mutex_lock(&zx_pon_lock);
+	if (zx_alive) {
+		mutex_unlock(&zx_pon_lock);
 		return;
-	led_trigger_register_simple("zx279133-pon", &zx_green);
-	if (!zx_green)
-		dev_warn(&ndev->dev, "PON LED trigger unavailable\n");
+	}
 	zxpon_init(&zx_state);
 	zx_wan = ndev;
+	mutex_unlock(&zx_pon_lock);
+
+	led_trigger_register_simple("zx279133-pon", &green);
+	if (!green)
+		dev_warn(&ndev->dev, "PON LED trigger unavailable\n");
 	if (device_create_file(&ndev->dev, &dev_attr_pon_state))
 		dev_warn(&ndev->dev, "pon_state sysfs not created\n");
 	if (device_create_file(&ndev->dev, &dev_attr_pon_mode))
@@ -697,27 +778,35 @@ void zx279133_pon_attach(struct net_device *ndev)
 		dev_warn(&ndev->dev, "omci_transport sysfs not created\n");
 	if (device_create_file(&ndev->dev, &dev_attr_oam_transport))
 		dev_warn(&ndev->dev, "oam_transport sysfs not created\n");
-	zx_omci = alloc_netdev(0, "omci", NET_NAME_UNKNOWN, zxpon_omci_setup);
-	if (zx_omci) {
-		zx_omci->dev.parent = ndev->dev.parent;
-		rc = register_netdev(zx_omci);
+	omci = alloc_netdev(0, "omci", NET_NAME_UNKNOWN, zxpon_omci_setup);
+	if (omci) {
+		omci->dev.parent = ndev->dev.parent;
+		rc = register_netdev(omci);
 		if (rc) {
-			free_netdev(zx_omci);
-			zx_omci = NULL;
+			free_netdev(omci);
+			omci = NULL;
 			dev_warn(&ndev->dev, "omci netdev failed: %d\n", rc);
 		}
 	}
-	zx_oam = alloc_netdev(0, "oam", NET_NAME_UNKNOWN, zxpon_oam_setup);
-	if (zx_oam) {
-		zx_oam->dev.parent = ndev->dev.parent;
-		eth_hw_addr_inherit(zx_oam, ndev);
-		rc = register_netdev(zx_oam);
+	oam = alloc_netdev(0, "oam", NET_NAME_UNKNOWN, zxpon_oam_setup);
+	if (oam) {
+		oam->dev.parent = ndev->dev.parent;
+		eth_hw_addr_inherit(oam, ndev);
+		rc = register_netdev(oam);
 		if (rc) {
-			free_netdev(zx_oam);
-			zx_oam = NULL;
+			free_netdev(oam);
+			oam = NULL;
 			dev_warn(&ndev->dev, "oam netdev failed: %d\n", rc);
 		}
 	}
+
+	mutex_lock(&zx_pon_lock);
+	zx_green = green;
+	zx_omci = omci;
+	zx_oam = oam;
+	zx_alive = 1;
+	mutex_unlock(&zx_pon_lock);
+
 	if (!zx_family_ok) {
 		rc = genl_register_family(&zxpon_family);
 		if (!rc)
@@ -730,44 +819,59 @@ void zx279133_pon_attach(struct net_device *ndev)
 		dev_warn(&ndev->dev, "pon notifier failed: %d\n", rc);
 	else
 		zx_nb_ok = 1;
-	zx_alive = 1;
 	INIT_DELAYED_WORK(&zx_tick, zxpon_tick_work);
-	schedule_delayed_work(&zx_tick, msecs_to_jiffies(100));
+	mutex_lock(&zx_pon_lock);
+	if (zx_alive)
+		schedule_delayed_work(&zx_tick, msecs_to_jiffies(100));
+	mutex_unlock(&zx_pon_lock);
 	zxpon_apply_carrier();
 }
 
 void zx279133_pon_stop(void)
 {
-	if (!zx_alive)
+	struct net_device *wan;
+	struct net_device *omci;
+	struct net_device *oam;
+	struct led_trigger *green;
+
+	mutex_lock(&zx_pon_lock);
+	if (!zx_alive) {
+		mutex_unlock(&zx_pon_lock);
 		return;
+	}
 	zx_alive = 0;
+	wan = zx_wan;
+	zx_wan = NULL;
+	omci = zx_omci;
+	zx_omci = NULL;
+	oam = zx_oam;
+	zx_oam = NULL;
+	green = zx_green;
+	zx_green = NULL;
+	mutex_unlock(&zx_pon_lock);
+
 	cancel_delayed_work_sync(&zx_tick);
-	if (zx_nb_ok) {
-		unregister_netdevice_notifier(&zxpon_net_nb);
-		zx_nb_ok = 0;
-	}
-	if (zx_wan) {
-		device_remove_file(&zx_wan->dev, &dev_attr_pon_state);
-		device_remove_file(&zx_wan->dev, &dev_attr_pon_mode);
-		device_remove_file(&zx_wan->dev, &dev_attr_pon_caps);
-		device_remove_file(&zx_wan->dev, &dev_attr_pon_serdes);
-		device_remove_file(&zx_wan->dev, &dev_attr_pon_bosa);
-		device_remove_file(&zx_wan->dev, &dev_attr_omci_transport);
-		device_remove_file(&zx_wan->dev, &dev_attr_oam_transport);
-	}
-	if (zx_omci) {
-		unregister_netdev(zx_omci);
-		zx_omci = NULL;
-	}
-	if (zx_oam) {
-		unregister_netdev(zx_oam);
-		zx_oam = NULL;
-	}
 	if (zx_family_ok) {
 		genl_unregister_family(&zxpon_family);
 		zx_family_ok = 0;
 	}
-	led_trigger_unregister_simple(zx_green);
-	zx_green = NULL;
-	zx_wan = NULL;
+	if (zx_nb_ok) {
+		unregister_netdevice_notifier(&zxpon_net_nb);
+		zx_nb_ok = 0;
+	}
+	if (wan) {
+		device_remove_file(&wan->dev, &dev_attr_pon_state);
+		device_remove_file(&wan->dev, &dev_attr_pon_mode);
+		device_remove_file(&wan->dev, &dev_attr_pon_caps);
+		device_remove_file(&wan->dev, &dev_attr_pon_serdes);
+		device_remove_file(&wan->dev, &dev_attr_pon_bosa);
+		device_remove_file(&wan->dev, &dev_attr_omci_transport);
+		device_remove_file(&wan->dev, &dev_attr_oam_transport);
+	}
+	if (omci)
+		unregister_netdev(omci);
+	if (oam)
+		unregister_netdev(oam);
+	if (green)
+		led_trigger_unregister_simple(green);
 }

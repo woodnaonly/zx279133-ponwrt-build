@@ -64,15 +64,36 @@ static int zx_provider_test(struct platform_device *pdev, void __iomem *btll,
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
+	/*
+	 * provider=1 deliberately allocates a relocated 2 MiB coherent DMA
+	 * arena rather than reusing the DT no-map reservation at ZX_DDR_BASE:
+	 *
+	 *   - The DT no-map region is reserved unconditionally for the
+	 *     diagnostic FIT gate and for provider=0 (cold-boot fixed-address
+	 *     polling KAT via devm_ioremap_wc()); provider=1 does not ioremap
+	 *     that reservation.
+	 *   - The experimental skcipher provider (zx279133-ipsec-ecb.h) needs
+	 *     a normal cache-coherent virtual pointer (u8 *arena) for
+	 *     sg_pcopy_to/from_buffer(), memzero_explicit(), and dma_wmb/rmb(),
+	 *     and exercises QC window relocation away from ZX_DDR_BASE.
+	 *
+	 * Free the coherent buffer only on pre-submission failures before the
+	 * QC has been programmed with its address; once descriptors may have
+	 * been submitted, the arena remains quarantined until power cycle.
+	 */
 	mem.coherent = dmam_alloc_coherent(dev, SZ_2M, &dma, GFP_KERNEL | GFP_DMA32);
 	if (!mem.coherent)
 		return -ENOMEM;
-	if (!IS_ALIGNED(dma, SZ_512K) || upper_32_bits(dma + SZ_2M - 1))
+	if (!IS_ALIGNED(dma, SZ_512K) || upper_32_bits(dma + SZ_2M - 1)) {
+		dmam_free_coherent(dev, SZ_2M, mem.coherent, dma);
 		return -ERANGE;
+	}
 	mem.dma_base = lower_32_bits(dma);
 	ret = zx_init(dev, btll, sec, qc, mem.dma_base);
-	if (ret)
+	if (ret) {
+		dmam_free_coherent(dev, SZ_2M, mem.coherent, dma);
 		return ret;
+	}
 	sk_ecb.test.qc = qc;
 	init_completion(&sk_ecb.test.done);
 	ret = devm_request_irq(dev, irq, sk_test_complete, 0, "zx279133-ipsec", &sk_ecb.test);
@@ -122,14 +143,14 @@ static int zx_probe(struct platform_device *pdev)
 		return -ENODEV;
 
 	{
-		struct device_node *mem __free(device_node) =
+		struct device_node *mem_np __free(device_node) =
 			of_parse_phandle(dev->of_node, "memory-region", 0);
 
-		if (!mem || !of_device_is_available(mem) ||
-		    !of_property_read_bool(mem, "no-map") ||
-		    of_property_read_bool(mem, "reusable"))
+		if (!mem_np || !of_device_is_available(mem_np) ||
+		    !of_property_read_bool(mem_np, "no-map") ||
+		    of_property_read_bool(mem_np, "reusable"))
 			return dev_err_probe(dev, -EINVAL, "missing dedicated no-map DDR\n");
-		rmem = of_reserved_mem_lookup(mem);
+		rmem = of_reserved_mem_lookup(mem_np);
 		if (!rmem || rmem->base != ZX_DDR_BASE || rmem->size != SZ_2M)
 			return dev_err_probe(dev, -EINVAL, "unexpected IPsec DDR range\n");
 	}

@@ -3,7 +3,7 @@
     "description":"Manage SK-D840N ONU configuration and read bounded status",
     "read": {
       "ubus": {
-        "luci.skd840n-pon":["status"],"system":["board"],
+        "luci.skd840n-pon":["status","offload_status"],"system":["board"],
         "luci-rpc":["getBoardJSON","getHostHints","getNetworkDevices"],
         "network":["get_proto_handlers"],"network.device":["status"],"network.interface":["dump"],
         "file":["exec"]

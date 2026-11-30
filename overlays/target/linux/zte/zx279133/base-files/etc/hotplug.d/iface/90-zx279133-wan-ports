@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Reconcile ZX279133 NPPT WAN port types whenever an interface transitions.
+# Sourced by /sbin/hotplug-call; must not call exit.
+
+case "$ACTION" in
+ifup|ifdown|ifupdate)
+	if [ "$INTERFACE" != "loopback" ] && [ -x /usr/libexec/zx279133-wan-ports ]; then
+		/usr/libexec/zx279133-wan-ports
+	fi
+	;;
+esac

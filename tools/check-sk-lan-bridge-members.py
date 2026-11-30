@@ -84,9 +84,16 @@ BUILD_MARKERS = ("CI", "IPKG_INSTROOT", "PKG_ROOT")
 # program on PATH, so the sandbox needs no PATH and the check works the same
 # on a Linux runner and on a Windows box with Git's sh.
 #
-# The state lives in $UCI_STATE.ports: the port list as it stands, and the
-# script's own "uci get" reads it back, so a script that adds a port and
-# then looks at the list sees the addition.
+# The state lives in two files:
+#   $UCI_STATE.ports       one port entry per line (or one scalar line for option)
+#   $UCI_STATE.ports_type  "list", "option", or "unset"
+#
+# Real OpenWrt uci distinguishes `list ports` (`uci add_list`) from scalar
+# `option ports` (`uci set`): rewriting `network.@device[0].ports` with
+# `uci set ...="lan0 lan1 ..."` turns the UCI list into a single whitespace-
+# joined scalar option that netifd cannot attach as individual bridge ports
+# (the C-08 defect).  This shim implements `delete`, `add_list` and `set`
+# faithfully so any regression back to `uci set` is caught immediately.
 FAKE_UCI = r"""
 uci() {
 	if [ "$1" = "-q" ]; then
@@ -97,29 +104,59 @@ uci() {
 		case "$2" in
 		"network.@device[0]") echo device ;;
 		"network.@device[0].type") echo bridge ;;
-		"network.@device[0].ports") cat "$UCI_STATE.ports" ;;
+		"network.@device[0].ports")
+			_t=$(cat "$UCI_STATE.ports_type" 2>/dev/null || echo unset)
+			if [ "$_t" = "unset" ] || [ ! -s "$UCI_STATE.ports" ]; then
+				return 1
+			fi
+			_out=""
+			while IFS= read -r _line || [ -n "$_line" ]; do
+				if [ -z "$_out" ]; then
+					_out="$_line"
+				else
+					_out="$_out $_line"
+				fi
+			done <"$UCI_STATE.ports"
+			printf '%s\n' "$_out"
+			;;
 		network.wan) [ -f "$UCI_STATE.wan" ] || return 1; echo interface ;;
+		*) return 1 ;;
+		esac ;;
+	delete)
+		case "$2" in
+		"network.@device[0].ports")
+			: >"$UCI_STATE.ports"
+			printf 'unset' >"$UCI_STATE.ports_type"
+			;;
+		network.wan)
+			rm -f "$UCI_STATE.wan"
+			;;
 		*) return 1 ;;
 		esac ;;
 	add_list)
 		case "$2" in
 		"network.@device[0].ports="*)
 			_p=${2#*=}
-			printf ' %s' "$_p" >>"$UCI_STATE.ports"
+			printf '%s\n' "$_p" >>"$UCI_STATE.ports"
+			printf 'list' >"$UCI_STATE.ports_type"
 			printf '%s\n' "$_p" >>"$UCI_STATE.added"
 			;;
 		*) return 1 ;;
 		esac ;;
 	set)
 		case "$2" in
+		network.wan=*) : >"$UCI_STATE.wan" ;;
+		network.wan.*) : ;;
 		network.wan) : >"$UCI_STATE.wan" ;;
 		"network.@device[0].ports="*)
 			_p=${2#*=}
-			printf '%s' "$_p" >"$UCI_STATE.ports"
+			printf '%s\n' "$_p" >"$UCI_STATE.ports"
+			printf 'option' >"$UCI_STATE.ports_type"
 			;;
 		*) return 1 ;;
 		esac ;;
 	commit) : ;;
+	*) return 1 ;;
 	esac
 	return 0
 }
@@ -129,11 +166,17 @@ uci() {
 def find_sh():
     """The shell to run the script with."""
     found = shutil.which("sh")
-    if not found:
-        print("FAIL  no sh on PATH; the check runs the shipped script and "
-              "needs one")
-        return None
-    return found
+    if found:
+        return found
+    for cand in (r"C:\Program Files\Git\usr\bin\sh.exe",
+                 r"C:\Program Files\Git\bin\sh.exe",
+                 r"C:\Program Files (x86)\Git\usr\bin\sh.exe",
+                 r"C:\Program Files (x86)\Git\bin\sh.exe"):
+        if os.path.exists(cand):
+            return cand
+    print("FAIL  no sh on PATH (and no Git for Windows sh.exe found); "
+          "the check runs the shipped script and needs one")
+    return None
 
 
 def prepare(script, tmp, ports, netdevs):
@@ -148,9 +191,10 @@ def prepare(script, tmp, ports, netdevs):
     for name in netdevs:
         (tmp / "sys" / "class" / "net" / name).mkdir(parents=True, exist_ok=True)
 
+    port_lines = "".join("\tlist ports '%s'\n" % p for p in ports.split())
     (tmp / "etc" / "config" / "network").write_text(
         "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n"
-        "\tlist ports '%s'\n" % ports, encoding="utf-8", newline="\n")
+        "%s" % port_lines, encoding="utf-8", newline="\n")
 
     body = script.read_text(encoding="utf-8", errors="replace")
     body = body.replace("/etc/config/network", "etc/config/network")
@@ -165,22 +209,32 @@ def prepare(script, tmp, ports, netdevs):
 
 
 def run(script, tmp, ports, netdevs, sh):
-    """Run the script and return the port list it left behind."""
+    """Run the script and return (port_entries, uci_type, proc)."""
     runnable = prepare(script, tmp, ports, netdevs)
 
+    initial = ports.split()
     state = tmp / "uci"
-    (state.with_suffix(".ports")).write_text(ports, encoding="utf-8", newline="")
+    (state.with_suffix(".ports")).write_text(
+        "".join("%s\n" % p for p in initial), encoding="utf-8", newline="\n")
+    (state.with_suffix(".ports_type")).write_text(
+        "list" if initial else "unset", encoding="utf-8", newline="")
     (state.with_suffix(".added")).write_text("", encoding="utf-8", newline="")
 
     env = dict(os.environ)
     for name in BUILD_MARKERS:
         env.pop(name, None)
+    sh_dir = os.path.dirname(sh)
+    if sh_dir:
+        env["PATH"] = sh_dir + os.pathsep + env.get("PATH", "")
     env["UCI_STATE"] = str(state)
 
     proc = subprocess.run([sh, str(runnable)], cwd=str(tmp), env=env,
-                          capture_output=True, text=True, timeout=120)
-    final = (state.with_suffix(".ports")).read_text(encoding="utf-8")
-    return final.split(), proc
+                          capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=120)
+    raw = (state.with_suffix(".ports")).read_text(encoding="utf-8")
+    ports_type = (state.with_suffix(".ports_type")).read_text(encoding="utf-8").strip()
+    entries = [line for line in raw.splitlines() if line != ""]
+    return entries, ports_type, proc
 
 
 def main(argv=None):
@@ -205,19 +259,31 @@ def main(argv=None):
         # The case that matters: the config the preinit-stage generation
         # leaves behind - the conduit alone - and the DSA ports registered
         # by the time the script runs.
-        ports, proc = run(script, tmp, args.ports,
-                          ("lan0", "lan1", "lan2", "lan3", "lan4", "lan-cpu0"), sh)
+        ports, ports_type, proc = run(
+            script, tmp, args.ports,
+            ("lan0", "lan1", "lan2", "lan3", "lan4", "lan-cpu0"), sh)
+        not_list = ports_type != "list"
+        bad_items = [p for p in ports if any(ch.isspace() for ch in p)]
         missing = [p for p in WANTED if p not in ports]
         kept = [p for p in FORBIDDEN if p in ports]
-        if missing or kept:
+        if not_list or bad_items or missing or kept:
+            if not_list:
+                print("FAIL  network.@device[0].ports is %s, not a UCI list "
+                      "after the script ran (uci set overwrote list ports "
+                      "with a scalar option)" % (ports_type or "unset"))
+            if bad_items:
+                print("FAIL  network.@device[0].ports contains whitespace-"
+                      "joined scalar entries after the script ran: %s"
+                      % ", ".join(repr(p) for p in bad_items))
             if missing:
                 print("FAIL  the LAN bridge is missing %s after the script ran"
                       % ", ".join(missing))
             if kept:
                 print("FAIL  the LAN bridge still holds %s after the script ran"
                       % ", ".join(kept))
-            print("      the bridge holds: %s"
-                  % (" ".join(ports) if ports else "(nothing)"))
+            print("      the bridge holds (%s): %s"
+                  % (ports_type or "unset",
+                     ", ".join(repr(p) for p in ports) if ports else "(nothing)"))
             if proc.stdout.strip():
                 print("      the script said:\n%s" % proc.stdout.strip())
             if proc.stderr.strip():
@@ -226,8 +292,8 @@ def main(argv=None):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    print("PASS  %s puts every DSA user port into the LAN bridge and leaves "
-          "the conduit out of it" % script)
+    print("PASS  %s puts every DSA user port into the LAN bridge as a UCI "
+          "list and leaves the conduit out of it" % script)
     return 0
 
 

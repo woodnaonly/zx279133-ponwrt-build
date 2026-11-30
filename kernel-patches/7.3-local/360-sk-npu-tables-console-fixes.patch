@@ -1,0 +1,1085 @@
+From: the SK-D840N 7.3 line
+Subject: [PATCH] net: zx279133: fix ONU IPv6 CRC mode, ERAM/parser locking, table alignment, port isolation, and 9132 console
+
+Harden ZX279132/ZX279133 NPU tables, locking, ONU alignment, port isolation,
+and the 9132 debugfs console:
+
+  * IPv6 SPA CRC mode alignment (C-02):
+    - In zx279133_nppu_late_prepare(), keep ZX279133_SPA_IPV6_CRC_BIT
+      (BIT(31) on NPPT+0x8000) set when zx279133_is_board_onu_mcode() is
+      true so SPA matches ERAM 0x22 ipv6_crc32_mode=1 and ACL #164 Mode-1
+      CRC32; preserve the SR1010 clear path otherwise.
+
+  * AGCLK_CFG and ERAM RMW serialization (C-11):
+    - Serialize zx279133_se_parser_write() under eth->np_ind_lock to avoid
+      concurrent AGCLK_CFG and parser register races.
+    - Convert zx279133_eram_table_set_bits() and zx279133_eram_window_patch()
+      to single-lock RMW transactions under eth->np_ind_lock using the
+      unlocked __zx279133_smmu0_{read,write}() helpers.
+
+  * ONU table alignment & lifecycle cleanup (C-13/C-15/C-20):
+    - Clear zx279133_eram[] at the start of zx279133_se_sdt_create() and
+      record entry count (num) and block depth (depth) per ERAM table.
+    - Extend SDT 6 port-type table initialization to cover all transport
+      VIDs ZX279133_LAN_TRANSPORT_VID_MIN..ZX279133_LAN_TRANSPORT_VID_MAX
+      (59..63, including the 2.5G jack VID 63).
+    - In zx279133_lan_port_bringup(), skip SR1010 SPA mem 5 word 14,
+      SPA mem 10 words 1/10/13/19, and zx279133_lan_vport_bringup() when
+      running the ONU microcode so ERAM 0x7d[59..63] (including mem 63
+      VIR_ERR_PORT) is not corrupted.
+    - In zx279133_lan_vport_wan_set(), skip zx279133_lan_vport_mode_write()
+      on ONU microcode so ERAM 0x7d[59..63] and VIR_ERR_PORT are not
+      clobbered, updating only the software bitmap after flow reset.
+    - In zx279133_wan_port_bringup(), skip SR1010 mem 0 word 10, mem 6 /
+      0x7d[6], pkt_type runtime overrides, NPPT+0x8000 down_port=6, and
+      NPPT+0x10 lan_up_port=6 writes when running the ONU microcode.
+    - Call zx279133_acl164_restore_reset(eth) from zx279133_np_restore().
+
+  * 9132 per-port L2 isolation interface:
+    - Track eth->isolated_ppu_mask (standalone ports) and
+      eth->br_isolated_ppu_mask (bridged BR_ISOLATED ports) with
+      zx279133_9132_port_isolate_set() and
+      zx279133_9132_port_br_isolate_set().
+    - Program symmetric isolation bits in ERAM 0x1b across user ports 1..5
+      and between standalone user ports and PON0 (PPU 0) while keeping CPU
+      port 15 unisolated, and toggle BIT(27) (ZX279133_9132_PORT_ISOLATE_EN)
+      via RMW on SPA mem 1..5 word 19 and ERAM 0x7d[1..5] word 0.
+    - Replay both masks from zx279133_9132_isolate_init() and report active
+      masks accurately in the init log.
+
+  * 9132 debugfs console hardening (C-17):
+    - Move zx279133_eram_table_get_bits() inside #ifdef CONFIG_DEBUG_FS.
+    - Validate width (1..32, <= bit_len) and index (< tbl->num) in ERAM
+      bit-field helpers to prevent out-of-bounds table overwrites.
+    - Validate SPA indirect bounds (mem <= 0x40, addr <= 0x1ff) on r/w
+      commands to match zx279133_native_spa_io().
+    - Hold eth->datapath_lock in zx279133_9132_{show,write}(), require
+      hardware_prepared in write (-EAGAIN otherwise), enforce
+      capable(CAP_SYS_RAWIO) on mutating commands (w/regw/es), and
+      serialize reg/regw/regs MMIO accesses under eth->np_ind_lock.
+    - Mark zx279133_9132_port_flow{,_apply} __maybe_unused.
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 5e3cec5..c97a672 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+ #include <linux/bitfield.h>
++#include <linux/capability.h>
+ #include <linux/crc32.h>
+ #include <linux/debugfs.h>
+ #include <linux/delay.h>
+@@ -585,6 +586,8 @@ int zx279133_smmu0_write_raw(struct zx279133_eth *eth, u32 addr_ind,
+ struct zx279133_eram_table {
+ 	u32 base;
+ 	u32 bit_len;
++	u32 num;
++	u32 depth;
+ };
+ 
+ static struct zx279133_eram_table zx279133_eram[ZX279133_SDT_ID_MAX];
+@@ -614,60 +617,32 @@ static int zx279133_eram_table_set_bits(struct zx279133_eth *eth, u32 sdt_id,
+ 
+ 	if (!base || !bit_len)
+ 		return -EINVAL;
+-	if (width > bit_len || width > 32)
++	if (!width || width > bit_len || width > 32)
++		return -EINVAL;
++	if (index >= zx279133_eram[sdt_id].num)
+ 		return -EINVAL;
+ 	bit_off = bit_len * index;
+ 	addr = (base << 7) + (bit_off & ~0x7fu);
+ 	word_idx = (bit_off >> 5) & (ZX279133_SMMU0_WORDS - 1);
+ 	bit_pos = bit_off & 0x1f;
+-
+-	ret = zx279133_smmu0_read(eth, addr, window, ZX279133_SMMU0_WORDS,
+-				  ZX279133_SMMU0_CMD_READ);
+-	if (ret)
+-		return ret;
++	if (bit_pos + width > 32)
++		return -EINVAL;
+ 
+ 	mask = (width >= 32) ? 0xffffffffu : ((1u << width) - 1);
+-	window[word_idx] = (window[word_idx] & ~(mask << bit_pos)) |
+-			   ((value & mask) << bit_pos);
+ 
+-	return zx279133_smmu0_write(eth, addr, window, ZX279133_SMMU0_WORDS,
+-				     ZX279133_SMMU0_CMD_WRITE);
+-}
+-/*
+- * The same table read back, one entry.
+- *
+- * The 6.18 generation of this repository has this; the 7.3 generation has
+- * the write side only, because nothing in the tree ever read a table back.
+- * The console below needs it: a table the hardware owns can only be looked
+- * at, never written, and the ERAM tables of the 9132 are hardware's.
+- */
+-static int zx279133_eram_table_get_bits(struct zx279133_eth *eth, u32 sdt_id,
+-									u32 index, u32 width, u32 *value)
+-{
+-				u32 base = zx279133_eram_base_of(sdt_id);
+-				u32 bit_len = zx279133_eram_bit_len_of(sdt_id);
+-				u32 bit_off, addr, word_idx, bit_pos, mask;
+-				u32 window[ZX279133_SMMU0_WORDS];
+-				int ret;
+-
+-				if (!base || !bit_len)
+-							return -EINVAL;
+-				if (width > bit_len || width > 32)
+-							return -EINVAL;
+-				bit_off = bit_len * index;
+-				addr = (base << 7) + (bit_off & ~0x7fu);
+-				word_idx = (bit_off >> 5) & (ZX279133_SMMU0_WORDS - 1);
+-				bit_pos = bit_off & 0x1f;
+-
+-				ret = zx279133_smmu0_read(eth, addr, window, ZX279133_SMMU0_WORDS,
+-				  ZX279133_SMMU0_CMD_READ);
+-				if (ret)
+-							return ret;
+-
+-				mask = (width >= 32) ? 0xffffffffu : ((1u << width) - 1);
+-				*value = (window[word_idx] >> bit_pos) & mask;
++	mutex_lock(&eth->np_ind_lock);
++	ret = __zx279133_smmu0_read(eth, addr, window, ZX279133_SMMU0_WORDS,
++				    ZX279133_SMMU0_CMD_READ);
++	if (!ret) {
++		window[word_idx] = (window[word_idx] & ~(mask << bit_pos)) |
++				   ((value & mask) << bit_pos);
++		ret = __zx279133_smmu0_write(eth, addr, window,
++					     ZX279133_SMMU0_WORDS,
++					     ZX279133_SMMU0_CMD_WRITE);
++	}
++	mutex_unlock(&eth->np_ind_lock);
+ 
+-				return 0;
++	return ret;
+ }
+ 
+ /*
+@@ -698,20 +673,23 @@ static int zx279133_eram_window_patch(struct zx279133_eth *eth, u32 sdt_id,
+ 
+ 	if (!base || !bit_len)
+ 		return -EINVAL;
+-	if (word >= ZX279133_SMMU0_WORDS)
++	if (index >= zx279133_eram[sdt_id].num || word >= ZX279133_SMMU0_WORDS)
+ 		return -EINVAL;
+ 
+ 	addr = (base << 7) + ((bit_len * index) & ~0x7fu);
+ 
+-	ret = zx279133_smmu0_read(eth, addr, window, ZX279133_SMMU0_WORDS,
+-				  ZX279133_SMMU0_CMD_READ);
+-	if (ret)
+-		return ret;
+-
+-	window[word] = (window[word] & ~mask) | (value & mask);
++	mutex_lock(&eth->np_ind_lock);
++	ret = __zx279133_smmu0_read(eth, addr, window, ZX279133_SMMU0_WORDS,
++				    ZX279133_SMMU0_CMD_READ);
++	if (!ret) {
++		window[word] = (window[word] & ~mask) | (value & mask);
++		ret = __zx279133_smmu0_write(eth, addr, window,
++					     ZX279133_SMMU0_WORDS,
++					     ZX279133_SMMU0_CMD_WRITE);
++	}
++	mutex_unlock(&eth->np_ind_lock);
+ 
+-	return zx279133_smmu0_write(eth, addr, window, ZX279133_SMMU0_WORDS,
+-				     ZX279133_SMMU0_CMD_WRITE);
++	return ret;
+ }
+ 
+ /*
+@@ -1101,26 +1079,67 @@ int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
+  * is one that leaves the window: this bus does not read an unmapped address
+  * as zero, it faults.
+  */
++/*
++ * The same table read back, one entry.
++ *
++ * The 6.18 generation of this repository has this; the 7.3 generation has
++ * the write side only, because nothing in the tree ever read a table back.
++ * The console below needs it: a table the hardware owns can only be looked
++ * at, never written, and the ERAM tables of the 9132 are hardware's.
++ */
++static int zx279133_eram_table_get_bits(struct zx279133_eth *eth, u32 sdt_id,
++					u32 index, u32 width, u32 *value)
++{
++	u32 base = zx279133_eram_base_of(sdt_id);
++	u32 bit_len = zx279133_eram_bit_len_of(sdt_id);
++	u32 bit_off, addr, word_idx, bit_pos, mask;
++	u32 window[ZX279133_SMMU0_WORDS];
++	int ret;
++
++	if (!base || !bit_len)
++		return -EINVAL;
++	if (!width || width > bit_len || width > 32)
++		return -EINVAL;
++	if (index >= zx279133_eram[sdt_id].num)
++		return -EINVAL;
++	bit_off = bit_len * index;
++	addr = (base << 7) + (bit_off & ~0x7fu);
++	word_idx = (bit_off >> 5) & (ZX279133_SMMU0_WORDS - 1);
++	bit_pos = bit_off & 0x1f;
++	if (bit_pos + width > 32)
++		return -EINVAL;
++
++	ret = zx279133_smmu0_read(eth, addr, window, ZX279133_SMMU0_WORDS,
++				  ZX279133_SMMU0_CMD_READ);
++	if (ret)
++		return ret;
++
++	mask = (width >= 32) ? 0xffffffffu : ((1u << width) - 1);
++	*value = (window[word_idx] >> bit_pos) & mask;
++
++	return 0;
++}
++
+ static char *zx279133_9132_next_token(char **pp)
+ {
+-		char *s = *pp;
+-		char *start;
++	char *s = *pp;
++	char *start;
+ 
+-		while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
+-				s++;
+-		if (!*s) {
+-				*pp = s;
+-				return NULL;
+-		}
+-		start = s;
+-		while (*s && *s != ' ' && *s != '\t' && *s != '\r' && *s != '\n')
+-				s++;
+-		if (*s) {
+-				*s = '\0';
+-				s++;
+-		}
++	while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
++		s++;
++	if (!*s) {
+ 		*pp = s;
+-		return start;
++		return NULL;
++	}
++	start = s;
++	while (*s && *s != ' ' && *s != '\t' && *s != '\r' && *s != '\n')
++		s++;
++	if (*s) {
++		*s = '\0';
++		s++;
++	}
++	*pp = s;
++	return start;
+ }
+ 
+ /*
+@@ -1131,158 +1150,207 @@ static char *zx279133_9132_next_token(char **pp)
+  */
+ static int zx279133_9132_show(struct seq_file *s, void *unused)
+ {
+-			unsigned int m;
++	struct zx279133_eth *eth = s->private;
++	unsigned int m;
+ 
+-		seq_puts(s, "\nERAM tables (id, base block, bits per entry)\n");
+-		for (m = 0; m < ZX279133_SDT_ID_MAX; m++) {
+-				if (!zx279133_eram[m].base)
+-							continue;
+-				seq_printf(s, "  0x%02x  %6u  %3u\n", m,
+-								   zx279133_eram[m].base,
+-								   zx279133_eram[m].bit_len);
+-		}
++	if (!eth)
++		return -ENODEV;
++
++	mutex_lock(&eth->datapath_lock);
++	if (!READ_ONCE(eth->hardware_prepared)) {
++		seq_puts(s, "hardware not prepared\n");
++		mutex_unlock(&eth->datapath_lock);
+ 		return 0;
++	}
++	seq_puts(s, "\nERAM tables (id, base block, bits per entry)\n");
++	for (m = 0; m < ZX279133_SDT_ID_MAX; m++) {
++		if (!zx279133_eram[m].base)
++			continue;
++		seq_printf(s, "  0x%02x  %6u  %3u\n", m,
++			   zx279133_eram[m].base,
++			   zx279133_eram[m].bit_len);
++	}
++	mutex_unlock(&eth->datapath_lock);
++	return 0;
+ }
+ 
+ static ssize_t zx279133_9132_write(struct file *file, const char __user *ubuf,
+ 				   size_t count, loff_t *ppos)
+ {
+-		struct seq_file *m = file->private_data;
+-		struct zx279133_eth *eth = m ? m->private : NULL;
+-		char buf[256];
+-		char *p, *tok;
+-		u32 mem, addr, val = 0;
+-		int ret;
++	struct seq_file *m = file->private_data;
++	struct zx279133_eth *eth = m ? m->private : NULL;
++	char buf[256];
++	char *p, *tok;
++	u32 mem, addr, val = 0;
++	ssize_t ret;
++
++	if (!eth)
++		return -ENODEV;
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	p = buf;
++	tok = zx279133_9132_next_token(&p);
++	if (!tok)
++		return -EINVAL;
++
++	/*
++	 * The switch's own memory, reached through the SPA's indirect window.
++	 * The memory id picks the block and the address is inside it.
++	 */
++	if (!strcmp(tok, "r") || !strcmp(tok, "w")) {
++		bool is_write = tok[0] == 'w';
+ 
+-		if (!eth)
+-				return -ENODEV;
+-		if (count >= sizeof(buf))
++		if (is_write && !capable(CAP_SYS_RAWIO))
++			return -EPERM;
++		tok = zx279133_9132_next_token(&p);
++		if (!tok || kstrtou32(tok, 0, &mem))
++			return -EINVAL;
++		tok = zx279133_9132_next_token(&p);
++		if (!tok || kstrtou32(tok, 0, &addr))
++			return -EINVAL;
++		if (mem > 0x40 || addr > 0x1ff)
++			return -EINVAL;
++		if (is_write) {
++			tok = zx279133_9132_next_token(&p);
++			if (!tok || kstrtou32(tok, 0, &val))
+ 				return -EINVAL;
+-		if (copy_from_user(buf, ubuf, count))
+-				return -EFAULT;
+-		buf[count] = '\0';
++		}
+ 
+-		p = buf;
++		mutex_lock(&eth->datapath_lock);
++		if (!eth->hardware_prepared) {
++			ret = -EAGAIN;
++			goto out_unlock;
++		}
++		if (is_write) {
++			ret = zx279133_spa_indirect_write(eth, mem, addr, val);
++			if (ret)
++				goto out_unlock;
++		}
++		ret = zx279133_spa_indirect_read(eth, mem, addr, &val);
++		if (ret)
++			goto out_unlock;
++		pr_info("9132 spa: mem %u addr %u = 0x%08x\n", mem, addr, val);
++		ret = count;
++		goto out_unlock;
++	}
++
++	/*
++	 * The SoC's own registers, read and written directly.
++	 *
++	 * The offset is relative to the network processing block's base
++	 * (0x19000000 on this board), which is the base every other offset in
++	 * this file is relative to as well: the SPA window is at +0x8000, the
++	 * XMAC0 at +0x140000, the XMAC1 at +0x180000 and the IDM at
++	 * +0x280000.
++	 */
++	if (!strcmp(tok, "reg") || !strcmp(tok, "regw") ||
++	    !strcmp(tok, "regs")) {
++		bool is_write = !strcmp(tok, "regw");
++		bool is_dump = !strcmp(tok, "regs");
++		u32 off, n = 1, i;
++
++		if (is_write && !capable(CAP_SYS_RAWIO))
++			return -EPERM;
+ 		tok = zx279133_9132_next_token(&p);
+-		if (!tok)
++		if (!tok || kstrtou32(tok, 0, &off))
++			return -EINVAL;
++		if (off & 3)
++			return -EINVAL;
++		if (off >= ZX279133_NPPT_WINDOW_SIZE)
++			return -EINVAL;
++		if (is_dump) {
++			tok = zx279133_9132_next_token(&p);
++			if (!tok || kstrtou32(tok, 0, &n))
++				return -EINVAL;
++			if (!n || n > 256)
+ 				return -EINVAL;
++			if (4 * n > ZX279133_NPPT_WINDOW_SIZE - off)
++				return -EINVAL;
++		}
++		if (is_write) {
++			tok = zx279133_9132_next_token(&p);
++			if (!tok || kstrtou32(tok, 0, &val))
++				return -EINVAL;
++		}
+ 
+-		/*
+-		 * The switch's own memory, reached through the SPA's indirect window.
+-		 * The memory id picks the block and the address is inside it.
+-		 */
+-		if (!strcmp(tok, "r") || !strcmp(tok, "w")) {
+-				bool is_write = tok[0] == 'w';
+-
+-				tok = zx279133_9132_next_token(&p);
+-				if (!tok || kstrtou32(tok, 0, &mem))
+-							return -EINVAL;
+-				tok = zx279133_9132_next_token(&p);
+-				if (!tok || kstrtou32(tok, 0, &addr))
+-							return -EINVAL;
+-				if (is_write) {
+-						tok = zx279133_9132_next_token(&p);
+-						if (!tok || kstrtou32(tok, 0, &val))
+-								return -EINVAL;
+-						ret = zx279133_spa_indirect_write(eth, mem, addr,
+-									   val);
+-						if (ret)
+-							return ret;
+-				}
+-				ret = zx279133_spa_indirect_read(eth, mem, addr, &val);
+-				if (ret)
+-							return ret;
+-				pr_info("9132 spa: mem %u addr %u = 0x%08x\n", mem, addr,
+-			val);
+-				return count;
++		mutex_lock(&eth->datapath_lock);
++		if (!eth->hardware_prepared) {
++			ret = -EAGAIN;
++			goto out_unlock;
+ 		}
++		mutex_lock(&eth->np_ind_lock);
++		if (is_write)
++			writel(val, eth->base + off);
++		for (i = 0; i < n; i++) {
++			u32 at = off + 4 * i;
++
++			val = readl(eth->base + at);
++			pr_info("soc reg 0x%08x (nppt +0x%06x) = 0x%08x\n",
++				ZX279133_NPPT_BASE + at, at, val);
++		}
++		mutex_unlock(&eth->np_ind_lock);
++		ret = count;
++		goto out_unlock;
++	}
+ 
+-		/*
+-		 * The SoC's own registers, read and written directly.
+-		 *
+-		 * The offset is relative to the network processing block's base
+-		 * (0x19000000 on this board), which is the base every other offset in
+-		 * this file is relative to as well: the SPA window is at +0x8000, the
+-		 * XMAC0 at +0x140000, the XMAC1 at +0x180000 and the IDM at
+-		 * +0x280000.
+-		 */
+-		if (!strcmp(tok, "reg") || !strcmp(tok, "regw") ||
+-				!strcmp(tok, "regs")) {
+-				bool is_write = !strcmp(tok, "regw");
+-				bool is_dump = !strcmp(tok, "regs");
+-				u32 off, n = 1, i;
+-
+-				tok = zx279133_9132_next_token(&p);
+-				if (!tok || kstrtou32(tok, 0, &off))
+-							return -EINVAL;
+-				if (off & 3)
+-							return -EINVAL;
+-				if (off >= ZX279133_NPPT_WINDOW_SIZE)
+-							return -EINVAL;
+-				if (is_dump) {
+-						tok = zx279133_9132_next_token(&p);
+-							if (!tok || kstrtou32(tok, 0, &n))
+-								return -EINVAL;
+-						if (!n || n > 256)
+-								return -EINVAL;
+-						if (off + 4 * n > ZX279133_NPPT_WINDOW_SIZE)
+-								return -EINVAL;
+-				}
+-				if (is_write) {
+-						tok = zx279133_9132_next_token(&p);
+-						if (!tok || kstrtou32(tok, 0, &val))
+-								return -EINVAL;
+-						writel(val, eth->base + off);
+-				}
+-				for (i = 0; i < n; i++) {
+-						u32 at = off + 4 * i;
+-
+-						val = readl(eth->base + at);
+-						pr_info("soc reg 0x%08x (nppt +0x%06x) = 0x%08x\n",
+-							ZX279133_NPPT_BASE + at, at, val);
+-				}
+-				return count;
++	/*
++	 * One entry of one ERAM table, by the table's id rather than by its
++	 * base block, so that a table can be read and written the way the
++	 * factory driver's own code does it - the entry is merged into the
++	 * 128-bit window it lives in, bit by bit.
++	 */
++	if (!strcmp(tok, "es") || !strcmp(tok, "eg")) {
++		u32 sdt_id, index, width, value = 0;
++		bool is_write = tok[1] == 's';
++
++		if (is_write && !capable(CAP_SYS_RAWIO))
++			return -EPERM;
++		tok = zx279133_9132_next_token(&p);
++		if (!tok || kstrtou32(tok, 0, &sdt_id))
++			return -EINVAL;
++		tok = zx279133_9132_next_token(&p);
++		if (!tok || kstrtou32(tok, 0, &index))
++			return -EINVAL;
++		tok = zx279133_9132_next_token(&p);
++		if (!tok || kstrtou32(tok, 0, &width))
++			return -EINVAL;
++		if (is_write) {
++			tok = zx279133_9132_next_token(&p);
++			if (!tok || kstrtou32(tok, 0, &value))
++				return -EINVAL;
+ 		}
+ 
+-		/*
+-		 * One entry of one ERAM table, by the table's id rather than by its
+-		 * base block, so that a table can be read and written the way the
+-		 * factory driver's own code does it - the entry is merged into the
+-		 * 128-bit window it lives in, bit by bit.
+-		 */
+-		if (!strcmp(tok, "es") || !strcmp(tok, "eg")) {
+-				u32 sdt_id, index, width, value = 0;
+-				bool is_write = tok[1] == 's';
+-
+-				tok = zx279133_9132_next_token(&p);
+-				if (!tok || kstrtou32(tok, 0, &sdt_id))
+-							return -EINVAL;
+-				tok = zx279133_9132_next_token(&p);
+-				if (!tok || kstrtou32(tok, 0, &index))
+-							return -EINVAL;
+-				tok = zx279133_9132_next_token(&p);
+-				if (!tok || kstrtou32(tok, 0, &width))
+-							return -EINVAL;
+-				if (is_write) {
+-						tok = zx279133_9132_next_token(&p);
+-						if (!tok || kstrtou32(tok, 0, &value))
+-								return -EINVAL;
+-						ret = zx279133_eram_table_set_bits(eth, sdt_id,
+-									   index, width,
+-									   value);
+-						if (ret)
+-							return ret;
+-				}
+-				ret = zx279133_eram_table_get_bits(eth, sdt_id, index, width,
+-									   &value);
+-				if (ret)
+-							return ret;
+-				pr_info("eram table 0x%02x entry %u width %u = 0x%x\n",
+-							sdt_id, index, width, value);
+-				return count;
++		mutex_lock(&eth->datapath_lock);
++		if (!eth->hardware_prepared) {
++			ret = -EAGAIN;
++			goto out_unlock;
+ 		}
++		if (is_write) {
++			ret = zx279133_eram_table_set_bits(eth, sdt_id,
++							   index, width,
++							   value);
++			if (ret)
++				goto out_unlock;
++		}
++		ret = zx279133_eram_table_get_bits(eth, sdt_id, index, width,
++						   &value);
++		if (ret)
++			goto out_unlock;
++		pr_info("eram table 0x%02x entry %u width %u = 0x%x\n",
++			sdt_id, index, width, value);
++		ret = count;
++		goto out_unlock;
++	}
+ 
+-		return -EINVAL;
++	return -EINVAL;
++
++out_unlock:
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
+ }
+ 
+ static int zx279133_9132_open(struct inode *inode, struct file *file)
+@@ -1843,7 +1911,12 @@ int zx279133_lan_vport_wan_set(struct zx279133_eth *eth, u16 vport, bool wan)
+ 	ret = zx279133_flow_offload_reset(eth);
+ 	if (ret)
+ 		goto out_unlock;
+-	if (eth->hardware_prepared) {
++	/*
++	 * On the ONU board microcode, ERAM 0x7d[59..63] are not SR1010
++	 * logical LAN ports (mem 63 is VIR_ERR_PORT); skip writing them and
++	 * only update the software role bitmap after resetting offloaded flows.
++	 */
++	if (eth->hardware_prepared && !zx279133_is_board_onu_mcode(eth)) {
+ 		ret = zx279133_lan_vport_mode_write(eth, vport, wan);
+ 		if (ret)
+ 			goto out_unlock;
+@@ -1922,19 +1995,19 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 		ret = zx279133_spa_indirect_write(eth, 10, 0, 0x00c0800b);
+ 		if (ret)
+ 			return ret;
++		ret = zx279133_spa_indirect_write(eth, 10, 1, 0x0000088e);
++		if (ret)
++			return ret;
++		ret = zx279133_spa_indirect_write(eth, 10, 10, 0x01f4000c);
++		if (ret)
++			return ret;
++		ret = zx279133_spa_indirect_write(eth, 10, 13, 0x00008008);
++		if (ret)
++			return ret;
++		ret = zx279133_spa_indirect_write(eth, 10, 19, 0x00042000);
++		if (ret)
++			return ret;
+ 	}
+-	ret = zx279133_spa_indirect_write(eth, 10, 1, 0x0000088e);
+-	if (ret)
+-		return ret;
+-	ret = zx279133_spa_indirect_write(eth, 10, 10, 0x01f4000c);
+-	if (ret)
+-		return ret;
+-	ret = zx279133_spa_indirect_write(eth, 10, 13, 0x00008008);
+-	if (ret)
+-		return ret;
+-	ret = zx279133_spa_indirect_write(eth, 10, 19, 0x00042000);
+-	if (ret)
+-		return ret;
+ 	ret = zx279133_spa_indirect_write(eth, 15, 10, 0x01f4000c);
+ 	if (ret)
+ 		return ret;
+@@ -1947,9 +2020,11 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 	ret = zx279133_spa_indirect_write(eth, 5, 13, 0x00650650);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_spa_indirect_write(eth, 5, 14, 0x00650650);
+-	if (ret)
+-		return ret;
++	if (!onu_mcode) {
++		ret = zx279133_spa_indirect_write(eth, 5, 14, 0x00650650);
++		if (ret)
++			return ret;
++	}
+ 	ret = zx279133_spa_indirect_write(eth, 5, 19, 0x00042000);
+ 	if (ret)
+ 		return ret;
+@@ -1957,6 +2032,13 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * On the ONU board microcode, ERAM 0x7d[59..63] are not SR1010
++	 * logical LAN ports (mem 63 is VIR_ERR_PORT); skip vport bringup.
++	 */
++	if (onu_mcode)
++		return 0;
++
+ 	return zx279133_lan_vport_bringup(eth);
+ }
+ 
+@@ -1984,21 +2066,25 @@ int zx279133_wan_port_bringup(struct zx279133_eth *eth)
+ 			if (ret)
+ 				return ret;
+ 		}
+-	} else {
+-		reg = (reg & ~GENMASK(23, 0)) | 0x463;
+-		ret = zx279133_spa_indirect_write(eth, 0, 0, reg);
+-		if (ret)
+-			return ret;
++		/*
++		 * On the ONU board microcode, WAN is PON0 (PPU 0), not
++		 * SR1010's switch-side XMAC1 port 6.  Skip SR1010 mem 0 word
++		 * 10, mem 6 / 0x7d[6], pkt_type runtime overrides, down_port=6
++		 * (NPPT+0x8000), and lan_up_port=6 (NPPT+0x10).
++		 */
++		return 0;
+ 	}
++	reg = (reg & ~GENMASK(23, 0)) | 0x463;
++	ret = zx279133_spa_indirect_write(eth, 0, 0, reg);
++	if (ret)
++		return ret;
+ 	ret = zx279133_spa_indirect_write(eth, 0, 10, 0x01f4000c);
+ 	if (ret)
+ 		return ret;
+ 
+-	if (!onu_mcode) {
+-		ret = zx279133_mf_port_startpc_copy(eth, 6, 0);
+-		if (ret)
+-			return ret;
+-	}
++	ret = zx279133_mf_port_startpc_copy(eth, 6, 0);
++	if (ret)
++		return ret;
+ 	ret = zx279133_proto_table_write(eth, ZX279133_WAN_PPU_PORT,
+ 					 zx279133_wan_proto_table);
+ 	if (ret)
+@@ -2039,15 +2125,11 @@ int zx279133_wan_port_bringup(struct zx279133_eth *eth)
+ 
+ 	/*
+ 	 * The SR1010 runtime pkt-type table override writes 0x00f7c000 into
+-	 * SPA mem 0x40 entries 0, 1, 128, 129.  On the ONU microcode those
+-	 * entries come from mcode_133.bin's PKT_TYPE tags and must not be
+-	 * clobbered.
++	 * SPA mem 0x40 entries 0, 1, 128, 129.
+ 	 */
+-	if (!onu_mcode) {
+-		ret = zx279133_spa_pkt_type_runtime(eth);
+-		if (ret)
+-			return ret;
+-	}
++	ret = zx279133_spa_pkt_type_runtime(eth);
++	if (ret)
++		return ret;
+ 
+ 	/* spa_set_down_port_config(6): NPPT 0x8000 bits [11:6]. */
+ 	reg = readl(eth->base + ZX279133_SPA_IPV6_CRC_MODE);
+@@ -2150,11 +2232,12 @@ static int zx279133_se_sdt_eram_write(struct zx279133_eth *eth, u32 sdt_no,
+ static int zx279133_se_parser_write(struct zx279133_eth *eth, u32 cmd,
+ 				    const u32 *data, u32 words)
+ {
+-	u32 agclk = (readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) >> 1) & 1;
+ 	u32 type = (cmd >> 9) & 7;
+-	u32 status, reg;
++	u32 agclk, status, reg;
+ 	int ret, i;
+ 
++	mutex_lock(&eth->np_ind_lock);
++	agclk = (readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) >> 1) & 1;
+ 	if (agclk)
+ 		writel(readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) & ~BIT(1),
+ 		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+@@ -2172,6 +2255,7 @@ static int zx279133_se_parser_write(struct zx279133_eth *eth, u32 cmd,
+ 	if (agclk)
+ 		writel(readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) | BIT(1),
+ 		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++	mutex_unlock(&eth->np_ind_lock);
+ 
+ 	return ret;
+ }
+@@ -2396,6 +2480,8 @@ static int zx279133_se_sdt_create(struct zx279133_eth *eth)
+ 	unsigned int i;
+ 	int ret;
+ 
++	memset(zx279133_eram, 0, sizeof(zx279133_eram));
++
+ 	/* se_age_manage_init: parser age table depth register. */
+ 	writel(2047, eth->pps_base + 0x400c4);
+ 
+@@ -2424,6 +2510,8 @@ static int zx279133_se_sdt_create(struct zx279133_eth *eth)
+ 			if (sdt_no < ZX279133_SDT_ID_MAX) {
+ 				zx279133_eram[sdt_no].base = base;
+ 				zx279133_eram[sdt_no].bit_len = bit_len;
++				zx279133_eram[sdt_no].num = b;
++				zx279133_eram[sdt_no].depth = depth;
+ 			}
+ 			ret = zx279133_se_sdt_eram_write(eth, sdt_no, depth,
+ 							 base, a);
+@@ -2542,11 +2630,12 @@ static int zx279133_se_sdt_create(struct zx279133_eth *eth)
+ 			if (ret)
+ 				return ret;
+ 		}
+-		for (idx = 0; idx < 4; idx++) {
++		for (idx = ZX279133_LAN_TRANSPORT_VID_MIN;
++		     idx <= ZX279133_LAN_TRANSPORT_VID_MAX; idx++) {
+ 			u32 node[4] = { 0, 0, 0, 0x82000000 };
+ 
+ 			ret = zx279133_smmu0_write(eth,
+-						   (ptype_base + 59 + idx) << 7,
++						   (ptype_base + idx) << 7,
+ 						   node, 4,
+ 						   ZX279133_SMMU0_CMD_WRITE);
+ 			if (ret)
+@@ -3512,13 +3601,21 @@ static void zx279133_nppu_early_restore(struct zx279133_eth *eth)
+ 
+ static void zx279133_nppu_late_prepare(struct zx279133_eth *eth)
+ {
++	u32 spa_cfg;
++
+ 	eth->nppu_late_saved[0] = readl(eth->base + ZX279133_SPA_IPV6_CRC_MODE);
+ 	eth->nppu_late_saved[1] = readl(eth->base + ZX279133_GLB_OAM_EN);
+ 
+-	writel((eth->nppu_late_saved[0] &
+-		~(ZX279133_SPA_IPV6_CRC_BIT | ZX279133_SPA_TCP_CTRL_MASK)) |
+-	       ZX279133_SPA_TCP_CTRL_VALUE << 12,
+-	       eth->base + ZX279133_SPA_IPV6_CRC_MODE);
++	spa_cfg = (eth->nppu_late_saved[0] &
++		   ~(ZX279133_SPA_IPV6_CRC_BIT | ZX279133_SPA_TCP_CTRL_MASK)) |
++		  ZX279133_SPA_TCP_CTRL_VALUE << 12;
++	/*
++	 * ONU board microcode uses Mode-1 IPv6 CRC32 (matching ERAM 0x22
++	 * ipv6_crc32_mode=1 and ACL #164); SR1010 keeps BIT(31) cleared.
++	 */
++	if (zx279133_is_board_onu_mcode(eth))
++		spa_cfg |= ZX279133_SPA_IPV6_CRC_BIT;
++	writel(spa_cfg, eth->base + ZX279133_SPA_IPV6_CRC_MODE);
+ 	writel((eth->nppu_late_saved[1] & ~ZX279133_GLB_OAM_MASK) |
+ 	       ZX279133_GLB_OAM_VALUE,
+ 	       eth->base + ZX279133_GLB_OAM_EN);
+@@ -4732,6 +4829,103 @@ static int zx279133_9132_cpu_path_init(struct zx279133_eth *eth)
+ #define ZX279133_OUTVLAN_ERAM_SDT_ID	0x23
+ #define ZX279133_PORTBIND_ERAM_SDT_ID	0x24
+ #define ZX279133_PVID_ERAM_SDT_ID	0x25
++#define ZX279133_9132_PON0_PPU		0
++#define ZX279133_9132_PORT_ISOLATE_EN	BIT(27)
++
++static int zx279133_9132_port_isolate_en_set(struct zx279133_eth *eth, u32 ppu,
++					     bool enable)
++{
++	u32 attr;
++	int ret;
++
++	mutex_lock(&eth->np_ind_lock);
++	ret = __zx279133_spa_indirect_read(eth, ppu, ZX279133_PPU_ATTR_REG,
++					   &attr);
++	if (!ret) {
++		if (enable)
++			attr |= ZX279133_9132_PORT_ISOLATE_EN;
++		else
++			attr &= ~ZX279133_9132_PORT_ISOLATE_EN;
++		ret = __zx279133_spa_indirect_write(eth, ppu,
++						    ZX279133_PPU_ATTR_REG,
++						    attr);
++	}
++	mutex_unlock(&eth->np_ind_lock);
++	if (ret)
++		return ret;
++
++	return zx279133_eram_window_patch(eth, ZX279133_MF_ERAM_SDT_ID, ppu, 0,
++					  ZX279133_9132_PORT_ISOLATE_EN,
++					  enable ? ZX279133_9132_PORT_ISOLATE_EN : 0);
++}
++
++static int zx279133_9132_isolate_apply(struct zx279133_eth *eth)
++{
++	bool isolate_en = (eth->isolated_ppu_mask | eth->br_isolated_ppu_mask) != 0;
++	u32 i, j;
++	int ret;
++
++	for (i = ZX279133_9132_UNI_PPU_FIRST;
++	     i <= ZX279133_9132_OUTERPHY_PPU; i++) {
++		u32 pon_blocked = (eth->isolated_ppu_mask & BIT(i)) ? 1 : 0;
++
++		for (j = i + 1; j <= ZX279133_9132_OUTERPHY_PPU; j++) {
++			bool blocked =
++				((eth->isolated_ppu_mask & (BIT(i) | BIT(j))) != 0) ||
++				((eth->br_isolated_ppu_mask & BIT(i)) &&
++				 (eth->br_isolated_ppu_mask & BIT(j)));
++			u32 val = blocked ? 1 : 0;
++
++			ret = zx279133_eram_table_set_bits(eth,
++							   ZX279133_ISOLATE_ERAM_SDT_ID,
++							   j | (i << 6), 1, val);
++			if (ret)
++				return ret;
++			ret = zx279133_eram_table_set_bits(eth,
++							   ZX279133_ISOLATE_ERAM_SDT_ID,
++							   i | (j << 6), 1, val);
++			if (ret)
++				return ret;
++		}
++
++		/* Block L2 bypass between standalone user ports and PON0 (PPU 0). */
++		ret = zx279133_eram_table_set_bits(eth,
++						   ZX279133_ISOLATE_ERAM_SDT_ID,
++						   ZX279133_9132_PON0_PPU | (i << 6),
++						   1, pon_blocked);
++		if (ret)
++			return ret;
++		ret = zx279133_eram_table_set_bits(eth,
++						   ZX279133_ISOLATE_ERAM_SDT_ID,
++						   i | (ZX279133_9132_PON0_PPU << 6),
++						   1, pon_blocked);
++		if (ret)
++			return ret;
++
++		/* Keep CPU port 15 unisolated to/from every user port. */
++		ret = zx279133_eram_table_set_bits(eth,
++						   ZX279133_ISOLATE_ERAM_SDT_ID,
++						   ZX279133_9132_CONDUIT_PPU | (i << 6),
++						   1, 0);
++		if (ret)
++			return ret;
++		ret = zx279133_eram_table_set_bits(eth,
++						   ZX279133_ISOLATE_ERAM_SDT_ID,
++						   i | (ZX279133_9132_CONDUIT_PPU << 6),
++						   1, 0);
++		if (ret)
++			return ret;
++	}
++
++	for (i = ZX279133_9132_UNI_PPU_FIRST;
++	     i <= ZX279133_9132_OUTERPHY_PPU; i++) {
++		ret = zx279133_9132_port_isolate_en_set(eth, i, isolate_en);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
+ 
+ static int zx279133_9132_isolate_init(struct zx279133_eth *eth)
+ {
+@@ -4781,13 +4975,89 @@ static int zx279133_9132_isolate_init(struct zx279133_eth *eth)
+ 			return ret;
+ 	}
+ 
+-	dev_info(eth->dev,
+-		 "9132 isolation matrix written: the diagonal only, %u ports\n",
+-		 64);
++	if (eth->isolated_ppu_mask | eth->br_isolated_ppu_mask) {
++		ret = zx279133_9132_isolate_apply(eth);
++		if (ret)
++			return ret;
++		dev_info(eth->dev,
++			 "9132 isolation matrix written: %u ports (isolated_ppu_mask=0x%02x, br_isolated_ppu_mask=0x%02x)\n",
++			 64, eth->isolated_ppu_mask,
++			 eth->br_isolated_ppu_mask);
++	} else {
++		dev_info(eth->dev,
++			 "9132 isolation matrix written: the diagonal only, %u ports\n",
++			 64);
++	}
+ 
+ 	return 0;
+ }
+ 
++int zx279133_9132_port_isolate_set(struct zx279133_eth *eth, u16 vid,
++				   bool isolated)
++{
++	u32 p;
++	u8 old_mask, new_mask;
++	int ret = 0;
++
++	if (vid < ZX279133_LAN_TRANSPORT_VID_MIN ||
++	    vid > ZX279133_LAN_TRANSPORT_VID_MAX)
++		return -EINVAL;
++
++	p = vid - (ZX279133_LAN_TRANSPORT_VID_MIN -
++		   ZX279133_9132_UNI_PPU_FIRST);
++
++	mutex_lock(&eth->datapath_lock);
++	old_mask = eth->isolated_ppu_mask;
++	new_mask = isolated ? (old_mask | BIT(p)) : (old_mask & ~BIT(p));
++	if (new_mask == old_mask)
++		goto out_unlock;
++
++	eth->isolated_ppu_mask = new_mask;
++	if (eth->hardware_prepared &&
++	    zx279133_eram_base_of(ZX279133_ISOLATE_ERAM_SDT_ID)) {
++		ret = zx279133_9132_isolate_apply(eth);
++		if (ret)
++			eth->isolated_ppu_mask = old_mask;
++	}
++
++out_unlock:
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
++int zx279133_9132_port_br_isolate_set(struct zx279133_eth *eth, u16 vid,
++				      bool isolated)
++{
++	u32 p;
++	u8 old_mask, new_mask;
++	int ret = 0;
++
++	if (vid < ZX279133_LAN_TRANSPORT_VID_MIN ||
++	    vid > ZX279133_LAN_TRANSPORT_VID_MAX)
++		return -EINVAL;
++
++	p = vid - (ZX279133_LAN_TRANSPORT_VID_MIN -
++		   ZX279133_9132_UNI_PPU_FIRST);
++
++	mutex_lock(&eth->datapath_lock);
++	old_mask = eth->br_isolated_ppu_mask;
++	new_mask = isolated ? (old_mask | BIT(p)) : (old_mask & ~BIT(p));
++	if (new_mask == old_mask)
++		goto out_unlock;
++
++	eth->br_isolated_ppu_mask = new_mask;
++	if (eth->hardware_prepared &&
++	    zx279133_eram_base_of(ZX279133_ISOLATE_ERAM_SDT_ID)) {
++		ret = zx279133_9132_isolate_apply(eth);
++		if (ret)
++			eth->br_isolated_ppu_mask = old_mask;
++	}
++
++out_unlock:
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
+ static int zx279133_9132_switch_tables_init(struct zx279133_eth *eth)
+ {
+ 	u32 p;
+@@ -4867,7 +5137,7 @@ static int zx279133_9132_switch_tables_init(struct zx279133_eth *eth)
+  * in it, which is what the vendor's board has too - the vendor's own table
+  * does not touch ports 9, 11, 13 or 51..63 either.
+  */
+-static const u32 zx279133_9132_port_flow[64] = {
++static const u32 __maybe_unused zx279133_9132_port_flow[64] = {
+ 	/* 0: PON0, the WAN.  1..4: the four UNI jacks. */
+ 	0x0000a6a5, 0x0000a6a5, 0x0000a6a5, 0x0000a6a5,
+ 	/* 5: XMAC0, the CPU's conduit.  6: XMAC1.  7: RGMII1. */
+@@ -4896,7 +5166,7 @@ static const u32 zx279133_9132_port_flow[64] = {
+ 	0x00000000, 0x00000000, 0x00000000,
+ };
+ 
+-static int zx279133_9132_port_flow_apply(struct zx279133_eth *eth)
++static int __maybe_unused zx279133_9132_port_flow_apply(struct zx279133_eth *eth)
+ {
+ 	unsigned int i;
+ 	int ret;
+@@ -5106,6 +5376,7 @@ err_nppu_early_restore:
+ 
+ void zx279133_np_restore(struct zx279133_eth *eth)
+ {
++	zx279133_acl164_restore_reset(eth);
+ 	zx279133_sipc_final_restore(eth);
+ 	zx279133_sdet_restore(eth);
+ 	zx279133_nppu_late_restore(eth);
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index ba377f9..f06d657 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -758,6 +758,16 @@ struct zx279133_eth {
+ 	 * from ZX279133_LAN_TRANSPORT_VID_MIN; written under datapath_lock.
+ 	 */
+ 	unsigned long lan_wan_vports;
++	/*
++	 * Per-PPU isolation bitmasks for 9132 UNI/outerphy ports 1..5
++	 * (protected by datapath_lock):
++	 *  - isolated_ppu_mask: standalone (unbridged) ports blocked from all
++	 *    other user ports and PON0 (PPU 0) in ERAM 0x1b.
++	 *  - br_isolated_ppu_mask: bridged ports with BR_ISOLATED set, blocked
++	 *    from forwarding to each other in ERAM 0x1b.
++	 */
++	u8 isolated_ppu_mask;
++	u8 br_isolated_ppu_mask;
+ 	struct zte_nppt *flow_offload;
+ 	struct zx279133_acl164_state *acl164;
+ 	struct zx279133_lan_service lan_service;
+@@ -1039,6 +1049,10 @@ int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
+ int zx279133_wan_port_bringup(struct zx279133_eth *eth);
+ void zx279133_program_spa_uc_macs(struct zx279133_eth *eth);
+ int zx279133_lan_vport_wan_set(struct zx279133_eth *eth, u16 vport, bool wan);
++int zx279133_9132_port_isolate_set(struct zx279133_eth *eth, u16 vid,
++				   bool isolated);
++int zx279133_9132_port_br_isolate_set(struct zx279133_eth *eth, u16 vid,
++				      bool isolated);
+ void zx279133_rx_mode_work(struct work_struct *work);
+ void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth,
+ 				  const unsigned char *addr);

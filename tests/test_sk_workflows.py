@@ -181,6 +181,9 @@ PUBLISH_TRIGGERS = [
     # taken out.
     "tools/check-sk-lan-egress.py",
     "tests/test_sk_lan_egress.py",
+    # The NPU hardening gate (C-01..C-20) and its positive/negative controls.
+    "tools/check-sk-npu-hardening.py",
+    "tests/test_sk_npu_hardening.py",
     "scripts/configure-sk-d840n.sh",
     "configs/sk-d840n-73.json",
     # The gate that says which of the two lines publishes, and the
@@ -209,6 +212,7 @@ SHARED_GATES = [
 PUBLISH_ONLY_GATES = [
     "tests/test_sk_image_drivers.py",
     "tests/test_sk_baked_version.py",
+    "tests/test_sk_npu_hardening.py",
 ]
 
 # The gates the retired 6.18 line used to run and that live on the 7.3 line
@@ -633,7 +637,9 @@ def main():
     failures.check(bool(bringup_required),
                    "the 7.3 release line's required list was found")
     for symbol in ("REALTEK_PHY", "NF_FLOW_TABLE", "NFT_FLOW_OFFLOAD",
-                   "CC_OPTIMIZE_FOR_SIZE"):
+                   "CC_OPTIMIZE_FOR_SIZE", "DEBUG_FS",
+                   "ZTE_ZX279133_NATIVE_DEBUG", "PPP", "PPPOE", "PPPOX",
+                   "SLHC", "IPV6"):
         failures.check(symbol in bringup_required,
                        f"the 7.3 release line requires {symbol} to be built in")
     failures.check("# CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE is not set" in board_gate,
@@ -899,6 +905,37 @@ def main():
         failures.check(bool(control_line) and
                        '--tree "$KERNEL_TREE"' in control_line[0],
                        "the RX delivery gate's controls run on the same tree")
+
+    print("\nthe 7.3 release line enforces the NPU hardening invariants")
+    failures.check((ROOT / "tools" / "check-sk-npu-hardening.py").is_file(),
+                   "the NPU hardening gate is in the repository")
+    failures.check((ROOT / "tests" / "test_sk_npu_hardening.py").is_file(),
+                   "the NPU hardening gate's controls are in the repository")
+    hard_steps = [step for step in steps_of(publish, "build")
+                  if "tools/check-sk-npu-hardening.py" in str(step.get("run") or "")]
+    failures.check(bool(hard_steps),
+                   "the 7.3 release line runs the NPU hardening gate")
+    if hard_steps:
+        names = step_names(publish, "build")
+        hard_step = str(hard_steps[0].get("name") or "")
+        failures.check(names.index("Apply the board layer") <
+                       names.index(hard_step),
+                       "the NPU hardening gate runs after Apply the board layer")
+        failures.check(names.index(hard_step) <
+                       names.index("Compile"),
+                       "the NPU hardening gate runs before the Compile step")
+        body = str(hard_steps[0].get("run") or "")
+        gate_line = [line for line in body.splitlines()
+                     if "tools/check-sk-npu-hardening.py" in line]
+        failures.check(bool(gate_line)
+                       and '--tree "$KERNEL_TREE"' in gate_line[0]
+                       and '--repo "$GITHUB_WORKSPACE"' in gate_line[0],
+                       "the NPU hardening gate runs on the build tree and repo")
+        control_line = [line for line in body.splitlines()
+                        if "tests/test_sk_npu_hardening.py" in line]
+        failures.check(bool(control_line) and
+                       '--tree "$KERNEL_TREE"' in control_line[0],
+                       "the NPU hardening gate's controls run on the same tree")
 
     # A failed build has to say why.  OpenWrt throws every sub-make's
     # stdout and stderr away unless V=s is set (include/verbose.mk), so the
@@ -1318,7 +1355,7 @@ def main():
         failures.check(bool(probes), "the probe list is not empty")
         labels = [str(p.get("label", "")) for p in probes or []]
         slices = set(re.findall(r"slice (\d+)", " ".join(labels)))
-        failures.check(slices == {"3", "4", "5", "7", "10"},
+        failures.check(slices == {"3", "4", "5", "7", "10", "11", "12", "13", "14"},
                        "the probe list covers the slices that moved code into "
                        "the tree")
         failures.check(any("conduit" in label for label in labels),

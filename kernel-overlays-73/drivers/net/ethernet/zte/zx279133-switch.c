@@ -81,6 +81,7 @@
 #include <linux/device.h>
 #include <linux/etherdevice.h>
 #include <linux/ethtool.h>
+#include <linux/if_bridge.h>
 #include <linux/iopoll.h>
 #include <linux/leds.h>
 #include <linux/mdio.h>
@@ -260,7 +261,7 @@
 #define ZX279133_XPCS_PCS_MODE_SGMII		2
 #define ZX279133_XPCS_LOW_POWER		BIT(11)
 #define ZX279133_XPCS_SPEED_SEL		BIT(13)
-#define ZX279133_XPCS_SR_MII_SPEED_MASK (BIT(13) | BIT(12) | BIT(6) | BIT(5) | BIT(0))
+#define ZX279133_SWITCH_XPCS_SR_MII_SPEED_MASK (BIT(13) | BIT(12) | BIT(6) | BIT(5) | BIT(0))
 /*
  * The SR-MII speed word, as the vendor's xpcs_set_sr_mii_ctrl_speed()
  * (np_133.ko 0x1b910) spells it out.  That function reads a byte out of a
@@ -635,6 +636,16 @@ struct zx279133_switch {
 	bool usxgmii;
 	bool dsa_registered;
 	bool datapath_ready;
+	/*
+	 * Per-port hardware isolation state (bitmask indexed by DSA port).
+	 * Standalone user ports (not set in bridged_ports) are isolated in
+	 * the 9132 ERAM 0x1b matrix via port_isolate_set() so they can only
+	 * communicate with the CPU port; bridged ports with BR_ISOLATED set
+	 * in isolated_ports are isolated from other BR_ISOLATED bridge ports
+	 * via port_br_isolate_set() while still reaching non-isolated ports.
+	 */
+	u16 bridged_ports;
+	u16 isolated_ports;
 	/*
 	 * The lane's PCS, watched.
 	 *
@@ -1037,7 +1048,9 @@ static void zx279133_switch_lane_watch(struct work_struct *work)
 			     lane_work);
 	int an_ctrl;
 	int bmcr;
+	int link_up;
 	int ret;
+	bool pcs_ok = false;
 	unsigned long period = 2000;
 
 	/*
@@ -1076,7 +1089,7 @@ static void zx279133_switch_lane_watch(struct work_struct *work)
 	 * printed only when it changes, so a boot where it never changes says
 	 * nothing at all.
 	 */
-	zx279133_switch_outerphy_link(priv);
+	link_up = zx279133_switch_outerphy_link(priv);
 
 	/*
 	 * The lane, programmed again, once, after the bring-up.
@@ -1095,40 +1108,6 @@ static void zx279133_switch_lane_watch(struct work_struct *work)
 		zx279133_switch_lane_reapply(priv,
 			"the bring-up is over");
 
-	/*
-	 * The far end's SerDes class is the one thing on this lane that the
-	 * board itself can take away, and none of the words read above tells
-	 * that apart from a lane that works: the far end's auto-negotiation
-	 * word reads the same either way (0x002d), and its mode word only
-	 * changes when the chip re-negotiates.  So the class is checked here
-	 * and put back when it is wrong.
-	 *
-	 * Every half second while the fast window lasts, and every two
-	 * seconds after it: the check is a handful of MDIO reads, and the fast
-	 * window is there to time the far end's own word, not this.
-	 *
-	 * The cadence in that sentence was right and is not what changed.  What
-	 * is wrong about the rule is what it costs: `period > 20` is every
-	 * sample once the fast window is over, which is a pass of the fix every
-	 * two seconds, and before this patch a pass was a handful of MDIO reads.
-	 * Now a pass can also restart the far end and wait for it - up to eight
-	 * seconds for the negotiation plus two for the lane word, measured at
-	 * 269.9 s → 274.3 s on 2026-10-30 - and a rule that runs every two
-	 * seconds would spend the whole boot restarting auto-negotiation.  A
-	 * lane that needs "another ten seconds" would never get them, because it
-	 * would be knocked back every two; that is how this version reads as a
-	 * false negative.
-	 *
-	 * So the fix is time based - at most one look-and-fix every 15 s - and
-	 * the restart cap inside zx279133_switch_outerphy_serdes_set() is what
-	 * bounds how much of that is spent negotiating.
-	 */
-	if (time_after_eq(jiffies, priv->lane_heal_due)) {
-		priv->lane_heal_due = jiffies + msecs_to_jiffies(15000);
-		if (!zx279133_switch_outerphy_serdes_check(priv))
-			zx279133_switch_outerphy_serdes_set(priv, true);
-	}
-
 	an_ctrl = zx279133_switch_xpcs_read(priv, MDIO_MMD_VEND2,
 					     ZX279133_XPCS_VR_MII_AN_CTRL);
 	bmcr = zx279133_switch_xpcs_read(priv, MDIO_MMD_VEND2, MII_BMCR);
@@ -1145,6 +1124,7 @@ static void zx279133_switch_lane_watch(struct work_struct *work)
 		/* A live 2500BASE-X profile does not fill VEND2 BMCR. */
 		if (pcs_type == 0x0e) {
 			priv->lane_lost = false;
+			pcs_ok = true;
 			goto rearm;
 		}
 	}
@@ -1157,6 +1137,7 @@ static void zx279133_switch_lane_watch(struct work_struct *work)
 				 bmcr < 0 ? 0xffff : (bmcr & 0xffff));
 			priv->lane_lost = false;
 		}
+		pcs_ok = an_ctrl >= 0 && bmcr >= 0;
 		goto rearm;
 	}
 
@@ -1195,6 +1176,20 @@ rearm:
 	{
 		int cls = zx279133_switch_outerphy_class(priv);
 
+		/*
+		 * Once the lane has recovered cleanly (copper link up, PCS
+		 * configured, and near/far SerDes classes matching) past the
+		 * reapply cooldown, reset the failure retry budget back to 1
+		 * (preserving the one-shot post-bring-up guard) so normal
+		 * 1G<->2.5G link switches do not exhaust
+		 * ZX279133_SWITCH_LANE_REAPPLY_MAX.
+		 */
+		if (link_up == 1 && pcs_ok && cls == priv->lane_class &&
+		    priv->lane_reapplies > 1 &&
+		    time_after(jiffies, priv->lane_reapplied +
+			       msecs_to_jiffies(ZX279133_SWITCH_LANE_REAPPLY_COOLDOWN_MS)))
+			priv->lane_reapplies = 1;
+
 		if ((cls == ZX279133_SWITCH_OUTERPHY_SERDES_MODE_1G ||
 		     cls == ZX279133_SWITCH_OUTERPHY_SERDES_MODE_2G5) &&
 		    cls != priv->lane_seen) {
@@ -1229,6 +1224,21 @@ rearm:
 	}
 
 	zx279133_lan_service_control_end(priv->service);
+
+	/*
+	 * The far end's SerDes class check and optional RTL8226 AN restart
+	 * talk exclusively to external MDIO1 and may sleep up to ~10 s while
+	 * polling AN completion (up to 8 s for AN plus 2 s for the lane word).
+	 * Keep them outside control_begin..control_end so eth->datapath_lock
+	 * is never held across MDIO1 sleeps; the restart cap inside
+	 * zx279133_switch_outerphy_serdes_set() and the 15 s interval bound
+	 * how often this path runs.
+	 */
+	if (time_after_eq(jiffies, priv->lane_heal_due)) {
+		priv->lane_heal_due = jiffies + msecs_to_jiffies(15000);
+		if (!zx279133_switch_outerphy_serdes_check(priv))
+			zx279133_switch_outerphy_serdes_set(priv, true);
+	}
 schedule_only:
 	schedule_delayed_work(&priv->lane_work, msecs_to_jiffies(period));
 }
@@ -3180,10 +3190,14 @@ static void zx279133_switch_phylink_fixed_state(struct dsa_switch *ds, int port,
 	int link;
 
 	if (port == ZX279133_SWITCH_DSA_CPU_PORT) {
-		/* The CPU port's fixed link is in the device tree. */
+		/*
+		 * The CPU port is the SoC's internal LAN fabric link and
+		 * carries the 2.5G lan1 jack as well as the 1G UNI ports.
+		 */
 		state->link = true;
-		state->speed = SPEED_1000;
+		state->speed = SPEED_2500;
 		state->duplex = DUPLEX_FULL;
+		state->interface = PHY_INTERFACE_MODE_2500BASEX;
 		return;
 	}
 
@@ -3208,10 +3222,17 @@ static void zx279133_switch_phylink_get_caps(struct dsa_switch *ds, int port,
 					     struct phylink_config *config)
 {
 	if (port == ZX279133_SWITCH_DSA_CPU_PORT) {
-		/* The CPU port is the SoC's own SGMII lane at 1G. */
+		/*
+		 * The CPU port faces the SoC's LAN conduit and carries the
+		 * 2.5G lan1 jack as well as the 1G UNI ports. Keep SGMII
+		 * alongside 2500BASE-X so both 1G and 2.5G fixed-link DT
+		 * descriptions validate cleanly.
+		 */
 		__set_bit(PHY_INTERFACE_MODE_SGMII,
 			  config->supported_interfaces);
-		config->mac_capabilities = MAC_1000FD;
+		__set_bit(PHY_INTERFACE_MODE_2500BASEX,
+			  config->supported_interfaces);
+		config->mac_capabilities = MAC_1000FD | MAC_2500FD;
 		return;
 	}
 
@@ -3291,25 +3312,95 @@ module_param_named(wan_type, zx279133_9132_wan_type, bool, 0644);
 MODULE_PARM_DESC(wan_type,
 		 "1: a DSA port that leaves the bridge becomes a WAN-typed NPPT port (the tree's rule); 0: leave the NPPT's port type alone (default)");
 
+static bool zx279133_switch_is_user_port(int port)
+{
+	return port >= ZX279133_SWITCH_DSA_PORT_MIN &&
+	       port <= ZX279133_SWITCH_DSA_PORT_MAX;
+}
+
+static int zx279133_switch_port_isolate_apply(struct zx279133_switch *priv,
+					      int port, bool isolated)
+{
+	u16 vid;
+	int ret;
+
+	if (!zx279133_switch_is_user_port(port))
+		return 0;
+
+	vid = ZX279133_RTL8372N_TRANSPORT_VID_BASE + port;
+	ret = zx279133_lan_service_port_isolate_set(priv->service, vid,
+						    isolated);
+	if (ret)
+		dev_warn(priv->dev,
+			 "failed to set 9132 hardware isolation=%d on DSA port %d (VID %u): %d\n",
+			 isolated, port, vid, ret);
+	return ret;
+}
+
+static int zx279133_switch_port_isolate_sync(struct zx279133_switch *priv,
+					     int port)
+{
+	bool bridged, br_iso;
+	u16 vid;
+	int ret;
+
+	if (!zx279133_switch_is_user_port(port))
+		return 0;
+
+	bridged = !!(priv->bridged_ports & BIT(port));
+	br_iso = !!(priv->isolated_ports & BIT(port));
+	vid = ZX279133_RTL8372N_TRANSPORT_VID_BASE + port;
+
+	ret = zx279133_switch_port_isolate_apply(priv, port, !bridged);
+	if (ret)
+		return ret;
+
+	ret = zx279133_lan_service_port_br_isolate_set(priv->service, vid,
+						       bridged && br_iso);
+	if (ret)
+		dev_warn(priv->dev,
+			 "failed to set 9132 bridge isolation=%d on DSA port %d (VID %u): %d\n",
+			 bridged && br_iso, port, vid, ret);
+	return ret;
+}
+
 static int zx279133_switch_port_bridge_join(struct dsa_switch *ds, int port,
 					     struct dsa_bridge bridge,
 					     bool *tx_fwd_offload,
 					     struct netlink_ext_ack *extack)
 {
 	struct zx279133_switch *priv = ds->priv;
+	int ret;
+
+	/* The CPU port is the SoC's own lane, not a jack: it has no PPU
+	 * whose isolation or port type could be changed.
+	 */
+	if (port == ZX279133_SWITCH_DSA_CPU_PORT)
+		return 0;
+	if (!zx279133_switch_is_user_port(port))
+		return -EINVAL;
+
+	priv->bridged_ports |= BIT(port);
+	ret = zx279133_switch_port_isolate_sync(priv, port);
+	if (ret) {
+		priv->bridged_ports &= ~BIT(port);
+		zx279133_switch_port_isolate_apply(priv, port, true);
+		return ret;
+	}
 
 	if (!zx279133_9132_wan_type)
 		return 0;
 
-	/* The CPU port is the SoC's own lane, not a jack: it has no PPU
-	 * whose type could be changed.
-	 */
-	if (port == ZX279133_SWITCH_DSA_CPU_PORT)
-		return 0;
+	ret = zx279133_lan_service_port_wan_set(priv->service,
+						ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
+						false);
+	if (ret) {
+		priv->bridged_ports &= ~BIT(port);
+		zx279133_switch_port_isolate_sync(priv, port);
+		return ret;
+	}
 
-	return zx279133_lan_service_port_wan_set(priv->service,
-						  ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
-						  false);
+	return 0;
 }
 
 static void zx279133_switch_port_bridge_leave(struct dsa_switch *ds, int port,
@@ -3317,15 +3408,72 @@ static void zx279133_switch_port_bridge_leave(struct dsa_switch *ds, int port,
 {
 	struct zx279133_switch *priv = ds->priv;
 
-	if (!zx279133_9132_wan_type)
+	if (port == ZX279133_SWITCH_DSA_CPU_PORT ||
+	    !zx279133_switch_is_user_port(port))
 		return;
 
-	if (port == ZX279133_SWITCH_DSA_CPU_PORT)
+	priv->bridged_ports &= ~BIT(port);
+	priv->isolated_ports &= ~BIT(port);
+	/*
+	 * Unconditionally isolate the port in the 9132 ERAM 0x1b matrix on
+	 * bridge leave so a standalone port (such as a WAN2 uplink) cannot
+	 * L2-forward directly to bridged LAN ports and bypass the firewall,
+	 * and clear any prior BR_ISOLATED membership.
+	 */
+	zx279133_lan_service_port_br_isolate_set(priv->service,
+						 ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
+						 false);
+	zx279133_switch_port_isolate_apply(priv, port, true);
+
+	if (!zx279133_9132_wan_type)
 		return;
 
 	zx279133_lan_service_port_wan_set(priv->service,
 					  ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
 					  true);
+}
+
+static int zx279133_switch_port_pre_bridge_flags(struct dsa_switch *ds,
+						 int port,
+						 struct switchdev_brport_flags flags,
+						 struct netlink_ext_ack *extack)
+{
+	if (!zx279133_switch_is_user_port(port))
+		return -EINVAL;
+	if (flags.mask & ~BR_ISOLATED) {
+		NL_SET_ERR_MSG_MOD(extack, "unsupported bridge port flag");
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int zx279133_switch_port_bridge_flags(struct dsa_switch *ds, int port,
+					     struct switchdev_brport_flags flags,
+					     struct netlink_ext_ack *extack)
+{
+	struct zx279133_switch *priv = ds->priv;
+	u16 prev_isolated;
+	int ret;
+
+	if (!zx279133_switch_is_user_port(port))
+		return -EINVAL;
+	if (flags.mask & ~BR_ISOLATED)
+		return -EOPNOTSUPP;
+	if (!(flags.mask & BR_ISOLATED))
+		return 0;
+
+	prev_isolated = priv->isolated_ports;
+	if (flags.val & BR_ISOLATED)
+		priv->isolated_ports |= BIT(port);
+	else
+		priv->isolated_ports &= ~BIT(port);
+
+	ret = zx279133_switch_port_isolate_sync(priv, port);
+	if (ret)
+		priv->isolated_ports = prev_isolated;
+
+	return ret;
 }
 
 /*
@@ -3350,6 +3498,16 @@ static int zx279133_switch_port_enable(struct dsa_switch *ds, int port,
 	 */
 	if (port == ZX279133_SWITCH_DSA_CPU_PORT)
 		return 0;
+
+	if (!zx279133_switch_is_user_port(port))
+		return -EINVAL;
+
+	/*
+	 * Keep standalone and BR_ISOLATED ports hardware-isolated in 9132
+	 * ERAM 0x1b whenever a user port is enabled (including after a
+	 * datapath restore on conduit open).
+	 */
+	zx279133_switch_port_isolate_sync(priv, port);
 
 	if (port == ZX279133_SWITCH_DSA_OUTER_PORT)
 		/*
@@ -3404,6 +3562,12 @@ static int zx279133_switch_port_vlan_filtering(struct dsa_switch *ds, int port,
 						bool vlan_filtering,
 						struct netlink_ext_ack *extack)
 {
+	if (vlan_filtering) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "9132 hardware VLAN filtering is not supported");
+		return -EOPNOTSUPP;
+	}
+
 	return 0;
 }
 
@@ -3700,6 +3864,7 @@ static void zx279133_switch_mdio_teardown(struct zx279133_switch *priv)
 static int zx279133_switch_setup(struct dsa_switch *ds)
 {
 	struct zx279133_switch *priv = ds->priv;
+	int port;
 	int ret;
 
 	/*
@@ -3713,6 +3878,16 @@ static int zx279133_switch_setup(struct dsa_switch *ds)
 		dev_err(ds->dev,
 			"the 9132's PHYs could not be brought onto a bus of the switch's own: %pe\n",
 			ERR_PTR(ret));
+
+	/*
+	 * Isolate all standalone user ports by default in the 9132 ERAM 0x1b
+	 * matrix until they join a bridge.  This prevents unbridged ports from
+	 * L2-forwarding directly to each other before or outside Linux bridge
+	 * membership.
+	 */
+	for (port = ZX279133_SWITCH_DSA_PORT_MIN;
+	     port <= ZX279133_SWITCH_DSA_PORT_MAX; port++)
+		zx279133_switch_port_isolate_sync(priv, port);
 
 	dev_info(ds->dev,
 		 "the 9132 is serving: the jacks are the 9132's UNI ports %u..%u (DSA ports %u..%u), the 2.5G jack is the outerphy port %u (DSA port %u), the CPU port is %u and the transport VIDs are %u..%u\n",
@@ -3743,6 +3918,8 @@ static const struct dsa_switch_ops zx279133_switch_dsa_ops = {
 	.teardown = zx279133_switch_teardown,
 	.port_bridge_join = zx279133_switch_port_bridge_join,
 	.port_bridge_leave = zx279133_switch_port_bridge_leave,
+	.port_pre_bridge_flags = zx279133_switch_port_pre_bridge_flags,
+	.port_bridge_flags = zx279133_switch_port_bridge_flags,
 	.port_enable = zx279133_switch_port_enable,
 	.port_disable = zx279133_switch_port_disable,
 	.port_vlan_filtering = zx279133_switch_port_vlan_filtering,
@@ -3821,8 +3998,12 @@ static int zx279133_switch_dsa_register(struct device *dev,
 	ds->dev = dev;
 	ds->num_ports = ZX279133_SWITCH_DSA_NUM_PORTS;
 	ds->configure_vlan_while_not_filtering = true;
-	ds->max_num_bridges = ZX279133_SWITCH_DSA_PORT_MAX -
-			      ZX279133_SWITCH_DSA_PORT_MIN + 1;
+	/*
+	 * The 9132 ERAM 0x1b isolation matrix is a single flat bitmap rather
+	 * than per-bridge FID domains. Limit hardware bridge offload to one
+	 * bridge so any additional Linux bridges stay isolated in software.
+	 */
+	ds->max_num_bridges = 1;
 	ds->ops = &zx279133_switch_dsa_ops;
 	ds->priv = priv;
 	priv->ds = ds;

@@ -86,6 +86,20 @@
 		bootargs = "console=ttyAMA0,115200n8 root=/dev/mtdblock5 rootfstype=jffs2 ro rootwait";
 	};
 
+	cpus {
+		/* &cpu_regulator is disabled below (its PWM pins p0-8/p0-9 are
+		 * wired to led-los/led-power on SK-D840N), so drop the dangling
+		 * cpu-supply phandles inherited from zx279133.dtsi.
+		 */
+		cpu@0 {
+			/delete-property/ cpu-supply;
+		};
+
+		cpu@1 {
+			/delete-property/ cpu-supply;
+		};
+	};
+
 	memory@80000000 {
 		device_type = "memory";
 		reg = <0x0 0x80000000 0x0 0x20000000>;
@@ -343,6 +357,25 @@
 
 &pvt {
 	status = "okay";
+};
+
+/* Disable the PWM controller and its PWM-backed CPU regulator on SK-D840N.
+ *
+ * zx279133.dtsi enables &pwm with pinctrl-0 = <&pwm_pins> (p0-8, p0-9,
+ * p0-12, p0-13) and leaves &cpu_regulator enabled as its consumer.  On this
+ * board, p0-8 (gpio0 9) and p0-9 (gpio0 10) are wired to led-los and
+ * led-power, and decompiled/sk-d840n-stock.dts keeps regulator@cpu disabled
+ * (with pwm pinctrl-names = "pwm", never claimed at probe).  Because
+ * pinctrl-zx279133 sets .strict = true, leaving &pwm enabled makes it claim
+ * p0-8/p0-9 at probe time and fail led-los/led-power GPIO requests with
+ * -EBUSY.
+ */
+&pwm {
+	status = "disabled";
+};
+
+&cpu_regulator {
+	status = "disabled";
 };
 
 &usb3 {
@@ -788,7 +821,10 @@
 
 			/*
 			 * The CPU port: the one that faces the conduit, on
-			 * the SoC's own SGMII lane at 1G.
+			 * the SoC's Uni SerDes lane at up to 2.5G (matching
+			 * the 2.5G lan1 port and zx279133-switch.c; phylink
+			 * caps SGMII at 1000 Mbps and rejects speed = <2500>,
+			 * so 2500base-x is used here).
 			 *
 			 * It is port 9 and not 8 because the 2.5G jack took
 			 * 8 - the user ports are a run and the CPU port is
@@ -799,10 +835,10 @@
 			port@9 {
 				reg = <9>;
 				ethernet = <&lan_cpu>;
-				phy-mode = "sgmii";
+				phy-mode = "2500base-x";
 
 				fixed-link {
-					speed = <1000>;
+					speed = <2500>;
 					full-duplex;
 				};
 			};
