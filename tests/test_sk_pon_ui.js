@@ -28,6 +28,11 @@ function hasTag(node, tag) {
 	if (!(node instanceof Element)) return false;
 	return node.tag === tag || node.children.some(child => hasTag(child, tag));
 }
+function hasClass(node, cls) {
+	if (!(node instanceof Element)) return false;
+	const names = String((node.attrs && node.attrs.class) || '').split(/\s+/);
+	return names.includes(cls) || node.children.some(child => hasClass(child, cls));
+}
 
 function fixture(scenario) {
 	const modules = {}, maps = [], polls = [], execCalls = [];
@@ -117,6 +122,8 @@ assert.equal(views.length, 9);
 			const dom = await page.render(await page.load());
 			assert.ok(dom instanceof Element, name);
 			assert.ok(!hasTag(dom, 'header'), name + ': must not render bare <header> (collides with Argon 3 header::after)');
+			assert.ok(hasClass(dom, 'skd-page-header'), name + ': must render floating .skd-page-header card');
+			assert.ok(hasClass(dom, 'skd-page-descr'), name + ': must render .skd-page-descr below header card');
 			const text = content(dom);
 			assert.ok(!/NaN|undefined|已生效/.test(text), name + ': fabricated or invalid display');
 			if (name.endsWith('overview') && !scenario.failRPC) assert.match(text, /硬件线路未接通/);
@@ -199,6 +206,8 @@ assert.equal(views.length, 9);
 
 	// CSS regression checks: guard against Argon 3 header::after overlay and inline tile gluing
 	const statusCss = fs.readFileSync(path.join(resources, 'skd840n/status.css'), 'utf8');
+	assert.match(statusCss, /--skd-raised:\s*var\(--surface-raised/, 'status.css must bind --skd-raised to Argon --surface-raised');
+	assert.match(statusCss, /\.skd-page-header\s*\{[^}]*margin:\s*0;[^}]*background:\s*var\(--skd-raised\)/s, 'status.css must render .skd-page-header as opaque top card');
 	assert.match(statusCss, /\.skd-page-header::after\s*\{[^}]*content:\s*none/, 'status.css must disable .skd-page-header::after');
 	assert.match(statusCss, /\.skd-tile\s*>\s*strong/, 'status.css must style .skd-tile > strong');
 

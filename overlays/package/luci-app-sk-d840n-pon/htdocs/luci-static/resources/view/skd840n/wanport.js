@@ -262,14 +262,14 @@ return view.extend({
 
 		return E('div', {class: 'skd-pon'}, [
 			E('div', {class: 'skd-page-header'}, [
-				E('div', {}, [
-					E('p', {class: 'skd-eyebrow'}, 'SK-D840N · ZX279133'),
+				E('div', {class: 'skd-page-title'}, [
 					E('h2', {}, 'WAN 接入口'),
-					ui.note('把面板上的任意一个网口变成第二个 WAN 口。光口恒是第一个 WAN，不在这里改。')
+					E('span', {class: 'skd-eyebrow'}, 'SK-D840N · ZX279133')
 				]),
 				E('div', {class: 'skd-refresh-controls'}, [updated,
 					E('button', {type: 'button', class: 'cbi-button', click: reloadStatus}, '刷新')])
 			]),
+			E('p', {class: 'cbi-map-descr skd-page-descr'}, '把面板上的任意一个网口变成第二个 WAN 口。光口恒是第一个 WAN，不在这里改。'),
 			banner, live, map
 		]);
 	}
