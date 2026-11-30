@@ -2,25 +2,102 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 'use strict';
 import { readfile, glob } from 'fs';
-function number(path, signed) {
-	let value = readfile(path);
-	return value != null && match(trim(value), signed ? /^-?[0-9]+$/ : /^[0-9]+$/) ? +trim(value) : null;
+
+function text_val(raw) {
+	if (raw == null) return null;
+	let v = trim(raw);
+	return v == '' ? null : v;
 }
+
+function parse_int(raw, signed) {
+	let v = text_val(raw);
+	return v != null && match(v, signed ? /^-?[0-9]+$/ : /^[0-9]+$/) ? +v : null;
+}
+
+function number(path, signed) {
+	return parse_int(readfile(path), signed);
+}
+
+function parse_tokens(raw) {
+	let out = [];
+	let v = text_val(raw);
+	if (v == null) return out;
+	for (let part in split(v, /[[:space:]]+/)) {
+		if (part != '') push(out, part);
+	}
+	return out;
+}
+
+function parse_freqs(raw) {
+	let out = [];
+	for (let tok in parse_tokens(raw)) {
+		if (match(tok, /^[0-9]+$/)) push(out, +tok);
+	}
+	return sort(out, (a, b) => a - b);
+}
+
 return { 'luci.skd840n-system': { status: { call: function() {
-	let cores = 0, temperature = null, frequency = null;
+	let cores = 0, temperature = null, voltage = null;
+	let frequency = null, min_khz = null, max_khz = null;
+	let scaling_min_khz = null, scaling_max_khz = null, setspeed_khz = null;
+	let governor = null, driver = null;
+	let available_governors = [], available_frequencies = [];
+
 	for (let line in split(readfile('/proc/stat') || '', '\n'))
-		if (match(line, /^cpu[0-9]+\s/)) cores++;
+		if (match(line, /^cpu[0-9]+[[:space:]]/)) cores++;
+
 	for (let path in glob('/sys/class/thermal/thermal_zone*') || []) {
 		let name = readfile(path + '/type');
 		if (name != null && match(trim(name), /^(soc|cpu)-thermal$/)) {
-			temperature = number(path + '/temp', true); break;
+			temperature = number(path + '/temp', true);
+			break;
 		}
 	}
+
+	for (let path in glob('/sys/class/hwmon/hwmon*') || []) {
+		let name = readfile(path + '/name');
+		if (name != null && trim(name) == 'zx279133_pvt') {
+			voltage = number(path + '/in0_input', false);
+			break;
+		}
+	}
+
 	for (let path in glob('/sys/devices/system/cpu/cpufreq/policy*') || []) {
 		frequency = number(path + '/cpuinfo_cur_freq');
 		if (frequency == null) frequency = number(path + '/scaling_cur_freq');
-		if (frequency != null) break;
+		min_khz = number(path + '/cpuinfo_min_freq');
+		max_khz = number(path + '/cpuinfo_max_freq');
+		scaling_min_khz = number(path + '/scaling_min_freq');
+		scaling_max_khz = number(path + '/scaling_max_freq');
+		setspeed_khz = parse_int(readfile(path + '/scaling_setspeed'), false);
+		governor = text_val(readfile(path + '/scaling_governor'));
+		driver = text_val(readfile(path + '/scaling_driver'));
+		available_governors = parse_tokens(readfile(path + '/scaling_available_governors'));
+		available_frequencies = parse_freqs(readfile(path + '/scaling_available_frequencies'));
+		if (frequency != null || governor != null || length(available_frequencies) > 0)
+			break;
 	}
-	return { cpu: { cores: cores || null, current_khz: frequency, frequency_control: false },
-		temperature_mC: temperature };
+
+	let controllable = governor != null
+		&& length(available_governors) > 0
+		&& length(available_frequencies) > 0;
+
+	return {
+		cpu: {
+			cores: cores || null,
+			current_khz: frequency,
+			min_khz: min_khz,
+			max_khz: max_khz,
+			scaling_min_khz: scaling_min_khz,
+			scaling_max_khz: scaling_max_khz,
+			setspeed_khz: setspeed_khz,
+			governor: governor,
+			driver: driver,
+			available_governors: available_governors,
+			available_frequencies: available_frequencies,
+			frequency_control: controllable
+		},
+		temperature_mC: temperature,
+		voltage_mV: voltage
+	};
 } } } };

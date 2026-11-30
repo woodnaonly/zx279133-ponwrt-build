@@ -26,7 +26,7 @@ function content(node) {
 }
 
 function fixture(scenario) {
-	const modules = {}, maps = [], polls = [];
+	const modules = {}, maps = [], polls = [], execCalls = [];
 	const configs = scenario.network || {};
 	const uci = {load: async () => {}, get: (config, section, option) => (configs[section] || {})[option],
 		sections: (config, type) => Object.entries(configs).filter(([, s]) => s['.type'] === type).map(([name, s]) => ({'.name': name, ...s}))};
@@ -41,12 +41,18 @@ function fixture(scenario) {
 		}
 		render() { return Promise.resolve(new Element('form', {}, this.args)); }
 	}};
-	const rpc = {declare: ({object, method}) => async () => {
+	const rpc = {declare: ({object, method}) => async (...args) => {
 		if (scenario.failRPC) throw Error('unavailable');
 		if (object === 'luci.skd840n-pon') return scenario.pon;
 		if (object === 'luci.skd840n-system') return scenario.system;
 		if (object === 'system') return {};
-		if (object === 'file' && method === 'exec') return {code: 0, stdout: scenario.exec || JSON.stringify(wanStatus), stderr: ''};
+		if (object === 'file' && method === 'exec') {
+			execCalls.push(args);
+			if (args[0] === '/usr/libexec/sk-cpu-freq') {
+				return {code: 0, stdout: scenario.cpuExec || JSON.stringify(cpuReply), stderr: ''};
+			}
+			return {code: 0, stdout: scenario.exec || JSON.stringify(wanStatus), stderr: ''};
+		}
 		if (object === 'luci-rpc' && method === 'getHostHints') return scenario.hints || {'84:47:09:5b:bd:2c': {ipaddrs: ['192.168.9.25'], ip6addrs: []}};
 		if (method === 'get_proto_handlers') return scenario.protocols || {};
 		if (method === 'dump') return [];
@@ -74,7 +80,7 @@ function fixture(scenario) {
 		}
 		return modules[name] = vm.runInContext('(function(' + names.join(',') + '){' + code + '\n})', context, {filename: name})(...values);
 	}
-	return {load, maps, polls};
+	return {load, maps, polls, execCalls};
 }
 
 // The answer of the privileged command that moves the second WAN around.
@@ -83,6 +89,11 @@ const wanStatus = {wan1: {device: 'eth0', proto: 'dhcp', metric: '10', up: true}
 	bridge: ['lan1', 'lan3', 'lan4'], primary: 'wan',
 	adaptive: {auto: '1', exclude: ''}, npu: {wan_ports: '', wan_type: 'N'},
 	mgmt_port: 'lan1', pending: false, confirmed: false};
+const cpuReply = {ok: true, applied: true, governor: 'userspace', current_khz: 1200000,
+	min_khz: 500000, max_khz: 1400000, scaling_min_khz: 500000, scaling_max_khz: 1400000,
+	setspeed_khz: 1200000, available_governors: ['userspace', 'performance', 'schedutil'],
+	available_frequencies: [500000, 688128, 900000, 1000000, 1100000, 1200000, 1300000, 1400000],
+	persisted: {enabled: true, governor: 'userspace', min_khz: 500000, max_khz: 1400000, setspeed_khz: 1200000}};
 const state = {schema: 1, platform: {model: 'SK-D840N', soc: 'ZX279133'}, capabilities: {},
 	service: {live: true, enabled: true, configuration_valid: true, engine_ready: true},
 	pon: {software_state: 'O1'}, ports: [], acceleration: {firewall4: false, flows: null}};
@@ -136,5 +147,50 @@ assert.equal(views.length, 9);
 		service: {...state.service, password: 'SECRET'}, acceleration: {password: 'SECRET'}, ports: [{name: 'eth0', mac: 'SECRET', regid: 'SECRET'}]};
 	assert.ok(!ui.diagnostics(sensitive).includes('SECRET'), 'recursive diagnostic field allowlists');
 	assert.match(ui.diagnostics(sensitive), /SK-D840N/);
-	console.log(`PASS: ${renders} view renders, menu routes, refresh, protocol discovery, read-only and credential redaction`);
+
+	// Interactive cpufreq control test: active cpufreq renders controls and invokes /usr/libexec/sk-cpu-freq
+	const cpuSystem = {
+		cpu: {
+			cores: 2, current_khz: 1000000, min_khz: 500000, max_khz: 1400000,
+			scaling_min_khz: 500000, scaling_max_khz: 1400000, setspeed_khz: 1000000,
+			governor: 'userspace', driver: 'cpufreq-dt',
+			available_governors: ['userspace', 'performance', 'schedutil'],
+			available_frequencies: [500000, 688128, 900000, 1000000, 1100000, 1200000, 1300000, 1400000],
+			frequency_control: true
+		},
+		temperature_mC: 50200, voltage_mV: 926
+	};
+	const cpuTest = fixture({pon: state, system: cpuSystem});
+	const cpuPage = cpuTest.load('view/skd840n/cpu');
+	const cpuDom = await cpuPage.render(await cpuPage.load());
+	const cpuText = content(cpuDom);
+	assert.match(cpuText, /CPU 频率调节/);
+	assert.match(cpuText, /926 mV/);
+	assert.match(cpuText, /应用调频/);
+	assert.ok(!/无可用的 cpufreq/.test(cpuText), 'must not show unavailable banner when cpufreq is active');
+	function findButton(node, label) {
+		if (!(node instanceof Element)) return null;
+		if (node.tag === 'button' && content(node).includes(label)) return node;
+		for (const child of node.children) {
+			const hit = findButton(child, label);
+			if (hit) return hit;
+		}
+		return null;
+	}
+	const applyBtn = findButton(cpuDom, '应用调频');
+	assert.ok(applyBtn && typeof applyBtn.handlers.click === 'function', 'apply button present');
+	applyBtn.handlers.click();
+	await new Promise(r => setTimeout(r, 10));
+	assert.equal(cpuTest.execCalls.length, 1);
+	assert.equal(cpuTest.execCalls[0][0], '/usr/libexec/sk-cpu-freq');
+	assert.equal(cpuTest.execCalls[0][1][0], 'set');
+
+	// Read-only account keeps cpufreq controls disabled
+	const roCpuTest = fixture({pon: state, system: cpuSystem, writable: false});
+	const roCpuPage = roCpuTest.load('view/skd840n/cpu');
+	const roCpuDom = await roCpuPage.render(await roCpuPage.load());
+	assert.match(content(roCpuDom), /只读/);
+	assert.equal(findButton(roCpuDom, '应用调频').disabled, true);
+
+	console.log(`PASS: ${renders} view renders, menu routes, refresh, protocol discovery, cpufreq control, read-only and credential redaction`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

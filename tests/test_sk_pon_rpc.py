@@ -12,10 +12,11 @@ RPC = ROOT / "overlays/package/luci-app-sk-d840n-pon/root/usr/share/rpcd/ucode"
 
 def check_posix_ere_sources():
     """Ensure musl POSIX ERE compatibility: no PCRE/JS escapes in ucode regexes."""
-    pon_src = (RPC / "luci.skd840n-pon").read_text(encoding="utf-8")
-    for forbidden in (r"\d", r"\s", r"\b"):
-        assert forbidden not in pon_src, f"Non-POSIX-ERE escape {forbidden!r} in luci.skd840n-pon"
-    assert r"/\r?\n/" not in pon_src, "Non-POSIX-ERE /\\r?\\n/ in luci.skd840n-pon"
+    for name in ("luci.skd840n-pon", "luci.skd840n-system"):
+        src = (RPC / name).read_text(encoding="utf-8")
+        for forbidden in (r"\d", r"\s", r"\b"):
+            assert forbidden not in src, f"Non-POSIX-ERE escape {forbidden!r} in {name}"
+        assert r"/\r?\n/" not in src, f"Non-POSIX-ERE /\\r?\\n/ in {name}"
 
 
 def run_tests(ucode):
@@ -37,12 +38,11 @@ def run_tests(ucode):
             program.write_text(
                 "import { readfile as read_fixture, glob as glob_fixture, stat as stat_fixture } from 'fs';\n"
                 + "const FIXTURE = " + json.dumps(str(fixture)) + ";\n"
-                + "function readfile(p) { return read_fixture(FIXTURE + p); }\n"
+                + "function readfile(p) { return substr(p, 0, length(FIXTURE)) == FIXTURE ? read_fixture(p) : read_fixture(FIXTURE + p); }\n"
                 + "function glob(p) { return glob_fixture(FIXTURE + p); }\n"
                 + "function stat(p) { return stat_fixture(FIXTURE + p); }\n"
-                # glob produces absolute fixture paths; avoid prefixing them twice.
                 + "let api = (function() {\n"
-                + source.replace("readfile(path +", "read_fixture(path +").replace("number(path +", "number(substr(path, length(FIXTURE)) +")
+                + source
                 + "\n})();\nprint(sprintf('%J', api[" + json.dumps(name) + "][" + json.dumps(method) + "].call()));\n",
                 encoding="utf-8",
             )
@@ -88,8 +88,33 @@ def run_tests(ucode):
         cpu = call("luci.skd840n-system")
         assert cpu["cpu"]["cores"] == 2 and cpu["cpu"]["current_khz"] is None
         assert cpu["temperature_mC"] == -5000 and cpu["cpu"]["frequency_control"] is False
+        assert cpu["voltage_mV"] is None
+        assert cpu["cpu"]["available_governors"] == [] and cpu["cpu"]["available_frequencies"] == []
+        write("/sys/class/hwmon/hwmon1/name", "zx279133_pvt\n")
+        write("/sys/class/hwmon/hwmon1/in0_input", "926\n")
         write("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq", "900000\n")
-        assert call("luci.skd840n-system")["cpu"]["current_khz"] == 900000
+        partial_cpu = call("luci.skd840n-system")
+        assert partial_cpu["cpu"]["current_khz"] == 900000
+        assert partial_cpu["cpu"]["frequency_control"] is False
+        assert partial_cpu["voltage_mV"] == 926
+        write("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_cur_freq", "1000000\n")
+        write("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_min_freq", "500000\n")
+        write("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq", "1400000\n")
+        write("/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq", "500000\n")
+        write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "1400000\n")
+        write("/sys/devices/system/cpu/cpufreq/policy0/scaling_setspeed", "1000000\n")
+        write("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", "userspace\n")
+        write("/sys/devices/system/cpu/cpufreq/policy0/scaling_driver", "cpufreq-dt\n")
+        write("/sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors", "userspace performance schedutil \n")
+        write("/sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies", "1400000 500000 1000000 688128\n")
+        full_cpu = call("luci.skd840n-system")
+        assert full_cpu["cpu"]["frequency_control"] is True
+        assert full_cpu["cpu"]["current_khz"] == 1000000
+        assert full_cpu["cpu"]["governor"] == "userspace"
+        assert full_cpu["cpu"]["driver"] == "cpufreq-dt"
+        assert full_cpu["cpu"]["available_governors"] == ["userspace", "performance", "schedutil"]
+        assert full_cpu["cpu"]["available_frequencies"] == [500000, 688128, 1000000, 1400000]
+        assert call("luci.skd840n-pon")["capabilities"]["cpu_frequency_control"] is True
 
         # Multi-protocol PON mode, caps, SerDes, BOSA optical telemetry, and OAM status
         write("/sys/class/net/eth0/pon_mode", "configured=10gepon_asym active=10gepon_asym family=ieee\n")

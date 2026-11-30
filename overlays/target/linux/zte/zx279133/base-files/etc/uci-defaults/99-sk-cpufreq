@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Enable /etc/init.d/sk-cpufreq and ensure /etc/config/sk_cpu exists.
+# Creating the rc.d symlink here avoids relying on git symlinks on Windows.
+mkdir -p /etc/rc.d
+ln -sf ../init.d/sk-cpufreq /etc/rc.d/S19sk-cpufreq
+
+if [ -n "${IPKG_INSTROOT:-}" ] || [ -n "${PKG_ROOT:-}" ] || [ -n "${CI:-}" ]; then
+	exit 0
+fi
+
+if [ ! -f /etc/config/sk_cpu ]; then
+	{
+		echo "config settings 'cpu'"
+		echo "	option enabled '0'"
+		echo "	option governor 'userspace'"
+		echo "	option min_khz '500000'"
+		echo "	option max_khz '1400000'"
+		echo "	option setspeed_khz '1000000'"
+	} >/etc/config/sk_cpu
+fi
+
+if [ -x /etc/init.d/sk-cpufreq ]; then
+	/etc/init.d/sk-cpufreq start
+fi
+exit 0

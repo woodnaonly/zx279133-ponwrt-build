@@ -1,0 +1,19 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Restore persisted CPU frequency policy on SK-D840N (ZX279133) at boot.
+
+START=19
+
+start() {
+	[ -x /usr/libexec/sk-cpu-freq ] || return 0
+	/usr/libexec/sk-cpu-freq apply >/dev/null 2>&1 || true
+}
+
+reload() {
+	start
+}
+
+stop() {
+	return 0
+}

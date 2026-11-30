@@ -19,23 +19,33 @@ assert set(acl) == {"luci-app-sk-d840n-pon", "luci-skd840n-system"}
 # for.  One named program, one method, no wildcard - and the helper
 # checks its own arguments (the device has to be one of the panel jacks,
 # the primary one of the two WANs).
-ALLOWED_EXEC = {"/usr/libexec/sk-wan-switch": ["exec"]}
-for role in acl.values():
+ALLOWED_EXEC = {
+    "/usr/libexec/sk-wan-switch": ["exec"],
+    "/usr/libexec/sk-cpu-freq": ["exec"],
+}
+ROLE_ALLOWED_EXEC = {
+    "luci-app-sk-d840n-pon": {"/usr/libexec/sk-wan-switch": ["exec"]},
+    "luci-skd840n-system": {"/usr/libexec/sk-cpu-freq": ["exec"]},
+}
+for role_name, role in acl.items():
     for access in ("read", "write"):
         grants = role.get(access, {})
         files = grants.get("file", {})
-        assert not files or files == ALLOWED_EXEC, (role, access, files)
+        assert not files or files == ROLE_ALLOWED_EXEC[role_name], (role_name, access, files)
         assert not (set(grants) - {"ubus", "uci", "file"})
         assert "*" not in json.dumps(grants)
-# The write scope: the uci sections the page owns - the PON's own, the
-# network's, and the WAN policy file - and the one program it may run.
-# Nothing else: no other section, no other program, no wildcard.
+# The write scope: each role owns only its dedicated UCI sections and its single
+# allowlisted helper binary. Nothing else: no other section, no other program, no wildcard.
 assert acl["luci-app-sk-d840n-pon"]["write"] == {
     "uci": ["pon", "network", "sk_wan"],
     "ubus": {"file": ["exec"]},
-    "file": ALLOWED_EXEC,
+    "file": ROLE_ALLOWED_EXEC["luci-app-sk-d840n-pon"],
 }
-assert "write" not in acl["luci-skd840n-system"]
+assert acl["luci-skd840n-system"]["write"] == {
+    "uci": ["sk_cpu"],
+    "ubus": {"file": ["exec"]},
+    "file": ROLE_ALLOWED_EXEC["luci-skd840n-system"],
+}
 for route, node in menu.items():
     if node["action"]["type"] == "view":
         assert (PACKAGE / "htdocs/luci-static/resources/view" / (node["action"]["path"] + ".js")).is_file(), route

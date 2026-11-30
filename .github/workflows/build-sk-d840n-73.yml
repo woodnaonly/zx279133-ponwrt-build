@@ -186,6 +186,9 @@ on:
       # kernel tree, and its controls prove each check still bites on regression.
       - tools/check-sk-npu-hardening.py
       - tests/test_sk_npu_hardening.py
+      # CPU frequency scaling helper sandbox tests (governor/OPP validation,
+      # non-overlapping window ordering, UCI persistence and fail-closed checks).
+      - tests/test_sk_cpufreq.py
       # The control that says the prepare step's content check still bites:
       # the prepare decides what tree the build compiles, so a change to it
       # changes what the build checks.
@@ -463,6 +466,9 @@ jobs:
           # read the committed configuration file back.
           python3 tests/test_sk_wan_switch.py
           python3 tests/test_sk_wan_adapt.py
+          # CPU frequency scaling helper: validate live OPP/governor allowlists,
+          # safe min/max write ordering, UCI persistence and fail-closed paths.
+          python3 tests/test_sk_cpufreq.py
           # The NPPT port types: a PPPoE WAN makes its port WAN-type and a
           # DHCP one does not, and a port that has to change back does.
           python3 tests/test_sk_wan_ports.py

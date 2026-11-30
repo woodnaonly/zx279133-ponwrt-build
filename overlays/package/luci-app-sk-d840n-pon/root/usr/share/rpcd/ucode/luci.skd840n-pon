@@ -285,6 +285,10 @@ function status() {
 	let bosa_mask = caps_kv ? int_val(caps_kv.bosa) : null;
 	let optical = bosa_info();
 	let oam_tx = transport_file('/sys/class/net/eth0/oam_transport');
+	let cpufreq_gov = text('/sys/devices/system/cpu/cpufreq/policy0/scaling_governor');
+	let cpufreq_avail = text('/sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies');
+	let cpufreq_govs = text('/sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors');
+	let cpu_freq_ctrl = cpufreq_gov != null && cpufreq_avail != null && cpufreq_govs != null;
 	return {
 		schema: 1,
 		queried_at: time(),
@@ -296,7 +300,7 @@ function status() {
 			all_pon_modes: true,
 			pon_transport: false,
 			hardware_offload_control: false,
-			cpu_frequency_control: false
+			cpu_frequency_control: cpu_freq_ctrl
 		},
 		service: svc,
 		transport: transport_file('/sys/class/net/eth0/omci_transport'),

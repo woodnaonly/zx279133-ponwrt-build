@@ -9,5 +9,5 @@
   "admin/onu/acceleration": {"title":"硬件加速","order":60,"action":{"type":"view","path":"skd840n/acceleration"}},
   "admin/onu/diagnostics": {"title":"诊断","order":70,"action":{"type":"view","path":"skd840n/diagnostics"}},
   "admin/network/pon": {"action":{"type":"alias","path":"admin/onu/config"},"depends":{"acl":["luci-app-sk-d840n-pon"]}},
-  "admin/system/cpu": {"title":"CPU 状态","order":15,"action":{"type":"view","path":"skd840n/cpu"},"depends":{"acl":["luci-skd840n-system"]}}
+  "admin/system/cpu": {"title":"CPU 调频","order":15,"action":{"type":"view","path":"skd840n/cpu"},"depends":{"acl":["luci-skd840n-system"]}}
 }

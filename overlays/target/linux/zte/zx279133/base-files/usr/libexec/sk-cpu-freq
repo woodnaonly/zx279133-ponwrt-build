@@ -1,0 +1,407 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Bounded CPU frequency scaling helper for Skyworth SK-D840N (ZX279133).
+#
+# Why this is a separate program:
+#   rpcd/ucode plugins in this repository stay strictly read-only (enforced by
+#   tests/test_sk_pon_contract.py). Every sysfs frequency write and UCI
+#   persistence step goes through this single allowlisted helper, which
+#   validates every governor and frequency against the live kernel's cpufreq
+#   tables and writes min/max/governor/setspeed in a non-overlapping order.
+#
+# Subcommands:
+#   status
+#   set --governor <gov> [--min <khz>] [--max <khz>] [--setspeed <khz>] [--persist <0|1>]
+#   apply
+#   reset [--persist <0|1>]
+#
+# Every reply is a single JSON object carrying "ok": true|false.
+
+set -eu
+
+PREFIX=${SKC_PREFIX:-}
+SYSFS_ROOT=${SKC_SYSFS:-/sys}
+UCI=${SKC_UCI:-uci}
+UCI_DIR="$PREFIX/etc/config"
+RUNDIR="$PREFIX/run"
+LOCKDIR="$RUNDIR/sk-cpu-freq.lock"
+LOCK_HELD=0
+
+json_escape() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g' | tr '\r\n' '  '
+}
+
+die() {
+	printf '{"ok":false,"error":"%s"}\n' "$(json_escape "$1")"
+	exit 1
+}
+
+release_lock() {
+	if [ "$LOCK_HELD" = 1 ]; then
+		rm -rf "$LOCKDIR" 2>/dev/null || true
+		LOCK_HELD=0
+	fi
+}
+
+acquire_lock() {
+	mkdir -p "$RUNDIR" 2>/dev/null || die "cannot create $RUNDIR"
+	i=0
+	while ! mkdir "$LOCKDIR" 2>/dev/null; do
+		if [ -f "$LOCKDIR/pid" ]; then
+			owner=$(cat "$LOCKDIR/pid" 2>/dev/null || true)
+			case "$owner" in
+			''|*[!0-9]*) rm -rf "$LOCKDIR" 2>/dev/null || true ;;
+			*)
+				if ! kill -0 "$owner" 2>/dev/null; then
+					rm -rf "$LOCKDIR" 2>/dev/null || true
+				fi
+				;;
+			esac
+		fi
+		i=$((i + 1))
+		[ "$i" -lt 30 ] || die "another cpufreq operation is in progress"
+		sleep 0.1 2>/dev/null || sleep 1
+	done
+	printf '%s\n' "$$" >"$LOCKDIR/pid" 2>/dev/null || true
+	LOCK_HELD=1
+	trap 'release_lock' EXIT INT TERM
+}
+
+read_trim() {
+	[ -r "$1" ] || return 1
+	tr '\r\n' '  ' <"$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+is_uint() {
+	case "${1:-}" in
+	''|*[!0-9]*) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+is_gov_token() {
+	case "${1:-}" in
+	''|*[!a-zA-Z0-9_-]*) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+in_list() {
+	needle=$1
+	shift
+	for item in "$@"; do
+		[ "$item" = "$needle" ] && return 0
+	done
+	return 1
+}
+
+find_policy() {
+	for p in "$SYSFS_ROOT"/devices/system/cpu/cpufreq/policy*; do
+		if [ -d "$p" ] && [ -r "$p/scaling_governor" ] \
+			&& [ -r "$p/scaling_available_governors" ] \
+			&& [ -r "$p/scaling_available_frequencies" ]; then
+			printf '%s\n' "$p"
+			return 0
+		fi
+	done
+	return 1
+}
+
+read_policy_lists() {
+	POL=$1
+	AVAIL_GOVS=$(read_trim "$POL/scaling_available_governors" || true)
+	AVAIL_FREQS=$(read_trim "$POL/scaling_available_frequencies" || true)
+	HW_MIN=$(read_trim "$POL/cpuinfo_min_freq" || true)
+	HW_MAX=$(read_trim "$POL/cpuinfo_max_freq" || true)
+	[ -n "$AVAIL_GOVS" ] || return 1
+	[ -n "$AVAIL_FREQS" ] || return 1
+	is_uint "$HW_MIN" || return 1
+	is_uint "$HW_MAX" || return 1
+	return 0
+}
+
+uci_get() {
+	"$UCI" -c "$UCI_DIR" -q get "$1" 2>/dev/null || true
+}
+
+persist_uci() {
+	p_enabled=$1
+	p_gov=$2
+	p_min=$3
+	p_max=$4
+	p_set=$5
+	mkdir -p "$UCI_DIR" 2>/dev/null || die "cannot create $UCI_DIR"
+	if [ ! -f "$UCI_DIR/sk_cpu" ]; then
+		{
+			echo "config settings 'cpu'"
+			echo "	option enabled '0'"
+			echo "	option governor 'userspace'"
+			echo "	option min_khz '500000'"
+			echo "	option max_khz '1400000'"
+			echo "	option setspeed_khz '1000000'"
+		} >"$UCI_DIR/sk_cpu" || die "cannot initialize $UCI_DIR/sk_cpu"
+	fi
+	"$UCI" -c "$UCI_DIR" set sk_cpu.cpu=settings || die "uci set sk_cpu.cpu failed"
+	"$UCI" -c "$UCI_DIR" set "sk_cpu.cpu.enabled=$p_enabled" || die "uci set enabled failed"
+	"$UCI" -c "$UCI_DIR" set "sk_cpu.cpu.governor=$p_gov" || die "uci set governor failed"
+	"$UCI" -c "$UCI_DIR" set "sk_cpu.cpu.min_khz=$p_min" || die "uci set min_khz failed"
+	"$UCI" -c "$UCI_DIR" set "sk_cpu.cpu.max_khz=$p_max" || die "uci set max_khz failed"
+	if is_uint "$p_set"; then
+		"$UCI" -c "$UCI_DIR" set "sk_cpu.cpu.setspeed_khz=$p_set" || die "uci set setspeed_khz failed"
+	fi
+	"$UCI" -c "$UCI_DIR" commit sk_cpu || die "uci commit sk_cpu failed"
+}
+
+json_str_array() {
+	out=""
+	for tok in $1; do
+		[ -n "$out" ] && out="$out,"
+		out="$out\"$(json_escape "$tok")\""
+	done
+	printf '[%s]' "$out"
+}
+
+json_num_array() {
+	out=""
+	for tok in $1; do
+		is_uint "$tok" || continue
+		[ -n "$out" ] && out="$out,"
+		out="$out$tok"
+	done
+	printf '[%s]' "$out"
+}
+
+json_num_or_null() {
+	if is_uint "${1:-}"; then
+		printf '%s' "$1"
+	else
+		printf 'null'
+	fi
+}
+
+json_str_or_null() {
+	if [ -n "${1:-}" ]; then
+		printf '"%s"' "$(json_escape "$1")"
+	else
+		printf 'null'
+	fi
+}
+
+emit_state() {
+	pol=$1
+	extra=$2
+	cur=$(read_trim "$pol/cpuinfo_cur_freq" || true)
+	is_uint "$cur" || cur=$(read_trim "$pol/scaling_cur_freq" || true)
+	smin=$(read_trim "$pol/scaling_min_freq" || true)
+	smax=$(read_trim "$pol/scaling_max_freq" || true)
+	gov=$(read_trim "$pol/scaling_governor" || true)
+	drv=$(read_trim "$pol/scaling_driver" || true)
+	spd=$(read_trim "$pol/scaling_setspeed" || true)
+	is_uint "$spd" || spd=""
+	u_en=$(uci_get sk_cpu.cpu.enabled)
+	u_gov=$(uci_get sk_cpu.cpu.governor)
+	u_min=$(uci_get sk_cpu.cpu.min_khz)
+	u_max=$(uci_get sk_cpu.cpu.max_khz)
+	u_spd=$(uci_get sk_cpu.cpu.setspeed_khz)
+
+	printf '{"ok":true%s,"driver":%s,"governor":%s,"current_khz":%s,"min_khz":%s,"max_khz":%s,"scaling_min_khz":%s,"scaling_max_khz":%s,"setspeed_khz":%s,"available_governors":%s,"available_frequencies":%s,"persisted":{"enabled":%s,"governor":%s,"min_khz":%s,"max_khz":%s,"setspeed_khz":%s}}\n' \
+		"$extra" \
+		"$(json_str_or_null "$drv")" \
+		"$(json_str_or_null "$gov")" \
+		"$(json_num_or_null "$cur")" \
+		"$(json_num_or_null "$HW_MIN")" \
+		"$(json_num_or_null "$HW_MAX")" \
+		"$(json_num_or_null "$smin")" \
+		"$(json_num_or_null "$smax")" \
+		"$(json_num_or_null "$spd")" \
+		"$(json_str_array "$AVAIL_GOVS")" \
+		"$(json_num_array "$AVAIL_FREQS")" \
+		"$([ "$u_en" = "1" ] && printf 'true' || printf 'false')" \
+		"$(json_str_or_null "$u_gov")" \
+		"$(json_num_or_null "$u_min")" \
+		"$(json_num_or_null "$u_max")" \
+		"$(json_num_or_null "$u_spd")"
+}
+
+apply_policy_values() {
+	pol=$1
+	gov=$2
+	min_khz=$3
+	max_khz=$4
+	setspeed_khz=$5
+
+	is_gov_token "$gov" || die "invalid governor name"
+	# shellcheck disable=SC2086
+	in_list "$gov" $AVAIL_GOVS || die "unsupported governor: $gov"
+
+	is_uint "$min_khz" || die "invalid min frequency"
+	is_uint "$max_khz" || die "invalid max frequency"
+	# shellcheck disable=SC2086
+	in_list "$min_khz" $AVAIL_FREQS || die "unsupported min frequency: $min_khz"
+	# shellcheck disable=SC2086
+	in_list "$max_khz" $AVAIL_FREQS || die "unsupported max frequency: $max_khz"
+	[ "$min_khz" -le "$max_khz" ] || die "min frequency exceeds max frequency"
+
+	if [ "$gov" = "userspace" ]; then
+		is_uint "$setspeed_khz" || die "userspace governor requires setspeed"
+		# shellcheck disable=SC2086
+		in_list "$setspeed_khz" $AVAIL_FREQS || die "unsupported setspeed frequency: $setspeed_khz"
+		[ "$setspeed_khz" -ge "$min_khz" ] && [ "$setspeed_khz" -le "$max_khz" ] \
+			|| die "setspeed must be within [min, max]"
+	fi
+
+	# Widen bounds first so moving to a non-overlapping [min, max] never hits -EINVAL.
+	printf '%s\n' "$HW_MAX" >"$pol/scaling_max_freq" 2>/dev/null || die "failed to widen scaling_max_freq"
+	printf '%s\n' "$HW_MIN" >"$pol/scaling_min_freq" 2>/dev/null || die "failed to widen scaling_min_freq"
+
+	printf '%s\n' "$gov" >"$pol/scaling_governor" 2>/dev/null || die "failed to set scaling_governor"
+
+	# Narrow to target range: max first (always >= HW_MIN), then min (always <= max).
+	printf '%s\n' "$max_khz" >"$pol/scaling_max_freq" 2>/dev/null || die "failed to set scaling_max_freq"
+	printf '%s\n' "$min_khz" >"$pol/scaling_min_freq" 2>/dev/null || die "failed to set scaling_min_freq"
+
+	if [ "$gov" = "userspace" ]; then
+		printf '%s\n' "$setspeed_khz" >"$pol/scaling_setspeed" 2>/dev/null \
+			|| die "failed to set scaling_setspeed"
+	fi
+}
+
+cmd_status() {
+	pol=$(find_policy) || die "no cpufreq policy available"
+	read_policy_lists "$pol" || die "cpufreq policy tables unreadable"
+	emit_state "$pol" ""
+}
+
+cmd_set() {
+	gov=""
+	min_khz=""
+	max_khz=""
+	setspeed_khz=""
+	persist="1"
+
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		--governor) [ "$#" -ge 2 ] || die "missing --governor value"; gov=$2; shift 2 ;;
+		--min) [ "$#" -ge 2 ] || die "missing --min value"; min_khz=$2; shift 2 ;;
+		--max) [ "$#" -ge 2 ] || die "missing --max value"; max_khz=$2; shift 2 ;;
+		--setspeed) [ "$#" -ge 2 ] || die "missing --setspeed value"; setspeed_khz=$2; shift 2 ;;
+		--persist) [ "$#" -ge 2 ] || die "missing --persist value"; persist=$2; shift 2 ;;
+		*) die "unknown option: $1" ;;
+		esac
+	done
+
+	case "$persist" in
+	0|1) ;;
+	*) die "invalid --persist value (expected 0 or 1)" ;;
+	esac
+
+	acquire_lock
+	pol=$(find_policy) || die "no cpufreq policy available"
+	read_policy_lists "$pol" || die "cpufreq policy tables unreadable"
+
+	[ -n "$min_khz" ] || min_khz=$HW_MIN
+	[ -n "$max_khz" ] || max_khz=$HW_MAX
+	apply_policy_values "$pol" "$gov" "$min_khz" "$max_khz" "$setspeed_khz"
+
+	if [ "$persist" = "1" ]; then
+		persist_uci "1" "$gov" "$min_khz" "$max_khz" "$setspeed_khz"
+	else
+		u_en=$(uci_get sk_cpu.cpu.enabled)
+		if [ "$u_en" = "1" ]; then
+			persist_uci "0" "$gov" "$min_khz" "$max_khz" "$setspeed_khz"
+		fi
+	fi
+
+	emit_state "$pol" ",\"applied\":true"
+}
+
+cmd_apply() {
+	enabled=$(uci_get sk_cpu.cpu.enabled)
+	if [ "$enabled" != "1" ]; then
+		printf '{"ok":true,"applied":false,"reason":"disabled"}\n'
+		return 0
+	fi
+	acquire_lock
+	pol=$(find_policy) || {
+		printf '{"ok":true,"applied":false,"reason":"unavailable"}\n'
+		return 0
+	}
+	read_policy_lists "$pol" || die "cpufreq policy tables unreadable"
+
+	gov=$(uci_get sk_cpu.cpu.governor)
+	min_khz=$(uci_get sk_cpu.cpu.min_khz)
+	max_khz=$(uci_get sk_cpu.cpu.max_khz)
+	setspeed_khz=$(uci_get sk_cpu.cpu.setspeed_khz)
+	[ -n "$min_khz" ] || min_khz=$HW_MIN
+	[ -n "$max_khz" ] || max_khz=$HW_MAX
+
+	apply_policy_values "$pol" "$gov" "$min_khz" "$max_khz" "$setspeed_khz"
+	emit_state "$pol" ",\"applied\":true"
+}
+
+pick_default_freq() {
+	# Prefer 1000 MHz (board stock boot rate); fall back to highest <= 1000 MHz, then first.
+	# shellcheck disable=SC2086
+	if in_list "1000000" $AVAIL_FREQS; then
+		printf '1000000\n'
+		return 0
+	fi
+	best=""
+	first=""
+	for f in $AVAIL_FREQS; do
+		is_uint "$f" || continue
+		[ -n "$first" ] || first=$f
+		if [ "$f" -le 1000000 ]; then
+			if [ -z "$best" ] || [ "$f" -gt "$best" ]; then
+				best=$f
+			fi
+		fi
+	done
+	printf '%s\n' "${best:-$first}"
+}
+
+cmd_reset() {
+	persist="1"
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		--persist) [ "$#" -ge 2 ] || die "missing --persist value"; persist=$2; shift 2 ;;
+		*) die "unknown option: $1" ;;
+		esac
+	done
+	case "$persist" in
+	0|1) ;;
+	*) die "invalid --persist value (expected 0 or 1)" ;;
+	esac
+
+	acquire_lock
+	pol=$(find_policy) || die "no cpufreq policy available"
+	read_policy_lists "$pol" || die "cpufreq policy tables unreadable"
+
+	gov="userspace"
+	# shellcheck disable=SC2086
+	if ! in_list "$gov" $AVAIL_GOVS; then
+		for g in $AVAIL_GOVS; do
+			gov=$g
+			break
+		done
+	fi
+	def_freq=$(pick_default_freq)
+
+	apply_policy_values "$pol" "$gov" "$HW_MIN" "$HW_MAX" "$def_freq"
+	if [ "$persist" = "1" ]; then
+		persist_uci "0" "$gov" "$HW_MIN" "$HW_MAX" "$def_freq"
+	fi
+	emit_state "$pol" ",\"applied\":true,\"reset\":true"
+}
+
+CMD=${1:-}
+[ -n "$CMD" ] || die "usage: sk-cpu-freq <status|set|apply|reset>"
+shift
+case "$CMD" in
+status) cmd_status "$@" ;;
+set) cmd_set "$@" ;;
+apply) cmd_apply "$@" ;;
+reset) cmd_reset "$@" ;;
+*) die "unknown command: $CMD" ;;
+esac

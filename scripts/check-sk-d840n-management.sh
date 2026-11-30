@@ -20,7 +20,8 @@ python3 tools/check-sk-offload.py --root "$ROOT" --manifest "$MANIFEST"
 for file in usr/sbin/zxpond etc/init.d/zxpond sbin/fw4 etc/init.d/firewall etc/config/firewall \
 	usr/sbin/nft usr/share/rpcd/ucode/luci.skd840n-pon usr/share/rpcd/ucode/luci.skd840n-system \
 	usr/share/rpcd/acl.d/luci-app-sk-d840n-pon.json usr/share/luci/menu.d/luci-app-sk-d840n-pon.json \
-	www/luci-static/resources/skd840n/ui.js; do
+	www/luci-static/resources/skd840n/ui.js www/luci-static/resources/skd840n/cpufreq.js \
+	usr/libexec/sk-cpu-freq etc/init.d/sk-cpufreq etc/config/sk_cpu; do
 	[ -s "$ROOT/$file" ] || { echo "Image root is missing $file"; exit 1; }
 done
 for view in overview hardware config internet iptv acceleration diagnostics cpu; do

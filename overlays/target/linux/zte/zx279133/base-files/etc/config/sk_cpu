@@ -1,0 +1,9 @@
+# SK-D840N (ZX279133) CPU frequency scaling persistence.
+# Disabled by default so stock boot keeps the kernel default (userspace @ 1000 MHz).
+# Set enabled '1' via LuCI (System -> CPU) or /usr/libexec/sk-cpu-freq to apply at boot.
+config settings 'cpu'
+	option enabled '0'
+	option governor 'userspace'
+	option min_khz '500000'
+	option max_khz '1400000'
+	option setspeed_khz '1000000'

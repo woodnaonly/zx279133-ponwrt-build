@@ -1,24 +1,39 @@
 {
   "luci-app-sk-d840n-pon": {
-    "description":"Manage SK-D840N ONU configuration and read bounded status",
+    "description": "Manage SK-D840N ONU configuration and read bounded status",
     "read": {
       "ubus": {
-        "luci.skd840n-pon":["status","offload_status"],"system":["board"],
-        "luci-rpc":["getBoardJSON","getHostHints","getNetworkDevices"],
-        "network":["get_proto_handlers"],"network.device":["status"],"network.interface":["dump"],
-        "file":["exec"]
+        "luci.skd840n-pon": ["status", "offload_status"],
+        "system": ["board"],
+        "luci-rpc": ["getBoardJSON", "getHostHints", "getNetworkDevices"],
+        "network": ["get_proto_handlers"],
+        "network.device": ["status"],
+        "network.interface": ["dump"],
+        "file": ["exec"]
       },
-      "file": {"/usr/libexec/sk-wan-switch": ["exec"]},
-      "uci":["pon","network","firewall","sk_wan"]
+      "file": { "/usr/libexec/sk-wan-switch": ["exec"] },
+      "uci": ["pon", "network", "firewall", "sk_wan"]
     },
-    "write":{
-      "uci":["pon","network","sk_wan"],
-      "ubus":{"file":["exec"]},
-      "file": {"/usr/libexec/sk-wan-switch": ["exec"]}
+    "write": {
+      "uci": ["pon", "network", "sk_wan"],
+      "ubus": { "file": ["exec"] },
+      "file": { "/usr/libexec/sk-wan-switch": ["exec"] }
     }
   },
   "luci-skd840n-system": {
-    "description":"Read SK-D840N CPU and thermal state; no frequency writes",
-    "read":{"ubus":{"luci.skd840n-system":["status"]}}
+    "description": "Read SK-D840N CPU and thermal state and apply bounded cpufreq policy",
+    "read": {
+      "ubus": {
+        "luci.skd840n-system": ["status"],
+        "file": ["exec"]
+      },
+      "file": { "/usr/libexec/sk-cpu-freq": ["exec"] },
+      "uci": ["sk_cpu"]
+    },
+    "write": {
+      "uci": ["sk_cpu"],
+      "ubus": { "file": ["exec"] },
+      "file": { "/usr/libexec/sk-cpu-freq": ["exec"] }
+    }
   }
 }
