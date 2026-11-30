@@ -1639,7 +1639,9 @@ jobs:
           reported="DEVMEM STRICT_DEVMEM IO_STRICT_DEVMEM DETECT_HUNG_TASK SOFTLOCKUP_DETECTOR IKCONFIG IKCONFIG_PROC VETH"
           for s in $required; do
             grep -qx "CONFIG_$s=y" "$KC" || {
-              echo "::error::CONFIG_$s is not built into the kernel" >&2
+              st=$( { grep -m1 -E "^(CONFIG_$s=|# CONFIG_$s is not set$)" "$KC"; } || true )
+              [ -n "$st" ] || st="CONFIG_$s <not mentioned in .config at all>"
+              echo "::error::CONFIG_$s is not built into the kernel (actual: $st)" >&2
               echo "    config file: $KC" >&2
               echo "    --- the failing symbol, on its own ---" >&2
               dump_config_state "$s" >&2

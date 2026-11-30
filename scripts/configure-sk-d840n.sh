@@ -647,11 +647,16 @@ pin_y_build() {
 		exit 1; }
 }
 pin_y_build KERNEL_DEVMEM
-# Same merge-order guard for DEBUG_FS: if the build-root .config carries
-# "# CONFIG_KERNEL_DEBUG_FS is not set", OpenWrt appends it after $KCFG and
-# disables debugfs (breaking ACL #164, 9132 console, fnoffload, PON serdes
-# and ZTE_ZX279133_NATIVE_DEBUG).
+# Same merge-order guard for DEBUG_FS, ZTE_ZX279133_NATIVE_DEBUG, and IPV6:
+# OpenWrt's include/kernel-defaults.mk appends every CONFIG_KERNEL_* line of
+# the build-root .config (prefix stripped) AFTER target/linux/**/config-*.
+# target/linux/zte/image/Config.in declares KERNEL_ZTE_ZX279133_NATIVE_DEBUG
+# with "default y if PACKAGE_npu-debug", so without PACKAGE_npu-debug defconfig
+# emits "# CONFIG_KERNEL_ZTE_ZX279133_NATIVE_DEBUG is not set" and overrides
+# the config-7.3 pin unless pinned here too.
 pin_y_build KERNEL_DEBUG_FS
+pin_y_build KERNEL_ZTE_ZX279133_NATIVE_DEBUG
+pin_y_build KERNEL_IPV6
 # The fragment pin for DYNAMIC_DEBUG above is not enough on its own, and this
 # is the DEVMEM trap again.  LINUX_CONF_CMD runs "$(LINUX_CONF_CMD) >
 # .config.target" (the fragments) and then appends every CONFIG_KERNEL_* line
