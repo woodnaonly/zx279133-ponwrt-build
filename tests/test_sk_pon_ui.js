@@ -24,6 +24,10 @@ class Element {
 function content(node) {
 	return node instanceof Element ? [node.textContent, ...node.children.map(content)].join(' ') : String(node);
 }
+function hasTag(node, tag) {
+	if (!(node instanceof Element)) return false;
+	return node.tag === tag || node.children.some(child => hasTag(child, tag));
+}
 
 function fixture(scenario) {
 	const modules = {}, maps = [], polls = [], execCalls = [];
@@ -112,6 +116,7 @@ assert.equal(views.length, 9);
 			const test = fixture(scenario), page = test.load(name);
 			const dom = await page.render(await page.load());
 			assert.ok(dom instanceof Element, name);
+			assert.ok(!hasTag(dom, 'header'), name + ': must not render bare <header> (collides with Argon 3 header::after)');
 			const text = content(dom);
 			assert.ok(!/NaN|undefined|已生效/.test(text), name + ': fabricated or invalid display');
 			if (name.endsWith('overview') && !scenario.failRPC) assert.match(text, /硬件线路未接通/);
@@ -191,6 +196,11 @@ assert.equal(views.length, 9);
 	const roCpuDom = await roCpuPage.render(await roCpuPage.load());
 	assert.match(content(roCpuDom), /只读/);
 	assert.equal(findButton(roCpuDom, '应用调频').disabled, true);
+
+	// CSS regression checks: guard against Argon 3 header::after overlay and inline tile gluing
+	const statusCss = fs.readFileSync(path.join(resources, 'skd840n/status.css'), 'utf8');
+	assert.match(statusCss, /\.skd-page-header::after\s*\{[^}]*content:\s*none/, 'status.css must disable .skd-page-header::after');
+	assert.match(statusCss, /\.skd-tile\s*>\s*strong/, 'status.css must style .skd-tile > strong');
 
 	console.log(`PASS: ${renders} view renders, menu routes, refresh, protocol discovery, cpufreq control, read-only and credential redaction`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

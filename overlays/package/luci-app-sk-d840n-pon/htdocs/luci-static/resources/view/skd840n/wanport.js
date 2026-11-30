@@ -261,7 +261,7 @@ return view.extend({
 		poll.add(reloadStatus, 5);
 
 		return E('div', {class: 'skd-pon'}, [
-			E('header', {class: 'skd-page-header'}, [
+			E('div', {class: 'skd-page-header'}, [
 				E('div', {}, [
 					E('p', {class: 'skd-eyebrow'}, 'SK-D840N · ZX279133'),
 					E('h2', {}, 'WAN 接入口'),

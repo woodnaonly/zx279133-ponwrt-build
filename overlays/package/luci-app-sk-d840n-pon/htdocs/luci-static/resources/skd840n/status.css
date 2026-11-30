@@ -11,8 +11,9 @@
 	min-width: 0;
 }
 .skd-pon *, .skd-pon *::before, .skd-pon *::after { box-sizing: border-box; }
-.skd-pon .skd-page-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; margin: 8px 0 24px; }
-.skd-pon .skd-page-header h2 { margin: 0; padding: 0; border: 0; font-size: 26px; font-weight: 600; letter-spacing: -.025em; }
+.skd-pon .skd-page-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; margin: 8px 0 24px; color: var(--skd-text); }
+.skd-pon .skd-page-header::before, .skd-pon .skd-page-header::after { content: none; display: none; }
+.skd-pon .skd-page-header h2 { margin: 0; padding: 0; border: 0; color: var(--skd-text); font-size: 26px; font-weight: 600; letter-spacing: -.025em; }
 .skd-pon .skd-eyebrow { color: var(--skd-accent); font-size: 11px; font-weight: 600; letter-spacing: .14em; margin: 0 0 8px; }
 .skd-pon .skd-page-header .skd-note { max-width: 56em; margin-bottom: 0; }
 .skd-pon .skd-refresh-controls, .skd-pon .skd-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
@@ -24,13 +25,15 @@
 }
 .skd-pon .skd-live > div > .skd-card { margin: 18px 0; }
 .skd-pon .skd-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 20px; }
-.skd-pon .skd-card-head h3 { margin: 0; padding: 0; border: 0; color: var(--skd-text); font-size: 16px; font-weight: 600; }
-.skd-pon .skd-page-header h2, .skd-pon .skd-card-head h3, .skd-pon .skd-link-state h3 { background: none; box-shadow: none; border-radius: 0; width: auto; }
+.skd-pon .skd-card-head h3, .skd-pon .skd-card > h3 { margin: 0; padding: 0; border: 0; color: var(--skd-text); font-size: 16px; font-weight: 600; }
+.skd-pon .skd-card > h3 { margin-bottom: 16px; }
+.skd-pon .skd-page-header h2, .skd-pon .skd-card-head h3, .skd-pon .skd-card > h3, .skd-pon .skd-link-state h3 { background: none; box-shadow: none; border-radius: 0; width: auto; }
 .skd-pon .skd-card .skd-card { background: var(--skd-inset); border: 0; box-shadow: none; }
-.skd-pon .skd-tile { background: linear-gradient(120deg, var(--skd-surface), var(--skd-inset)); }
-.skd-pon .skd-tile dt { color: var(--skd-muted); font-size: 12px; font-weight: normal; }
-.skd-pon .skd-tile dd { margin: 12px 0 0; font-size: 24px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-.skd-pon .skd-tile .skd-note { margin-bottom: 0; }
+.skd-pon .skd-tile { display: flex; flex-direction: column; gap: 8px; background: linear-gradient(120deg, var(--skd-surface), var(--skd-inset)); }
+.skd-pon .skd-tile > span, .skd-pon .skd-tile dt { display: block; margin: 0; color: var(--skd-muted); font-size: 12px; font-weight: normal; line-height: 1.4; }
+.skd-pon .skd-tile > strong, .skd-pon .skd-tile dd { display: block; margin: 0; font-size: 20px; font-weight: 600; line-height: 1.35; color: var(--skd-text); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.skd-pon .skd-tile dd { margin-top: 8px; }
+.skd-pon .skd-tile .skd-note { margin: 0; }
 .skd-pon .skd-link-panel { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(240px, 1fr); gap: 24px; border-top: 3px solid var(--skd-accent); }
 .skd-pon .skd-link-state { align-self: center; min-width: 0; }
 .skd-pon .skd-link-state h3 { display: flex; align-items: center; gap: 12px; margin: 0; padding: 0; border: 0; font-size: 21px; line-height: 1.5; font-weight: 600; }

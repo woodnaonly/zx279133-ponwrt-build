@@ -26,7 +26,7 @@ function page(title, description, initial, refresh, render, extra) {
 	function reload() { return refresh().then(display).catch(function() { display(null); }); }
 	display(initial);
 	poll.add(reload, 5);
-	return E('div', {class: 'skd-pon'}, [E('header', {class: 'skd-page-header'}, [E('div', {}, [E('p', {class: 'skd-eyebrow'}, 'SK-D840N · ZX279133'), E('h2', {}, title), note(description)]),
+	return E('div', {class: 'skd-pon'}, [E('div', {class: 'skd-page-header'}, [E('div', {}, [E('p', {class: 'skd-eyebrow'}, 'SK-D840N · ZX279133'), E('h2', {}, title), note(description)]),
 		E('div', {class: 'skd-refresh-controls'}, [updated, E('button', {type: 'button', class: 'cbi-button', click: reload}, '刷新')])]), live, extra || '']);
 }
 function domContent(node, child) { while (node.firstChild) node.removeChild(node.firstChild); node.appendChild(child); }
