@@ -32,6 +32,9 @@ STUBS = r'''
 #define LED_OFF 0
 #define LED_FULL 255
 #define ZXPON_O5 5
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - __builtin_offsetof(type, member)))
 #define to_delayed_work(ptr) container_of(ptr, struct delayed_work, work)
 #define msecs_to_jiffies(ms) (ms)
@@ -47,12 +50,14 @@ struct zx279133_eth {
     struct gpio_desc *opsd_gpio;
     struct led_trigger *los_trigger;
 };
-struct net_device { int carrier; };
+struct net_device { int carrier; int refs; };
 struct zxpon { int state; };
 static struct zxpon zx_state;
-static int zx_pon_lock, notes, light, scheduled, delay, cancelled, stopped, unregistered;
+static int zx_pon_lock, zx_alive, notes, light, scheduled, delay, cancelled, stopped, unregistered;
 static struct net_device *zx_wan;
 static struct led_trigger *zx_green;
+static void dev_hold(struct net_device *dev) { dev->refs++; }
+static void dev_put(struct net_device *dev) { dev->refs--; }
 static int gpiod_get_value_cansleep(struct gpio_desc *gpio) { return gpio->value; }
 static void led_trigger_event(struct led_trigger *trigger, int brightness) {
     if (!trigger) return;
@@ -118,9 +123,9 @@ int main(void) {
     zx279133_pon_led_work(&eth.pon_led_work.work);
     CHECK(scheduled == previous);
 
-    zx_green = &pon; zx_wan = &wan; wan.carrier = 0;
+    zx_alive = 1; zx_green = &pon; zx_wan = &wan; wan.carrier = 0; wan.refs = 0;
     zx_state.state = ZXPON_O5; zxpon_apply_carrier();
-    CHECK(wan.carrier == 1 && pon_lamp == LED_FULL);
+    CHECK(wan.carrier == 1 && pon_lamp == LED_FULL && wan.refs == 0);
     zx_state.state = 1; zxpon_apply_carrier();
     CHECK(wan.carrier == 0 && pon_lamp == LED_OFF);
     pon.subscriber = 0; pon_lamp = LED_OFF;
@@ -161,7 +166,8 @@ def main():
     assert 'led_trigger_register_simple("zx279133-los"' in main_c
     assert 'led_trigger_register_simple("zx279133-pon"' in pon_c
     assert 'devm_add_action_or_reset(dev, zx279133_pon_cleanup, eth)' in main_c
-    assert pon_c.index('unregister_netdevice_notifier(&zxpon_net_nb)') < pon_c.index('led_trigger_unregister_simple(zx_green)')
+    assert (pon_c.index('unregister_netdevice_notifier(&zxpon_net_nb)')
+            < pon_c.index('led_trigger_unregister_simple('))
     source = STUBS + '\n'.join([
         function(main_c, 'static void zx279133_pon_led_work('),
         function(main_c, 'static void zx279133_pon_led_cancel('),
