@@ -117,6 +117,7 @@ def test_shell_scripts_syntax_and_lf() -> None:
         REPO / "overlays/target/linux/zte/zx279133/base-files/etc/uci-defaults/13_zte-dhcp-duid-ll",
         REPO / "overlays/package/network/config/netifd/files/etc/init.d/network",
         REPO / "overlays/package/network/services/ppp/files/ppp.sh",
+        REPO / "overlays/package/network/services/ppp/files/lib/netifd/ppp6-up",
     )
     for script in scripts:
         raw = script.read_bytes()
@@ -263,6 +264,103 @@ def test_network_init_and_package_patches() -> None:
     assert "'VLAN', '8021q', '8021ad'" in fw4_patch
 
 
+def test_ppp6_up_static_dhcpv6_guard() -> None:
+    sh = find_sh()
+    script = REPO / "overlays/package/network/services/ppp/files/lib/netifd/ppp6-up"
+    body = script.read_text(encoding="utf-8")
+    assert "check_static_dhcpv6()" in body
+    assert 'Skip dynamic ${PPP_IPPARAM}_6' in body
+
+    def run_case(sections: list[tuple[str, dict[str, str]]]) -> tuple[str, str]:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            fake_funcs = tdp / "functions.sh"
+            fake_proto = tdp / "netifd-proto.sh"
+            fake_net = tdp / "network"
+            ubus_log = tdp / "ubus.log"
+            logger_log = tdp / "logger.log"
+            fake_net.write_text("# mocked uci network\n", encoding="utf-8", newline="\n")
+
+            fake_proto.write_text(
+                "proto_init_update() { :; }\n"
+                "proto_set_keep() { :; }\n"
+                "proto_add_ipv6_address() { :; }\n"
+                "proto_send_update() { :; }\n"
+                "json_init() { JSON_OUT=''; }\n"
+                'json_add_string() { JSON_OUT="$JSON_OUT $1=$2"; }\n'
+                'json_add_boolean() { JSON_OUT="$JSON_OUT $1=$2"; }\n'
+                "json_close_object() { :; }\n"
+                'json_dump() { printf "%s" "$JSON_OUT"; }\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            sec_names = " ".join(name for name, _ in sections)
+            assigns = []
+            for name, opts in sections:
+                for k, v in opts.items():
+                    assigns.append(f"CFG_{name}_{k}='{v}'")
+            fake_funcs.write_text(
+                "config_load() {\n"
+                f"  SECS='{sec_names}'\n"
+                + "".join(f"  {line}\n" for line in assigns)
+                + "}\n"
+                'config_foreach() { fn="$1"; for s in $SECS; do "$fn" "$s"; done; }\n'
+                'config_get() { eval "$1=\\${CFG_${2}_${3}:-}"; }\n'
+                'config_get_bool() { eval "_v=\\${CFG_${2}_${3}:-}"; [ -z "$_v" ] && _v="$4"; eval "$1=\\"$_v\\""; }\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+
+            patched = (
+                body.replace("/lib/netifd/netifd-proto.sh", fake_proto.as_posix())
+                .replace("/lib/functions.sh", fake_funcs.as_posix())
+                .replace("/etc/config/network", fake_net.as_posix())
+                .replace("/etc/ppp/ip-up.d", (tdp / "no-ip-up.d").as_posix())
+            )
+            harness = tdp / "run.sh"
+            harness.write_text(
+                "#!/bin/sh\n"
+                "fw3() { return 1; }\n"
+                f'logger() {{ printf "%s\\n" "$*" >> "{logger_log.as_posix()}"; }}\n'
+                f'ubus() {{ printf "%s\\n" "$*" >> "{ubus_log.as_posix()}"; }}\n'
+                "IFNAME=pppoe-wan\n"
+                "AUTOIPV6=1\n"
+                "set -- pppoe-wan tty 0 10.0.0.1 10.0.0.2 wan\n"
+                + patched.split("\n", 1)[1],
+                encoding="utf-8",
+                newline="\n",
+            )
+            env = os.environ.copy()
+            env["PATH"] = str(Path(sh).parent) + os.pathsep + env.get("PATH", "")
+            r = subprocess.run([sh, str(harness)], capture_output=True, text=True, env=env)
+            assert r.returncode == 0, f"ppp6-up harness failed: {r.stderr}"
+            u = ubus_log.read_text(encoding="utf-8").strip() if ubus_log.exists() else ""
+            lg = logger_log.read_text(encoding="utf-8").strip() if logger_log.exists() else ""
+            return u, lg
+
+    # 1. Active static wan6 bound to @wan -> skips dynamic wan_6
+    u, lg = run_case([("wan6", {"proto": "dhcpv6", "device": "@wan"})])
+    assert u == "", f"expected no dynamic wan_6, got: {u}"
+    assert "Skip dynamic wan_6: static dhcpv6 interface 'wan6' already bound to @wan" in lg
+
+    # 2. Active static wan6 using legacy ifname='@wan' -> skips dynamic wan_6
+    u, lg = run_case([("wan6", {"proto": "dhcpv6", "ifname": "@wan"})])
+    assert u == "", f"expected no dynamic wan_6 for legacy ifname, got: {u}"
+    assert "Skip dynamic wan_6: static dhcpv6 interface 'wan6' already bound to @wan" in lg
+
+    # 3. Disabled static wan6 -> still creates dynamic wan_6
+    u, _ = run_case([("wan6", {"proto": "dhcpv6", "device": "@wan", "disabled": "1"})])
+    assert "add_dynamic" in u and "name=wan_6" in u
+
+    # 4. auto='0' static wan6 -> still creates dynamic wan_6
+    u, _ = run_case([("wan6", {"proto": "dhcpv6", "device": "@wan", "auto": "0"})])
+    assert "add_dynamic" in u and "name=wan_6" in u
+
+    # 5. No static dhcpv6 on @wan -> creates dynamic wan_6
+    u, _ = run_case([("wan", {"proto": "pppoe", "device": "eth0"})])
+    assert "add_dynamic" in u and "name=wan_6" in u
+
+
 def main() -> int:
     tests = (
         test_local_manifest_and_patches,
@@ -270,6 +368,7 @@ def main() -> int:
         test_shell_scripts_syntax_and_lf,
         test_duid_ll_migration_state_machine,
         test_ppp_syncdial_silence,
+        test_ppp6_up_static_dhcpv6_guard,
         test_network_init_and_package_patches,
     )
     for fn in tests:

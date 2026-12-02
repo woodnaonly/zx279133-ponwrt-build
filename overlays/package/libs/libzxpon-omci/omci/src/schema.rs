@@ -473,6 +473,7 @@ const MULTICAST_GEM_ATTRIBUTES: &[AttributeDefinition] = &[
     AttributeDefinition::read_write(7, 2).required(7),
     AttributeDefinition::read_write(8, 1).required(9),
     AttributeDefinition::read_write_table(9, 12),
+    AttributeDefinition::read_write_table(10, 24),
 ];
 
 const OMCI_ATTRIBUTES: &[AttributeDefinition] = &[
@@ -489,7 +490,7 @@ const MULTICAST_OPERATIONS_ATTRIBUTES: &[AttributeDefinition] = &[
     AttributeDefinition::read_write(6, 4).required(6),
     AttributeDefinition::read_write_table(7, 24),
     AttributeDefinition::read_write_table(8, 24),
-    AttributeDefinition::read_only_table(9, 1),
+    AttributeDefinition::read_only_table(9, 10),
     AttributeDefinition::read_write(10, 1).required(10),
     AttributeDefinition::read_write(11, 4).required(11),
     AttributeDefinition::read_write(12, 4).required(15),
@@ -505,6 +506,8 @@ const MULTICAST_SUBSCRIBER_ATTRIBUTES: &[AttributeDefinition] = &[
     AttributeDefinition::read_write(3, 2).required(3),
     AttributeDefinition::read_write(4, 4).required(5),
     AttributeDefinition::read_write(5, 1).required(9),
+    AttributeDefinition::read_write_table(6, 20),
+    AttributeDefinition::read_write_table(7, 22),
 ];
 
 const MULTICAST_MONITOR_ATTRIBUTES: &[AttributeDefinition] = &[
@@ -512,8 +515,8 @@ const MULTICAST_MONITOR_ATTRIBUTES: &[AttributeDefinition] = &[
     AttributeDefinition::read_only(2, 4),
     AttributeDefinition::read_only(3, 4),
     AttributeDefinition::read_only(4, 4),
-    AttributeDefinition::read_only_table(5, 1),
-    AttributeDefinition::read_only_table(6, 1),
+    AttributeDefinition::read_only_table(5, 24),
+    AttributeDefinition::read_only_table(6, 58),
 ];
 
 const VEIP_ATTRIBUTES: &[AttributeDefinition] = &[
@@ -894,7 +897,7 @@ pub static MANAGED_ENTITIES: &[ManagedEntityDefinition] = &[
         class_id: CLASS_MULTICAST_SUBSCRIBER_CONFIG,
         name: "Multicast subscriber configuration info",
         origin: ManagedEntityOrigin::Olt,
-        actions: ACTIONS_OLT_RW,
+        actions: ACTIONS_OLT_TABLE,
         attributes: MULTICAST_SUBSCRIBER_ATTRIBUTES,
     },
     ManagedEntityDefinition {

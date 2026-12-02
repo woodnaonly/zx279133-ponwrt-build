@@ -9,9 +9,9 @@
       "path": "src/mib.rs",
       "upstream_path": "airoha-pon-daemons/src/src/omci/mib.rs",
       "upstream_blob": "56e3c6c5f676d87a8fc86c2ac5ca609d80ae51b7",
-      "local_blob": "715f0301eed4f711be20995dbeb0cb3827227ff7",
-      "local_sha256": "2f4ead3146318965b8ce778e130df4d9c829b79877dd740b355098168116757a",
-      "local_changes": "TCONT 预算 16->31、GEM 端口 256->248（板子的 TCONT 与端口数）；新增 enhanced_security_enabled / reset_security_session / loid_auth_status / update_queue_bindings；GRAPH_CLASSES 10->13；新增 valid_extended_vlan_row 与 VLAN 档位默认值"
+      "local_blob": "8382f6abde6850ae570e2cd5762e6539eb955b82",
+      "local_sha256": "0365cb197b8e70cacd634ef564682c5abd5283a374762f8700b9e0b0bf0b5c48",
+      "local_changes": "TCONT 预算 16->31、GEM 端口 256->248（板子的 TCONT 与端口数）；新增 enhanced_security_enabled / reset_security_session / loid_auth_status / update_queue_bindings；GRAPH_CLASSES 10->13；新增 valid_extended_vlan_row 与 VLAN 档位默认值；修复 ME 309 ACL 仅解析 Part 0（防 IPv6 Part 1/2 污染 MVLAN）与 G.988 表控制删行（ME 281/309/310）；补齐 ME 332 HMAC-SHA-256 协商与 32B 双向认证"
     },
     {
       "path": "src/protocol.rs",
@@ -33,17 +33,17 @@
       "path": "src/schema.rs",
       "upstream_path": "airoha-pon-daemons/src/src/omci/schema.rs",
       "upstream_blob": "b1dfe8eb9a1afd1f793a7cc21869fcd7b4b6aee8",
-      "local_blob": "b1dfe8eb9a1afd1f793a7cc21869fcd7b4b6aee8",
-      "local_sha256": "c70fc47db65a54a6f4cc33398dc6f722de30f786380a2094c576ff60b46ebe3a",
-      "local_changes": "与上游逐字节相同（未做任何本地改动）"
+      "local_blob": "582f351b64749febc1b98017906d7be73db6d751",
+      "local_sha256": "546916cae8ce5a317603af6a94168456a4985f6086e2a5886f0c945658446563",
+      "local_changes": "补齐华为 OLT 组播 G.988 表定义：ME 281 attr 10（24B IPv6 组播表）、ME 310 attr 6/7（20B/22B 表及 GET_NEXT）、ME 309 attr 9（10B）与 ME 311 attr 5/6（24B/58B）只读表行长"
     },
     {
       "path": "src/security.rs",
       "upstream_path": "airoha-pon-daemons/src/src/omci/security.rs",
       "upstream_blob": "2927694647745d747c847f2577e3e0d106d724b3",
-      "local_blob": "ea5ee884a414fdcc3e8bfbce2632b6d728a03070",
-      "local_sha256": "054bddf3bb6896f7f5c294610f32d265d21f7fa9d98d4ecb0e6fc380a36a5af7",
-      "local_changes": "aes_cmac 改为带 key 的实现，去掉写死的 ENHANCED_PSK 与 onu_random_challenge：密钥改由 UCI 的 omci_psk 提供"
+      "local_blob": "f4d47d76fd232e501e03f9277b3552d57aa89853",
+      "local_sha256": "bafe02f43e304a25e833cdeb1d4b707078790c52a45433a7da21501b01339d31",
+      "local_changes": "aes_cmac 改为带 key 的实现，去掉写死的 ENHANCED_PSK 与 onu_random_challenge：密钥改由 UCI 的 omci_psk 提供；新增零依赖纯 Rust SHA-256 与 HMAC-SHA-256（ME 332 华为 MA5800 支持）"
     },
     {
       "path": "src/wire.rs",

@@ -819,15 +819,62 @@ impl Mib {
                 .get_mut(&index)
                 .expect("attribute was validated above");
             if is_table {
-                let key = value[..8].to_vec();
-                if value[8..].iter().all(|byte| *byte == 0xff) {
-                    attribute.table_rows.remove(&key);
-                } else {
-                    if request.class_id == CLASS_EXTENDED_VLAN_TAGGING && index == 6
-                        && !attribute.table_rows.contains_key(&key) && attribute.table_rows.len() == 32 {
-                        return Response::new(request, 1);
+                if request.class_id == CLASS_MULTICAST_GEM_INTERWORKING_TP
+                    && matches!(index, 9 | 10)
+                    && value.len() >= 4
+                {
+                    let key = value[..4].to_vec();
+                    if value[4..].iter().all(|byte| *byte == 0) {
+                        attribute.table_rows.remove(&key);
+                    } else {
+                        attribute.table_rows.insert(key, value);
                     }
-                    attribute.table_rows.insert(key, value);
+                } else if ((request.class_id == CLASS_MULTICAST_OPERATIONS_PROFILE
+                    && matches!(index, 7 | 8))
+                    || (request.class_id == CLASS_MULTICAST_SUBSCRIBER_CONFIG
+                        && matches!(index, 6 | 7)))
+                    && value.len() >= 2
+                {
+                    let ctrl = (value[0] >> 6) & 0x03;
+                    let key = vec![value[0] & 0x3f, value[1]];
+                    match ctrl {
+                        1 => {
+                            attribute.table_rows.insert(key, value);
+                        }
+                        2 => {
+                            attribute.table_rows.remove(&key);
+                            if request.class_id == CLASS_MULTICAST_OPERATIONS_PROFILE
+                                && matches!(index, 7 | 8)
+                                && ((value[0] >> 3) & 0x07) == 0
+                            {
+                                /* ITU-T G.988 §9.3.27: deleting Part 0 removes companion Parts 1..2. */
+                                let low_bits = value[0] & 0x07;
+                                for part in 1u8..=2u8 {
+                                    attribute
+                                        .table_rows
+                                        .remove(&vec![(part << 3) | low_bits, value[1]]);
+                                }
+                            }
+                        }
+                        3 => {
+                            attribute.table_rows.clear();
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let key = value[..8].to_vec();
+                    if value[8..].iter().all(|byte| *byte == 0xff) {
+                        attribute.table_rows.remove(&key);
+                    } else {
+                        if request.class_id == CLASS_EXTENDED_VLAN_TAGGING
+                            && index == 6
+                            && !attribute.table_rows.contains_key(&key)
+                            && attribute.table_rows.len() == 32
+                        {
+                            return Response::new(request, 1);
+                        }
+                        attribute.table_rows.insert(key, value);
+                    }
                 }
             } else {
                 attribute.value = value;
@@ -840,12 +887,34 @@ impl Mib {
         Response::set_success(request)
     }
 
+    fn olt_vendor_is_hwtc(&self) -> bool {
+        self.entities
+            .get(&(CLASS_OLT_G, 0))
+            .and_then(|entity| entity.attributes.get(&1))
+            .map(|attr| attr.value.len() >= 4 && attr.value[..4].eq_ignore_ascii_case(b"HWTC"))
+            .unwrap_or(false)
+    }
+
+    fn selected_enhanced_security_algo(&self) -> security::CryptoAlgorithm {
+        match self
+            .entities
+            .get(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
+            .and_then(|entity| entity.attributes.get(&4))
+            .and_then(|attr| attr.value.first())
+            .copied()
+        {
+            Some(2) => security::CryptoAlgorithm::HmacSha256,
+            _ => security::CryptoAlgorithm::AesCmac128,
+        }
+    }
+
     fn apply_enhanced_security_updates(
         &mut self,
         updates: &[(u8, Vec<u8>, bool)],
     ) -> Result<(), ()> {
         let mut run_step1 = false;
         let mut run_step2 = false;
+        let is_hwtc = self.olt_vendor_is_hwtc();
         let entity = self
             .entities
             .get_mut(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
@@ -868,7 +937,19 @@ impl Mib {
                     entity.attributes.get_mut(&status_index).ok_or(())?.value[0] = 0;
                 }
                 (1, false) => {
+                    let cap = value
+                        .last()
+                        .copied()
+                        .filter(|&byte| byte != 0)
+                        .or_else(|| value.first().copied())
+                        .unwrap_or(0);
+                    let selected = if (cap & 0x02) != 0 && ((cap & 0x01) == 0 || is_hwtc) {
+                        security::CryptoAlgorithm::HmacSha256 as u8
+                    } else {
+                        security::CryptoAlgorithm::AesCmac128 as u8
+                    };
                     entity.attributes.get_mut(index).ok_or(())?.value = value.clone();
+                    entity.attributes.get_mut(&4).ok_or(())?.value = vec![selected];
                     entity.attributes.get_mut(&3).ok_or(())?.value[0] = 0;
                 }
                 (11, true) => {
@@ -912,13 +993,20 @@ impl Mib {
 
     fn enhanced_security_step1(&mut self) -> Result<(), ()> {
         let psk = self.psk.ok_or(())?;
+        let algo = self.selected_enhanced_security_algo();
         let olt_challenges = self.enhanced_security_challenges(2, true)?;
         let mut random = [0u8; 16];
         security::fill_random(&mut random).map_err(|_| ())?;
         let onu_challenges = vec![random];
-        let authentication_result =
-            security::authentication_result(&psk, &olt_challenges, &onu_challenges, &[0; 8], true)
-                .ok_or(())?;
+        let authentication_result = security::authentication_result_with_algo(
+            &psk,
+            &olt_challenges,
+            &onu_challenges,
+            &[0; 8],
+            true,
+            algo,
+        )
+        .ok_or(())?;
 
         let entity = self
             .entities
@@ -933,41 +1021,67 @@ impl Mib {
         }
         let result_table = entity.attributes.get_mut(&6).ok_or(())?;
         result_table.table_rows.clear();
-        result_table
-            .table_rows
-            .insert(vec![1], authentication_result.to_vec());
+        for (index, chunk) in authentication_result.chunks(16).enumerate() {
+            result_table
+                .table_rows
+                .insert(vec![(index + 1) as u8], chunk.to_vec());
+        }
 
         self.queue_table_avc(5, onu_challenges.len() * 16);
-        self.queue_table_avc(6, 16);
+        self.queue_table_avc(6, authentication_result.len());
         Ok(())
     }
 
     fn enhanced_security_step2(&mut self) -> Result<(), ()> {
         let psk = self.psk.ok_or(())?;
+        let algo = self.selected_enhanced_security_algo();
         let olt_challenges = self.enhanced_security_challenges(2, true)?;
         let onu_challenges = self.enhanced_security_challenges(5, false)?;
-        let expected = security::authentication_result(
+        let expected = security::authentication_result_with_algo(
             &psk,
             &olt_challenges,
             &onu_challenges,
             &self.onu_serial,
             false,
+            algo,
         )
         .ok_or(())?;
         let received = self
             .entities
             .get(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
             .and_then(|entity| entity.attributes.get(&7))
-            .and_then(|attribute| attribute.table_rows.values().next())
-            .and_then(|row| row.get(1..17));
+            .and_then(|attribute| {
+                let mut bytes = Vec::with_capacity(attribute.table_rows.len() * 16);
+                for (position, (index, row)) in attribute.table_rows.iter().enumerate() {
+                    if index.first().copied() != Some((position + 1) as u8) {
+                        return None;
+                    }
+                    bytes.extend_from_slice(row.get(1..17)?);
+                }
+                (!bytes.is_empty()).then_some(bytes)
+            });
 
-        if received != Some(expected.as_slice()) {
+        let matched = match received.as_deref() {
+            Some(rx) if rx == expected.as_slice() => true,
+            Some(rx) if algo == security::CryptoAlgorithm::HmacSha256
+                && rx.len() == 16
+                && expected.len() == 32
+                && rx == &expected[..16] =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if !matched {
             self.set_enhanced_authentication_state(4);
             return Ok(());
         }
 
-        let name = security::master_session_key_name(&psk, &olt_challenges, &onu_challenges).ok_or(())?;
-        let msk = security::master_session_key(&psk, &olt_challenges, &onu_challenges).ok_or(())?;
+        let name =
+            security::master_session_key_name_with_algo(&psk, &olt_challenges, &onu_challenges, algo)
+                .ok_or(())?;
+        let msk = security::master_session_key_with_algo(&psk, &olt_challenges, &onu_challenges, algo)
+            .ok_or(())?;
         self.entities
             .get_mut(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
             .and_then(|entity| entity.attributes.get_mut(&10))
@@ -1616,9 +1730,10 @@ impl Mib {
                 let Some(table) = profile.attributes.get(&index) else {
                     continue;
                 };
-                for row in table.table_rows.values() {
-                    collect_multicast_acl_vlan_id(row, &mut snapshot.multicast_vlan_ids);
-                }
+                collect_multicast_acl_table_vlan_ids(
+                    table.table_rows.values(),
+                    &mut snapshot.multicast_vlan_ids,
+                );
             }
             let Some(tag_control) = profile
                 .attributes
@@ -1843,17 +1958,64 @@ fn collect_extended_vlan_ids(row: &[u8], output: &mut BTreeSet<u16>) {
     }
 }
 
-fn collect_multicast_acl_vlan_id(row: &[u8], output: &mut BTreeSet<u16>) {
-    if row.len() != 24 {
-        return;
+fn is_ipv4_multicast_range(start: &[u8], end: &[u8]) -> bool {
+    start.len() == 4
+        && end.len() == 4
+        && (start[0] & 0xf0) == 0xe0
+        && (end[0] & 0xf0) == 0xe0
+        && start <= end
+}
+
+fn collect_multicast_acl_table_vlan_ids<'a>(
+    rows: impl IntoIterator<Item = &'a Vec<u8>> + Clone,
+    output: &mut BTreeSet<u16>,
+) {
+    let mut part0_keys = BTreeSet::new();
+    for row in rows.clone() {
+        if row.len() != 24 {
+            continue;
+        }
+        let table_control = (row[0] >> 6) & 0x03;
+        let row_part_id = (row[0] >> 3) & 0x07;
+        if table_control < 2 && row_part_id == 0 {
+            let row_key10 = u16::from_be_bytes([row[0] & 0x03, row[1]]);
+            part0_keys.insert(row_key10);
+        }
     }
-    /*
-     * G.988 Class 309 static and dynamic ACL rows carry the two-byte VLAN TCI
-     * at offset 4. The low 12 bits contain VID, with 0 and 4095 as reserved values.
-     */
-    let vlan_id = u16::from_be_bytes([row[4], row[5]]) & 0x0fff;
-    if (1..=4094).contains(&vlan_id) {
-        output.insert(vlan_id);
+
+    for row in rows {
+        if row.len() != 24 {
+            continue;
+        }
+        let table_control = (row[0] >> 6) & 0x03;
+        if table_control >= 2 {
+            continue;
+        }
+        /*
+         * ITU-T G.988 §9.3.27 Class 309 Dynamic/Static ACL rows (24B):
+         *   byte 0 [7:6] = table_control (1=write, 2=delete, 3=clear all)
+         *   byte 0 [5:3] = row_part_id (0=Part 0 carrying GEM+VID; 1/2=IPv6 parts)
+         * Only Part 0 carries VLAN TCI at offset 4..6; Part 1/2 carry IPv6
+         * address bytes at that offset and must not pollute multicast_vlan_ids.
+         * Legacy G.984.4 14-bit row-key IPv4 entries (no companion Part 0 row
+         * and a valid IPv4 224.0.0.0/4 range at offset 10..18) remain supported.
+         */
+        let row_part_id = (row[0] >> 3) & 0x07;
+        if row_part_id != 0 {
+            let row_key10 = u16::from_be_bytes([row[0] & 0x03, row[1]]);
+            let gem = u16::from_be_bytes([row[2], row[3]]);
+            if part0_keys.contains(&row_key10)
+                || gem == 0
+                || gem == 0xffff
+                || !is_ipv4_multicast_range(&row[10..14], &row[14..18])
+            {
+                continue;
+            }
+        }
+        let vlan_id = u16::from_be_bytes([row[4], row[5]]) & 0x0fff;
+        if (1..=4094).contains(&vlan_id) {
+            output.insert(vlan_id);
+        }
     }
 }
 
@@ -2330,5 +2492,376 @@ mod tests {
 
         assert_eq!(mib.dispatch(&set).result(), Some(RESULT_SUCCESS));
         assert_eq!(mib.entities[&filter].attributes[&1].value, value);
+    }
+
+    #[test]
+    fn multicast_acl_ignores_ipv6_extension_parts_and_supports_table_control() {
+        let mut mib = Mib::from_identity(&IdentityConfig::default());
+        let profile_payload = vec![0; 26];
+        let create_prof = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 10,
+            message_type: 0x44,
+            action: ACTION_CREATE,
+            class_id: CLASS_MULTICAST_OPERATIONS_PROFILE,
+            entity_id: 5,
+            attribute_mask: 0,
+            payload: &profile_payload,
+            content: &profile_payload,
+        };
+        assert_eq!(mib.dispatch(&create_prof).result(), Some(RESULT_SUCCESS));
+
+        let mut subscriber_payload = vec![0; 10];
+        subscriber_payload[1..3].copy_from_slice(&5u16.to_be_bytes());
+        let create_sub = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 11,
+            message_type: 0x44,
+            action: ACTION_CREATE,
+            class_id: CLASS_MULTICAST_SUBSCRIBER_CONFIG,
+            entity_id: 5,
+            attribute_mask: 0,
+            payload: &subscriber_payload,
+            content: &subscriber_payload,
+        };
+        assert_eq!(mib.dispatch(&create_sub).result(), Some(RESULT_SUCCESS));
+
+        let set_acl = |mib: &mut Mib, tci: u16, row: &[u8; 24]| {
+            mib.dispatch(&Request {
+                encoding: super::super::protocol::Encoding::Baseline,
+                tci,
+                message_type: 0x48,
+                action: ACTION_SET,
+                class_id: CLASS_MULTICAST_OPERATIONS_PROFILE,
+                entity_id: 5,
+                attribute_mask: attribute_bit(7).unwrap(),
+                payload: row,
+                content: row,
+            })
+            .result()
+        };
+
+        /* Row key 1, Part 0 (table_control=1, row_part_id=0): MVLAN 85, IPv6 placeholder zeros */
+        let mut part0 = [0u8; 24];
+        part0[0..2].copy_from_slice(&0x4001u16.to_be_bytes());
+        part0[2..4].copy_from_slice(&4000u16.to_be_bytes());
+        part0[4..6].copy_from_slice(&85u16.to_be_bytes());
+        assert_eq!(set_acl(&mut mib, 12, &part0), Some(RESULT_SUCCESS));
+
+        /* Row key 1, Part 1 (row_part_id=1): IPv6 bytes at offset 4..6 would decode as bogus VID 0x0555 */
+        let mut part1 = [0u8; 24];
+        part1[0..2].copy_from_slice(&0x4801u16.to_be_bytes());
+        part1[4..6].copy_from_slice(&0x0555u16.to_be_bytes());
+        part1[10..14].copy_from_slice(&[0xff, 0x0e, 0x00, 0x01]);
+        assert_eq!(set_acl(&mut mib, 13, &part1), Some(RESULT_SUCCESS));
+
+        /* Row key 1, Part 2 (row_part_id=2): even if bytes 10..18 happen to look like 224.x, companion Part 0 rejects it */
+        let mut part2 = [0u8; 24];
+        part2[0..2].copy_from_slice(&0x5001u16.to_be_bytes());
+        part2[4..6].copy_from_slice(&0x0777u16.to_be_bytes());
+        part2[10..14].copy_from_slice(&[224, 0, 1, 0]);
+        part2[14..18].copy_from_slice(&[239, 0, 1, 1]);
+        assert_eq!(set_acl(&mut mib, 14, &part2), Some(RESULT_SUCCESS));
+
+        assert_eq!(
+            mib.provisioning_snapshot().multicast_vlan_ids,
+            BTreeSet::from([85])
+        );
+
+        /* Delete Part 0 (table_control=2) removes MVLAN 85 */
+        let mut del_part0 = [0u8; 24];
+        del_part0[0..2].copy_from_slice(&0x8001u16.to_be_bytes());
+        assert_eq!(set_acl(&mut mib, 15, &del_part0), Some(RESULT_SUCCESS));
+        assert!(mib.provisioning_snapshot().multicast_vlan_ids.is_empty());
+
+        /* Clear table (table_control=3) empties all remaining parts */
+        let mut clear_all = [0u8; 24];
+        clear_all[0..2].copy_from_slice(&0xc000u16.to_be_bytes());
+        assert_eq!(set_acl(&mut mib, 16, &clear_all), Some(RESULT_SUCCESS));
+        assert!(
+            mib.entities[&(CLASS_MULTICAST_OPERATIONS_PROFILE, 5)].attributes[&7]
+                .table_rows
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn multicast_me281_ipv6_and_me310_tables_set_and_get_next() {
+        let mut mib = Mib::from_identity(&IdentityConfig::default());
+
+        /* Create Class 281 (Multicast GEM IWTP) and write/delete attr 10 (24B IPv6 table) */
+        let mut iwtp_payload = vec![0; 10];
+        iwtp_payload[0..2].copy_from_slice(&0x0100u16.to_be_bytes());
+        let create_281 = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 20,
+            message_type: 0x44,
+            action: ACTION_CREATE,
+            class_id: CLASS_MULTICAST_GEM_INTERWORKING_TP,
+            entity_id: 0x200,
+            attribute_mask: 0,
+            payload: &iwtp_payload,
+            content: &iwtp_payload,
+        };
+        assert_eq!(mib.dispatch(&create_281).result(), Some(RESULT_SUCCESS));
+
+        let mut ipv6_row = [0u8; 24];
+        ipv6_row[0..2].copy_from_slice(&4000u16.to_be_bytes());
+        ipv6_row[2..4].copy_from_slice(&1u16.to_be_bytes());
+        ipv6_row[4..8].copy_from_slice(&[0xff, 0x0e, 0x00, 0x01]);
+        let set_281 = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 21,
+            message_type: 0x48,
+            action: ACTION_SET,
+            class_id: CLASS_MULTICAST_GEM_INTERWORKING_TP,
+            entity_id: 0x200,
+            attribute_mask: attribute_bit(10).unwrap(),
+            payload: &ipv6_row,
+            content: &ipv6_row,
+        };
+        assert_eq!(mib.dispatch(&set_281).result(), Some(RESULT_SUCCESS));
+        assert_eq!(
+            mib.entities[&(CLASS_MULTICAST_GEM_INTERWORKING_TP, 0x200)].attributes[&10]
+                .table_rows
+                .len(),
+            1
+        );
+
+        let mut del_281_row = [0u8; 24];
+        del_281_row[0..4].copy_from_slice(&ipv6_row[0..4]);
+        let del_281 = Request {
+            tci: 22,
+            payload: &del_281_row,
+            content: &del_281_row,
+            ..set_281
+        };
+        assert_eq!(mib.dispatch(&del_281).result(), Some(RESULT_SUCCESS));
+        assert!(
+            mib.entities[&(CLASS_MULTICAST_GEM_INTERWORKING_TP, 0x200)].attributes[&10]
+                .table_rows
+                .is_empty()
+        );
+
+        /* Create Class 310 (Multicast subscriber config) and exercise attr 6 (20B) + attr 7 (22B) + GET_NEXT */
+        let sub_payload = vec![0; 10];
+        let create_310 = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 23,
+            message_type: 0x44,
+            action: ACTION_CREATE,
+            class_id: CLASS_MULTICAST_SUBSCRIBER_CONFIG,
+            entity_id: 0x300,
+            attribute_mask: 0,
+            payload: &sub_payload,
+            content: &sub_payload,
+        };
+        assert_eq!(mib.dispatch(&create_310).result(), Some(RESULT_SUCCESS));
+
+        let mut pkg_row = [0u8; 20];
+        pkg_row[0..2].copy_from_slice(&0x4001u16.to_be_bytes());
+        pkg_row[2..4].copy_from_slice(&85u16.to_be_bytes());
+        let set_310_6 = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 24,
+            message_type: 0x48,
+            action: ACTION_SET,
+            class_id: CLASS_MULTICAST_SUBSCRIBER_CONFIG,
+            entity_id: 0x300,
+            attribute_mask: attribute_bit(6).unwrap(),
+            payload: &pkg_row,
+            content: &pkg_row,
+        };
+        assert_eq!(mib.dispatch(&set_310_6).result(), Some(RESULT_SUCCESS));
+
+        let mut preview_row = [0u8; 22];
+        preview_row[0..2].copy_from_slice(&0x4002u16.to_be_bytes());
+        let set_310_7 = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 25,
+            message_type: 0x48,
+            action: ACTION_SET,
+            class_id: CLASS_MULTICAST_SUBSCRIBER_CONFIG,
+            entity_id: 0x300,
+            attribute_mask: attribute_bit(7).unwrap(),
+            payload: &preview_row,
+            content: &preview_row,
+        };
+        assert_eq!(mib.dispatch(&set_310_7).result(), Some(RESULT_SUCCESS));
+
+        let get_size = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 26,
+            message_type: 0x49,
+            action: ACTION_GET,
+            class_id: CLASS_MULTICAST_SUBSCRIBER_CONFIG,
+            entity_id: 0x300,
+            attribute_mask: attribute_bit(6).unwrap(),
+            payload: &[],
+            content: &[],
+        };
+        assert_eq!(mib.dispatch(&get_size).result(), Some(RESULT_SUCCESS));
+
+        let get_next_payload = [0u8, 0u8];
+        let get_next = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 27,
+            message_type: 0x5a,
+            action: ACTION_GET_NEXT,
+            class_id: CLASS_MULTICAST_SUBSCRIBER_CONFIG,
+            entity_id: 0x300,
+            attribute_mask: attribute_bit(6).unwrap(),
+            payload: &get_next_payload,
+            content: &get_next_payload,
+        };
+        assert_eq!(mib.dispatch(&get_next).result(), Some(RESULT_SUCCESS));
+    }
+
+    #[test]
+    fn enhanced_security_hmac_sha256_negotiation_and_verification() {
+        let psk = [0x42u8; 16];
+        let identity = IdentityConfig {
+            psk: Some(psk),
+            serial_number: b"ZTEG1234".to_vec(),
+            ..IdentityConfig::default()
+        };
+        let mut mib = Mib::from_identity(&identity);
+
+        /* Set OLT-G vendor_id = "HWTC" (Huawei MA5800) */
+        let set_olt_g = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 30,
+            message_type: 0x48,
+            action: ACTION_SET,
+            class_id: CLASS_OLT_G,
+            entity_id: 0,
+            attribute_mask: attribute_bit(1).unwrap(),
+            payload: b"HWTC",
+            content: b"HWTC",
+        };
+        assert_eq!(mib.dispatch(&set_olt_g).result(), Some(RESULT_SUCCESS));
+
+        /* OLT advertises AES-CMAC-128 | HMAC-SHA-256 (0x03) -> HWTC selects HMAC-SHA-256 (2) */
+        let mut caps = [0u8; 16];
+        caps[15] = 0x03;
+        let set_caps = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 31,
+            message_type: 0x48,
+            action: ACTION_SET,
+            class_id: CLASS_ENHANCED_SECURITY_CONTROL,
+            entity_id: 0,
+            attribute_mask: attribute_bit(1).unwrap(),
+            payload: &caps,
+            content: &caps,
+        };
+        assert_eq!(mib.dispatch(&set_caps).result(), Some(RESULT_SUCCESS));
+        assert_eq!(
+            mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)].attributes[&4].value,
+            vec![2]
+        );
+
+        /* Populate OLT challenge (attr 2) and ONU challenge (attr 5) deterministically */
+        let olt_chal = [0x11u8; 16];
+        let onu_chal = [0x22u8; 16];
+        let mut olt_chal_row = vec![1u8];
+        olt_chal_row.extend_from_slice(&olt_chal);
+        let set_chal = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 32,
+            message_type: 0x48,
+            action: ACTION_SET,
+            class_id: CLASS_ENHANCED_SECURITY_CONTROL,
+            entity_id: 0,
+            attribute_mask: attribute_bit(2).unwrap(),
+            payload: &olt_chal_row,
+            content: &olt_chal_row,
+        };
+        assert_eq!(mib.dispatch(&set_chal).result(), Some(RESULT_SUCCESS));
+        mib.entities
+            .get_mut(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
+            .unwrap()
+            .attributes
+            .get_mut(&5)
+            .unwrap()
+            .table_rows
+            .insert(vec![1], onu_chal.to_vec());
+
+        /* OLT sends 32-byte HMAC-SHA-256 result as two 17-byte rows in attr 7 */
+        let olt_auth = security::authentication_result_with_algo(
+            &psk,
+            &[olt_chal],
+            &[onu_chal],
+            b"ZTEG1234",
+            false,
+            security::CryptoAlgorithm::HmacSha256,
+        )
+        .unwrap();
+        assert_eq!(olt_auth.len(), 32);
+
+        for (i, chunk) in olt_auth.chunks_exact(16).enumerate() {
+            let mut row = vec![(i + 1) as u8];
+            row.extend_from_slice(chunk);
+            let set_res = Request {
+                encoding: super::super::protocol::Encoding::Baseline,
+                tci: 33 + i as u16,
+                message_type: 0x48,
+                action: ACTION_SET,
+                class_id: CLASS_ENHANCED_SECURITY_CONTROL,
+                entity_id: 0,
+                attribute_mask: attribute_bit(7).unwrap(),
+                payload: &row,
+                content: &row,
+            };
+            assert_eq!(mib.dispatch(&set_res).result(), Some(RESULT_SUCCESS));
+        }
+
+        let trigger_step2 = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 35,
+            message_type: 0x48,
+            action: ACTION_SET,
+            class_id: CLASS_ENHANCED_SECURITY_CONTROL,
+            entity_id: 0,
+            attribute_mask: attribute_bit(8).unwrap(),
+            payload: &[1],
+            content: &[1],
+        };
+        assert_eq!(mib.dispatch(&trigger_step2).result(), Some(RESULT_SUCCESS));
+
+        let expected_msk = security::master_session_key_with_algo(
+            &psk,
+            &[olt_chal],
+            &[onu_chal],
+            security::CryptoAlgorithm::HmacSha256,
+        )
+        .unwrap();
+        let expected_name = security::master_session_key_name_with_algo(
+            &psk,
+            &[olt_chal],
+            &[onu_chal],
+            security::CryptoAlgorithm::HmacSha256,
+        )
+        .unwrap();
+        assert_eq!(mib.take_pending_master_session_key(), Some(expected_msk));
+        assert_eq!(
+            mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)].attributes[&10].value,
+            expected_name.to_vec()
+        );
+
+        /* Non-HWTC or AES-CMAC-128-only OLT selects AES-CMAC-128 (1) */
+        let mut cmac_caps = [0u8; 16];
+        cmac_caps[15] = 0x01;
+        let set_cmac = Request {
+            tci: 36,
+            payload: &cmac_caps,
+            content: &cmac_caps,
+            ..set_caps
+        };
+        assert_eq!(mib.dispatch(&set_cmac).result(), Some(RESULT_SUCCESS));
+        assert_eq!(
+            mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)].attributes[&4].value,
+            vec![1]
+        );
     }
 }
