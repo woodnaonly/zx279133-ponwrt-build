@@ -68,8 +68,12 @@ static void led_trigger_unregister_simple(struct led_trigger *trigger) {
     (void)trigger; unregistered = cancelled;
 }
 static void zx279133_pon_note_rxsd(int present) { ++notes; light = present; }
+static void *system_dfl_wq;
 static void schedule_delayed_work(struct delayed_work *work, int ms) {
     (void)work; ++scheduled; delay = ms;
+}
+static void queue_delayed_work(void *wq, struct delayed_work *work, int ms) {
+    (void)wq; schedule_delayed_work(work, ms);
 }
 static void cancel_delayed_work_sync(struct delayed_work *work) { (void)work; cancelled = 1; }
 static void zx279133_pon_stop(void) { stopped = cancelled; }

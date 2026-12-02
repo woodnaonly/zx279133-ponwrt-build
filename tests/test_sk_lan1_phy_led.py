@@ -141,8 +141,12 @@ static struct mii_bus *zx279133_switch_outer_mdio(struct zx279133_switch *p) {
 }
 static void *of_fwnode_handle(struct device_node *n) { return n; }
 static void of_node_put(struct device_node *n) { assert(n); put++; }
+static void *system_dfl_wq;
 static void schedule_delayed_work(struct delayed_work *w,int ms) {
     (void)w; schedules++; delay=ms;
+}
+static void queue_delayed_work(void *wq, struct delayed_work *w, int ms) {
+    (void)wq; schedule_delayed_work(w, ms);
 }
 static void cancel_delayed_work_sync(struct delayed_work *w) { (void)w; cancelled++; }
 static int led_classdev_register_ext(struct device *d,struct led_classdev *c,struct led_init_data *i) {

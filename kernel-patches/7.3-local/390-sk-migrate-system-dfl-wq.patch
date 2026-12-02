@@ -1,0 +1,174 @@
+From: SK-D840N (inspired by fxfall/ZWRT c16d951)
+Subject: [PATCH] zte: migrate ZX279133 driver workqueues off deprecated system_wq
+
+Linux 7.3 marks system_wq with __WQ_DEPRECATED and emits a pr_warn_once()
+whenever a work item is queued onto it (either directly or via
+schedule_work() / schedule_delayed_work()). Migrate all remaining ZX279133
+NPU, switch, and boot-slots workqueue submissions to system_dfl_wq.
+
+---
+
+diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
+index 8548f77..233e0dd 100644
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1208,7 +1208,7 @@ static int zx279133_idm_rx_poll_group(struct zx279133_eth *eth,
+ 	if (READ_ONCE(eth->rx_refill_deficit) &&
+ 	    READ_ONCE(eth->rx_page_map_count) < ZX279133_IDM_RX_BUFFER_COUNT &&
+ 	    READ_ONCE(eth->rx_running))
+-		mod_delayed_work(system_wq, &eth->rx_refill_work,
++		mod_delayed_work(system_dfl_wq, &eth->rx_refill_work,
+ 				 msecs_to_jiffies(ZX279133_RX_REFILL_RETRY_MS));
+ 
+ 	u64_stats_add(&stats->rx_napi_work, work);
+@@ -1513,7 +1513,7 @@ void zx279133_idm_tx_reclaim_work(struct work_struct *work)
+ 	zx279133_xsk_tx(eth);
+ 
+ 	if (rearm && !READ_ONCE(eth->tx_stopping))
+-		mod_delayed_work(system_wq, &eth->tx_reclaim_work,
++		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+ 				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
+ }
+ 
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index 9fa1150..1fad995 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -301,7 +301,7 @@ static void zx279133_pon_led_work(struct work_struct *work)
+ 		zx279133_pon_note_rxsd(rxsd > 0);
+ 	}
+ 
+-	schedule_delayed_work(&eth->pon_led_work, msecs_to_jiffies(200));
++	queue_delayed_work(system_dfl_wq, &eth->pon_led_work, msecs_to_jiffies(200));
+ }
+ 
+ static int zx279133_eth_probe(struct platform_device *pdev)
+@@ -390,7 +390,7 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 		return ret;
+ 
+ 	if (eth->opsd_gpio)
+-		schedule_delayed_work(&eth->pon_led_work, 0);
++		queue_delayed_work(system_dfl_wq, &eth->pon_led_work, 0);
+ 
+ 	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(eth->clocks), eth->clocks);
+ 	if (ret)
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+index b95c3bd..52013c4 100644
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -106,7 +106,7 @@ static void zx279133_tx_recovery_queue_locked(struct zx279133_eth *eth,
+ 		if ((queues & BIT(i)) && !(eth->tx_recovery_queues & BIT(i)))
+ 			eth->tx_recovery_done[i] = eth->tx[i].done;
+ 	eth->tx_recovery_queues |= queues;
+-	mod_delayed_work(system_wq, &eth->tx_recovery_work, 0);
++	mod_delayed_work(system_dfl_wq, &eth->tx_recovery_work, 0);
+ }
+ 
+ /*
+@@ -250,7 +250,7 @@ static void zx279133_shared_tx_resume(struct zx279133_eth *eth)
+ 	WRITE_ONCE(eth->tx_stopping, false);
+ 	rearm = zx279133_idm_tx_pending(eth);
+ 	if (rearm)
+-		mod_delayed_work(system_wq, &eth->tx_reclaim_work,
++		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+ 				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
+ 	if ((eth->datapath_users & ZX279133_DATAPATH_USER_WAN) &&
+ 	    netif_running(eth->ndev))
+@@ -693,7 +693,7 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 	spin_unlock_bh(&eth->tx_lock);
+ 
+ 	if (arm_reclaim)
+-		mod_delayed_work(system_wq, &eth->tx_reclaim_work,
++		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+ 				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
+ 
+ 	return NETDEV_TX_OK;
+@@ -800,7 +800,7 @@ int zx279133_xdp_enqueue(struct zx279133_eth *eth, struct xdp_frame *xdpf)
+ 	spin_unlock_bh(&eth->tx_lock);
+ 
+ 	if (arm_reclaim)
+-		mod_delayed_work(system_wq, &eth->tx_reclaim_work,
++		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+ 				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
+ 
+ 	return 0;
+@@ -872,7 +872,7 @@ int zx279133_xsk_rx_enqueue(struct zx279133_eth *eth, struct xdp_buff *xdp)
+ 	spin_unlock_bh(&eth->tx_lock);
+ 
+ 	if (arm_reclaim)
+-		mod_delayed_work(system_wq, &eth->tx_reclaim_work,
++		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+ 				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
+ 
+ 	return 0;
+@@ -967,7 +967,7 @@ void zx279133_xsk_tx(struct zx279133_eth *eth)
+ 			xsk_set_tx_need_wakeup(pool);
+ 	}
+ 	if (queued)
+-		mod_delayed_work(system_wq, &eth->tx_reclaim_work,
++		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+ 				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
+ }
+ 
+@@ -1106,7 +1106,7 @@ static void zx279133_tx_recovery_work(struct work_struct *work)
+ 	if (!rtnl_trylock()) {
+ 		spin_lock_bh(&eth->tx_lock);
+ 		if (!eth->tx_recovery_disabled && eth->tx_recovery_queues)
+-			mod_delayed_work(system_wq, &eth->tx_recovery_work,
++			mod_delayed_work(system_dfl_wq, &eth->tx_recovery_work,
+ 					 msecs_to_jiffies(100));
+ 		spin_unlock_bh(&eth->tx_lock);
+ 		return;
+@@ -1465,7 +1465,7 @@ void zx279133_xmac_stats_start(struct zx279133_eth *eth)
+ 	eth->xmac_stats_live = true;
+ 	spin_unlock_irqrestore(&eth->xmac_stats_lock, flags);
+ 
+-	mod_delayed_work(system_wq, &eth->xmac_stats_work,
++	mod_delayed_work(system_dfl_wq, &eth->xmac_stats_work,
+ 			 ZX279133_XMAC_STATS_INTERVAL);
+ }
+ 
+@@ -1501,7 +1501,7 @@ void zx279133_xmac_stats_work(struct work_struct *work)
+ 	spin_unlock_irqrestore(&eth->xmac_stats_lock, flags);
+ 
+ 	if (live)
+-		schedule_delayed_work(&eth->xmac_stats_work,
++		queue_delayed_work(system_dfl_wq, &eth->xmac_stats_work,
+ 				      ZX279133_XMAC_STATS_INTERVAL);
+ }
+ 
+@@ -2195,7 +2195,7 @@ static void zx279133_set_rx_mode(struct net_device *ndev)
+ {
+ 	struct zx279133_eth *eth = netdev_priv(ndev);
+ 
+-	schedule_work(&eth->rx_mode_work);
++	queue_work(system_dfl_wq, &eth->rx_mode_work);
+ }
+ 
+ static int zx279133_setup_tc(struct net_device *ndev,
+diff --git a/drivers/net/ethernet/zte/zx279133-rtl8372n.c b/drivers/net/ethernet/zte/zx279133-rtl8372n.c
+index feae2c1..c318716 100644
+--- a/drivers/net/ethernet/zte/zx279133-rtl8372n.c
++++ b/drivers/net/ethernet/zte/zx279133-rtl8372n.c
+@@ -7735,7 +7735,7 @@ static void zx279133_rtl8372n_get_stats64(struct dsa_switch *ds, int port,
+ 		priv->stats_next_poll[port] = jiffies + RTL8372N_STATS_INTERVAL;
+ 		priv->stats_pending |= BIT(port);
+ 		/* Queue under the lock, so teardown cannot cancel before enqueue. */
+-		schedule_work(&priv->stats_work);
++		queue_work(system_dfl_wq, &priv->stats_work);
+ 	}
+ 	spin_unlock_irqrestore(&priv->stats_lock, flags);
+ }
+diff --git a/drivers/soc/zte/zx279133-rootfs.c b/drivers/soc/zte/zx279133-rootfs.c
+index 62bf478..c79caaf 100644
+--- a/drivers/soc/zte/zx279133-rootfs.c
++++ b/drivers/soc/zte/zx279133-rootfs.c
+@@ -207,7 +207,7 @@ static void zx279133_rootfs_notify_add(struct mtd_info *mtd)
+ {
+ 	if (READ_ONCE(rootfs_ready) && !READ_ONCE(rootfs) &&
+ 	    zx279133_is_selected_slot(mtd))
+-		schedule_work(&zx279133_rootfs_work_item);
++		queue_work(system_dfl_wq, &zx279133_rootfs_work_item);
+ }
+ 
+ static void zx279133_rootfs_notify_remove(struct mtd_info *mtd)

@@ -1,0 +1,68 @@
+From: Fall Fall <fallfx@outlook.com>
+Subject: [PATCH] router: rate-limit zero ra_lifetime warning logs
+
+When an interface has no global/ULA IPv6 prefix (e.g. upstream ISP omits
+IA_PD) or no IPv6 default route, a LAN client retrying ICMPv6 Router
+Solicitations at 1 Hz triggers send_router_advert() on every packet and
+floods syslog with identical "No default route present, setting
+ra_lifetime to 0!" warnings.
+
+Track the last zero-lifetime warning state and monotonic timestamp per
+interface (persisted across odhcpd_reload()) so state transitions log
+immediately while repeated warnings in the same state are rate-limited
+to once every 300 seconds, without altering on-wire RA behavior.
+
+--- a/src/odhcpd.h
++++ b/src/odhcpd.h
+@@ -372,6 +372,8 @@ struct interface {
+ 	struct odhcpd_event router_event;
+ 	struct uloop_timeout timer_rs;
+ 	uint32_t ra_sent;
++	uint8_t ra_warn_state;
++	time_t ra_warn_last;
+ 
+ 	// DHCPv6 runtime data
+ 	struct odhcpd_event dhcpv6_event;
+--- a/src/router.c
++++ b/src/router.c
+@@ -44,6 +44,10 @@ static FILE *fp_route = NULL;
+ 
+ 
+ #define TIME_LEFT(t1, now) ((t1) != UINT32_MAX ? (t1) - (now) : UINT32_MAX)
++#define RA_WARN_NONE		0
++#define RA_WARN_NO_DEFAULT	1
++#define RA_WARN_NO_PREFIX	2
++#define RA_WARN_INTERVAL	300
+ 
+ /* Shutdown helper: close fp_route if open. Safe to call multiple times. */
+ static void router_shutdown(void)
+@@ -877,14 +881,24 @@ static int send_router_advert(struct int
+ 
+ 	if (default_route && valid_prefix) {
+ 		adv.h.nd_ra_router_lifetime = htons(ra_lifetime < UINT16_MAX ? ra_lifetime : UINT16_MAX);
++		iface->ra_warn_state = RA_WARN_NONE;
++		iface->ra_warn_last = 0;
+ 	} else {
++		uint8_t warn_state = default_route ? RA_WARN_NO_PREFIX : RA_WARN_NO_DEFAULT;
++
+ 		adv.h.nd_ra_router_lifetime = 0;
+ 
+-		if (default_route)
+-			warn("A default route is present but there is no public prefix "
+-			     "on %s thus we announce no default route by setting ra_lifetime to 0!", iface->name);
+-		else
+-			warn("No default route present, setting ra_lifetime to 0!");
++		if (iface->ra_warn_state != warn_state ||
++		    now < iface->ra_warn_last ||
++		    (now - iface->ra_warn_last) >= RA_WARN_INTERVAL) {
++			if (default_route)
++				warn("A default route is present but there is no public prefix "
++				     "on %s thus we announce no default route by setting ra_lifetime to 0!", iface->name);
++			else
++				warn("No default route present, setting ra_lifetime to 0!");
++			iface->ra_warn_state = warn_state;
++			iface->ra_warn_last = now;
++		}
+ 	}
+ 
+ 	debug("Using a RA lifetime of %d seconds on %s", ntohs(adv.h.nd_ra_router_lifetime), iface->name);

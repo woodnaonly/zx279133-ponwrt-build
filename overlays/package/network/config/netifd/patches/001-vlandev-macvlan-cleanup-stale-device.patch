@@ -1,0 +1,67 @@
+From: ZWRT <dev@zwrt.local>
+Subject: [PATCH] vlandev/macvlan: clean up stale kernel link on create and EEXIST
+
+When netifd is stopped abruptly (e.g. during `/etc/init.d/network restart`
+while an async PPPoE teardown exceeds `stop_service()`'s wait window),
+existing 802.1q/802.1ad (`vlandev`) and `macvlan` netdevs can remain in the
+kernel.
+
+Unlike bridges (which `system_if_clear_state()` removes via
+`system_bridge_delbr()`) and veth (which `veth_set_up()` removes before
+recreating), `vlandev` and `macvlan` never delete a stale same-name kernel
+device. Subsequent `system_vlandev_add()` / `system_macvlan_add()` calls use
+`NLM_F_CREATE | NLM_F_EXCL`, fail with `-NLE_EXIST`, jump straight to
+`release:` skipping `delete:`, and immediately tear down the parent link
+(such as `pon`) on every reload or redial.
+
+Delete any pre-existing non-external kernel link with the same name during
+`vlandev_create()` / `macvlan_create()`, and retry once after deleting a
+stale link if `system_vlandev_add()` / `system_macvlan_add()` fails while
+the device name already exists in the kernel.
+
+--- a/vlandev.c
++++ b/vlandev.c
+@@ -170,6 +170,10 @@ vlandev_set_up(struct vlandev_device *mv
+ 		return ret;
+ 
+ 	ret = system_vlandev_add(&mvdev->dev, mvdev->parent.dev, &mvdev->config);
++	if (ret < 0 && !mvdev->dev.external && system_if_resolve(&mvdev->dev) > 0) {
++		if (!system_vlandev_del(&mvdev->dev))
++			ret = system_vlandev_add(&mvdev->dev, mvdev->parent.dev, &mvdev->config);
++	}
+ 	if (ret < 0)
+ 		goto release;
+ 
+@@ -402,6 +406,9 @@ vlandev_create(const char *name, struct
+ 		return NULL;
+ 	}
+ 
++	if (!dev->external && dev->ifindex && !system_vlandev_del(dev))
++		device_set_ifindex(dev, 0);
++
+ 	dev->config_pending = true;
+ 
+ 	mvdev->set_state = dev->set_state;
+--- a/macvlan.c
++++ b/macvlan.c
+@@ -92,6 +92,10 @@ macvlan_set_up(struct macvlan_device *mv
+ 		return ret;
+ 
+ 	ret = system_macvlan_add(&mvdev->dev, mvdev->parent.dev, &mvdev->config);
++	if (ret < 0 && !mvdev->dev.external && system_if_resolve(&mvdev->dev) > 0) {
++		if (!system_macvlan_del(&mvdev->dev))
++			ret = system_macvlan_add(&mvdev->dev, mvdev->parent.dev, &mvdev->config);
++	}
+ 	if (ret < 0)
+ 		goto release;
+ 
+@@ -238,6 +242,9 @@ macvlan_create(const char *name, struct
+ 		return NULL;
+ 	}
+ 
++	if (!dev->external && dev->ifindex && !system_macvlan_del(dev))
++		device_set_ifindex(dev, 0);
++
+ 	dev->config_pending = true;
+ 
+ 	mvdev->set_state = dev->set_state;

@@ -175,6 +175,30 @@
       "what": "Harden NPU datapath, IDM, TX fault isolation and ONU RX-hash: unconditionally tag 9132 physical PPU frames in zx279133_idm_rx_prepare_dsa() so customer VLAN 59..63 is never hijacked, guard start_xmit_common/XDP/lan_xmit against quarantined/stopped TX queues and stop both shared netdevs when full, guard lan_control_begin against unprepared datapath and init lan_control_lock, wire lan_service port_isolate_set, clear stale omci_pending on tx_release, exclude OMCI queue 7 from LAN classification, mask unused high IDM IRQ bits, reject ethtool -X on fixed ONU RX-hash and skip bogus metadata hash reads.",
       "sha256": "2d3bd628b52b8eb910835e130378ce39aa35db7e769f101d51037e832f0b98cb",
       "bytes": 23431
+    },
+    {
+      "file": "380-sk-flowtable-teardown-uaf-fix.patch",
+      "what": "Fix concurrent hardware flowtable teardown UAF and fw4 reload crash (ported from fxfall/ZWRT 9c07e71): add internal NF_FLOWTABLE_CLOSING state fencing refresh/add/stats/aggregate-stats/GC re-arming, serialize FLOW_BLOCK_UNBIND teardown through gc_work inside nf_flow_table_gc_cleanup(), drain nf_flow_table_free() with double gc_work cancel and bounded rhashtable empty loop, and guard zx279133_flow_entries_clear_block() with zte_nppt_get_info().ready.",
+      "sha256": "11a1c45bf3eb8e297076857683a57a67ac6fa96c72b9293e9e8789c2352b077a",
+      "bytes": 9700
+    },
+    {
+      "file": "390-sk-migrate-system-dfl-wq.patch",
+      "what": "Migrate remaining ZX279133 NPU, switch, and boot-slots workqueue submissions off Linux 7.3 deprecated system_wq (mod_delayed_work/schedule_delayed_work/schedule_work) onto system_dfl_wq to eliminate boot and runtime __WQ_DEPRECATED warnings.",
+      "sha256": "b6c483bb72ff3507056a7021762604ff012f2d26ed4a6da34842cc961113be85",
+      "bytes": 7097
+    },
+    {
+      "file": "400-sk-netfilter-funnel-tuning.patch",
+      "what": "Size nf_conntrack_htable_size to 16384 buckets on >256 MiB boards, skip no-op nf_conntrack_hash_resize() allocations, and add a zero-ABI-drift nft_flow_offload admission gate (admit_pkts=12, skip_ctrl_udp=true, UDP IPS_SEEN_REPLY_BIT check) to keep control UDP and tiny mice flows out of hardware flowtables.",
+      "sha256": "23e4da5c3740025a152212e8da811a60e446e3a6f70ab18fc9d685b24a974757",
+      "bytes": 5306
+    },
+    {
+      "file": "410-sk-phy-rtl8221b-skip-mmd30.patch",
+      "what": "Skip MDIO_MMD_VEND1 (MMD 30) during get_phy_c45_ids() probing when PMA/PMD ID matches RTL8221B/RTL8226B (0x001cc849 / 0x001cc84a), preventing C45 bus scans from wedging the 2.5G PHY into 0xdead after link-up (OpenWrt PR #25017 / fxfall/ZWRT 6ca4f0e).",
+      "sha256": "ad400e3c722a59050851290f93abe0eb707fc59613c12eb0108baed03c12659a",
+      "bytes": 3976
     }
   ]
 }

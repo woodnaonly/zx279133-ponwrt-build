@@ -19,6 +19,7 @@
 #include <linux/phy/phy.h>
 #include <linux/phy/phy-zx279133-pon.h>
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <linux/zx279133-bosa.h>
 #include <net/genetlink.h>
 #include <net/netlink.h>
@@ -155,7 +156,7 @@ static void zxpon_tick_work(struct work_struct *work)
 
 	mutex_lock(&zx_pon_lock);
 	if (zx_alive)
-		schedule_delayed_work(&zx_tick, msecs_to_jiffies(100));
+		queue_delayed_work(system_dfl_wq, &zx_tick, msecs_to_jiffies(100));
 	mutex_unlock(&zx_pon_lock);
 }
 
@@ -822,7 +823,7 @@ void zx279133_pon_attach(struct net_device *ndev)
 	INIT_DELAYED_WORK(&zx_tick, zxpon_tick_work);
 	mutex_lock(&zx_pon_lock);
 	if (zx_alive)
-		schedule_delayed_work(&zx_tick, msecs_to_jiffies(100));
+		queue_delayed_work(system_dfl_wq, &zx_tick, msecs_to_jiffies(100));
 	mutex_unlock(&zx_pon_lock);
 	zxpon_apply_carrier();
 }

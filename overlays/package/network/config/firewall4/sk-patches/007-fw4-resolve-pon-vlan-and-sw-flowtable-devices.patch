@@ -1,0 +1,50 @@
+From: SK-D840N (adapted from fxfall/ZWRT)
+Subject: [PATCH] fw4: resolve implicit/netifd VLAN lower devices safely
+
+Guard against a null devstatus map when ubus is unavailable, recognize
+netifd VLAN device types ('VLAN', '8021q', '8021ad') and implicit dotted
+VLAN subinterfaces (e.g. eth0.41 or pon.77, excluding WDS .staN ports
+and non-dotted DSA user ports), and keep the VLAN device name as fallback
+if sysfs has no lower_* links.
+
+---
+
+diff --git a/root/usr/share/ucode/fw4.uc b/root/usr/share/ucode/fw4.uc
+index a3e06e4..d1484b0 100644
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -478,11 +478,20 @@ function resolve_lower_devices(devstatus, devname, use_prefix) {
+ 	let devs = [];
+ 
+ 	if (dir) {
+-		/* netifd reports a macvlan as an ethernet device. */
+-		let devtype = (devstatus[devname]?.type == 'macvlan')
++		/* netifd reports a macvlan as an ethernet device, and implicit
++		 * dotted VLAN subinterfaces (e.g. eth0.41 or pon.77) may report
++		 * type 'VLAN'/'8021q'/'8021ad' or lack a devstatus entry before
++		 * netifd publishes it; resolve them through sysfs lower_* links
++		 * while keeping DSA user ports (no dot) and WDS .staN intact.
++		 */
++		let st = devstatus ? devstatus[devname] : null;
++		let devtype = (st?.type == 'macvlan')
+ 			? 'macvlan'
+-			: (devstatus[devname]?.devtype ??
+-				match(fs.readfile(`/sys/class/net/${devname}/uevent`), /DEVTYPE=([^\n]+)/)?.[1]);
++			: ((st?.type in [ 'VLAN', '8021q', '8021ad' ])
++				? 'vlan'
++				: (st?.devtype ??
++					match(fs.readfile(`/sys/class/net/${devname}/uevent`), /DEVTYPE=([^\n]+)/)?.[1] ??
++					(match(devname, /^.+\.[0-9]+$/) ? 'vlan' : null)));
+ 
+ 		switch (devtype) {
+ 		case 'vlan':
+@@ -494,6 +503,9 @@ function resolve_lower_devices(devstatus, devname, use_prefix) {
+ 				if (index(e, "lower_") === 0)
+ 					push(devs, ...resolve_lower_devices(devstatus, substr(e, 6), use_prefix));
+ 
++			if (!length(devs) && devtype == 'vlan')
++				push(devs, ...resolve_offload_port(devname, use_prefix));
++
+ 			break;
+ 
+ 		default:

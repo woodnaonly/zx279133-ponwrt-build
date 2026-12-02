@@ -189,6 +189,9 @@ on:
       # CPU frequency scaling helper sandbox tests (governor/OPP validation,
       # non-overlapping window ordering, UCI persistence and fail-closed checks).
       - tests/test_sk_cpufreq.py
+      # Offline checks for ZWRT-adopted flowtable, workqueue, DUID-LL, odhcpd,
+      # netifd, ppp and firewall4 fixes.
+      - tests/test_sk_zwrt_adoptions.py
       # The control that says the prepare step's content check still bites:
       # the prepare decides what tree the build compiles, so a change to it
       # changes what the build checks.
@@ -469,6 +472,9 @@ jobs:
           # CPU frequency scaling helper: validate live OPP/governor allowlists,
           # safe min/max write ordering, UCI persistence and fail-closed paths.
           python3 tests/test_sk_cpufreq.py
+          # ZWRT-adopted flowtable UAF, system_dfl_wq, DUID-LL, odhcpd, netifd,
+          # ppp.sh and firewall4 007 offline regression checks.
+          python3 tests/test_sk_zwrt_adoptions.py
           # The NPPT port types: a PPPoE WAN makes its port WAN-type and a
           # DHCP one does not, and a port that has to change back does.
           python3 tests/test_sk_wan_ports.py
@@ -1012,14 +1018,21 @@ jobs:
             --file drivers/net/ethernet/zte/zx279133-omci.c \
             --file drivers/net/ethernet/zte/zx279133-pon.c \
             --file drivers/net/ethernet/zte/zx279133-qos.c \
+            --file drivers/net/ethernet/zte/zx279133-rtl8372n.c \
             --file drivers/net/ethernet/zte/zx279133-switch.c \
             --file drivers/net/ethernet/zte/zxpon.c \
+            --file drivers/net/phy/phy_device.c \
             --file drivers/phy/zte/phy-zx279133-pon-serdes.c \
             --file drivers/phy/zte/phy-zx279133-uni-serdes.c \
             --file drivers/phy/zte/zx279133-bosa.c \
             --file drivers/phy/zte/zx279133-i2c.c \
             --file drivers/pinctrl/pinctrl-zx279133.c \
+            --file drivers/soc/zte/zx279133-rootfs.c \
             --file drivers/watchdog/zx279133_wdt.c \
+            --file net/netfilter/nf_conntrack_core.c \
+            --file net/netfilter/nf_flow_table_core.c \
+            --file net/netfilter/nf_flow_table_offload.c \
+            --file net/netfilter/nft_flow_offload.c \
             --gen "$RUNNER_TEMP/kcheck-73"
 
       # The gate that reads the machine code of the conduit's open runs at the

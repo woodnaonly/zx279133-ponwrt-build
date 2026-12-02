@@ -1240,7 +1240,7 @@ rearm:
 			zx279133_switch_outerphy_serdes_set(priv, true);
 	}
 schedule_only:
-	schedule_delayed_work(&priv->lane_work, msecs_to_jiffies(period));
+	queue_delayed_work(system_dfl_wq, &priv->lane_work, msecs_to_jiffies(period));
 }
 
 /*
@@ -2283,7 +2283,7 @@ static void zx279133_lan1_led_work(struct work_struct *work)
 	mutex_unlock(&priv->lane_lock);
 	if (!bus) {
 		if (led->attempts < 30)
-			schedule_delayed_work(&led->work, msecs_to_jiffies(1000));
+			queue_delayed_work(system_dfl_wq, &led->work, msecs_to_jiffies(1000));
 		else
 			dev_err(priv->dev, "LAN1_PHY_LED_UNAVAILABLE bus absent after 30 attempts; LAN unchanged\n");
 		return;
@@ -2384,7 +2384,7 @@ static void zx279133_lan1_led_start(struct zx279133_switch *priv)
 		dev_err(priv->dev, "LAN1_PHY_LED_UNAVAILABLE cleanup allocation failed; LAN unchanged\n");
 		return;
 	}
-	schedule_delayed_work(&led->work, 0);
+	queue_delayed_work(system_dfl_wq, &led->work, 0);
 }
 
 /*
@@ -4450,7 +4450,7 @@ static int zx279133_switch_probe(struct platform_device *pdev)
 		 * boot.
 		 */
 		priv->lane_start = jiffies;
-		schedule_delayed_work(&priv->lane_work, msecs_to_jiffies(2000));
+		queue_delayed_work(system_dfl_wq, &priv->lane_work, msecs_to_jiffies(2000));
 	}
 
 	/*
