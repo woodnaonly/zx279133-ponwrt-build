@@ -65,6 +65,7 @@ ZTE_73_PATCHES = [
     "370-net-zx279133-npu-rule-api.patch",
     "380-net-zx279133-fnoffload.patch",
     "390-net-zx279133-lan-conduit.patch",
+    "400-net-zx279133-rtl8372n.patch",
     "415-net-zx279133-native-debug.patch",
 ]
 
