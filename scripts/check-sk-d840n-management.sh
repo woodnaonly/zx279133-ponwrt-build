@@ -21,9 +21,19 @@ for file in usr/sbin/zxpond etc/init.d/zxpond sbin/fw4 etc/init.d/firewall etc/c
 	usr/sbin/nft usr/share/rpcd/ucode/luci.skd840n-pon usr/share/rpcd/ucode/luci.skd840n-system \
 	usr/share/rpcd/acl.d/luci-app-sk-d840n-pon.json usr/share/luci/menu.d/luci-app-sk-d840n-pon.json \
 	www/luci-static/resources/skd840n/ui.js www/luci-static/resources/skd840n/cpufreq.js \
-	usr/libexec/sk-cpu-freq etc/init.d/sk-cpufreq etc/config/sk_cpu; do
+	usr/libexec/sk-cpu-freq etc/init.d/sk-cpufreq etc/config/sk_cpu \
+	etc/uci-defaults/13_zte-dhcp-duid-ll etc/init.d/network \
+	etc/hotplug.d/iface/15-zx279133-wan-ports; do
 	[ -s "$ROOT/$file" ] || { echo "Image root is missing $file"; exit 1; }
 done
+for execfile in etc/uci-defaults/13_zte-dhcp-duid-ll etc/init.d/network; do
+	[ -x "$ROOT/$execfile" ] || { echo "Image root script is not executable: $execfile"; exit 1; }
+done
+if grep -qE '^ppp(-mod-pppoe)? ' "$MANIFEST"; then
+	[ -x "$ROOT/lib/netifd/ppp6-up" ] || { echo 'Image root is missing executable lib/netifd/ppp6-up'; exit 1; }
+	grep -q 'check_static_dhcpv6' "$ROOT/lib/netifd/ppp6-up" || { echo 'lib/netifd/ppp6-up is missing static dhcpv6 guard'; exit 1; }
+	[ -x "$ROOT/lib/netifd/proto/ppp.sh" ] || { echo 'Image root is missing executable lib/netifd/proto/ppp.sh'; exit 1; }
+fi
 for view in overview hardware config internet iptv acceleration diagnostics cpu; do
 	[ -s "$ROOT/www/luci-static/resources/view/skd840n/$view.js" ] || { echo "Missing $view page"; exit 1; }
 done

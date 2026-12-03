@@ -120,7 +120,7 @@ def run_tests(ucode):
         write("/sys/class/net/eth0/pon_mode", "configured=10gepon_asym active=10gepon_asym family=ieee\n")
         write("/sys/class/net/eth0/pon_caps", "chip=0x7e bosa=0x24 compatible=1\n")
         write("/sys/class/net/eth0/pon_serdes", "profile=10gepon_asym mode=5 pll_lock=1 cdr_lock=0 rx_los=1 pll_reg=0x00000001 rx_reg=0x00000001 diff=0\n")
-        write("/sys/class/net/eth0/pon_bosa", "present=1 chip=GN28L95 pn=GN28L95 id=0xa1 caps=0x24 temp_mc=41250 vcc_mv=3310 bias_ua=0 tx_01uw=0 rx_01uw=0 tx_disable=1 rx_los=1\n")
+        write("/sys/class/net/eth0/pon_bosa", "present=1 chip=GN28L95 pn=GN28L95 id=0xa0 caps=0x24 temp_mc=41250 vcc_mv=3310 bias_ua=0 tx_01uw=0 rx_01uw=0 tx_disable=1 rx_los=1\n")
         write("/sys/class/net/eth0/oam_transport", "implemented=1 ready=0 rx_ready=0 submitted=0 completed=0 error=-67\n")
         write("/var/run/zxpond-status.json", json.dumps({
             **marker,

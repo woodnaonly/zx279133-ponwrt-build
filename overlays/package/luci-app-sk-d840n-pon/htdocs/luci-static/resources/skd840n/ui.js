@@ -18,12 +18,21 @@ function networks(data) {
 function services() { return note('当前 ZX279133 光口收发尚未接通，未提供可验证的 OLT GEM/组播业务通道。'); }
 function page(title, description, initial, refresh, render, extra) {
 	if (!document.querySelector('link[data-skd840n]')) document.head.appendChild(E('link', {rel: 'stylesheet', href: L.resource('skd840n/status.css'), 'data-skd840n': '1'}));
-	var live = E('div', {class: 'skd-live'}), updated = E('span', {class: 'skd-updated'});
+	var live = E('div', {class: 'skd-live'}), updated = E('span', {class: 'skd-updated'}), refreshSeq = 0;
 	function display(data) {
 		domContent(live, data == null ? card('状态不可用', note('状态读取失败或服务尚未启动。')) : render(data));
 		updated.textContent = data == null ? '读取失败' : '已读取当前快照';
 	}
-	function reload() { return refresh().then(display).catch(function() { display(null); }); }
+	function reload() {
+		var seq = ++refreshSeq;
+		return refresh().then(function(data) {
+			if (seq !== refreshSeq) return;
+			display(data);
+		}).catch(function() {
+			if (seq !== refreshSeq) return;
+			display(null);
+		});
+	}
 	display(initial);
 	poll.add(reload, 5);
 	var nodes = [

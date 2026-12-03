@@ -95,6 +95,30 @@ impl OamConfig {
         serial[4..].copy_from_slice(&source_mac[2..]);
         serial
     }
+
+    /// CTC Extended Variable ONU-SN (branch 0xc7, leaf 0x0001):
+    /// - CTC 2.0/2.1 (`ctc_version < 0x30`): 38 bytes
+    ///   `Vendor_ID[4] | ONU_Model[4] | ONU_ID(MAC)[6] | HW_Ver[8] | SW_Ver[16]`
+    /// - CTC 3.0 (`ctc_version >= 0x30`): 54 bytes
+    ///   appends `Extended_Model[16]` (full `equipment_id`).
+    pub fn ctc_onu_sn(&self, source_mac: [u8; 6], ctc_version: u8) -> Vec<u8> {
+        let short_model = if self.model.is_empty() {
+            self.equipment_id.as_slice()
+        } else {
+            self.model.as_slice()
+        };
+        let is_v3 = ctc_version >= 0x30;
+        let mut out = Vec::with_capacity(if is_v3 { 54 } else { 38 });
+        out.extend_from_slice(&fixed_width(&self.vendor_id, 4));
+        out.extend_from_slice(&fixed_width(short_model, 4));
+        out.extend_from_slice(&source_mac);
+        out.extend_from_slice(&fixed_width(&self.hardware_version, 8));
+        out.extend_from_slice(&fixed_width(&self.software_version, 16));
+        if is_v3 {
+            out.extend_from_slice(&fixed_width(&self.equipment_id, 16));
+        }
+        out
+    }
 }
 
 fn trim_trailing_zeros(bytes: &[u8]) -> Vec<u8> {
@@ -197,5 +221,29 @@ mod tests {
         assert_eq!(config.active_serial_number, Some(*b"HWTC1234"));
         assert_eq!(config.onu_serial([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]), *b"HWTC1234");
         assert!(!config.ctc_enabled());
+    }
+
+    #[test]
+    fn ctc_onu_sn_encodes_38b_for_v21_and_54b_for_v30() {
+        let mut config = OamConfig::default();
+        config.vendor_id = b"SKYW".to_vec();
+        config.model = b"840N".to_vec();
+        config.equipment_id = b"SK-D840N".to_vec();
+        config.hardware_version = b"V1.0".to_vec();
+        config.software_version = b"zxpon-1.0".to_vec();
+        let mac = [0xd0, 0x45, 0x8d, 0x84, 0x09, 0x00];
+
+        let sn21 = config.ctc_onu_sn(mac, 0x21);
+        assert_eq!(sn21.len(), 38);
+        assert_eq!(&sn21[0..4], b"SKYW");
+        assert_eq!(&sn21[4..8], b"840N");
+        assert_eq!(&sn21[8..14], &mac);
+        assert_eq!(&sn21[14..22], b"V1.0\0\0\0\0");
+        assert_eq!(&sn21[22..38], b"zxpon-1.0\0\0\0\0\0\0\0");
+
+        let sn30 = config.ctc_onu_sn(mac, 0x30);
+        assert_eq!(sn30.len(), 54);
+        assert_eq!(&sn30[..38], &sn21[..]);
+        assert_eq!(&sn30[38..54], b"SK-D840N\0\0\0\0\0\0\0\0");
     }
 }

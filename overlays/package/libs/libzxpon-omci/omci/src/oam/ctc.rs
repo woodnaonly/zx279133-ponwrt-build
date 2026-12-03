@@ -468,7 +468,9 @@ impl CtcSession {
         }
 
         match leaf {
-            LEAF_ONU_SN if object.is_none() => Ok(config.onu_serial(source_mac).to_vec()),
+            LEAF_ONU_SN if object.is_none() => {
+                Ok(config.ctc_onu_sn(source_mac, self.selected_version.unwrap_or(0x21)))
+            }
             LEAF_FIRMWARE_VERSION if object.is_none() => {
                 Ok(config.firmware_version.iter().copied().take(127).collect())
             }

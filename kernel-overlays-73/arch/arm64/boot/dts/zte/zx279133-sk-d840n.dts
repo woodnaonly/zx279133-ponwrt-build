@@ -62,6 +62,10 @@
 		serial0 = &uart0;
 		watchdog0 = &watchdog0;
 		watchdog1 = &watchdog1;
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
 		/* Pin the /dev/mtdN numbering (drivers/mtd/mtdcore.c add_mtd_device():
 		 * `ofidx = of_alias_get_id(np, "mtd")` then idr_alloc(ofidx, ofidx+1)).
 		 * Without this the numbers depend on CONFIG_MTD_PARTITIONED_MASTER, which
@@ -179,6 +183,23 @@
 			record-size = <0x4000>;
 			pmsg-size = <0x40000>;
 		};
+
+		/* Protect top-of-DRAM EL3 Secure Monitor / ATF resident window. */
+		secmon_reserved: buffer@9ff70000 {
+			reg = <0x0 0x9ff70000 0x0 0x00090000>;
+			no-map;
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
 	};
 
 	/* The vendor kernel's boot log selects /soc/leds_5. Its active-low GPIO
@@ -234,7 +255,7 @@
 			label = "skyworth:green:lan4";
 		};
 
-		led-power {
+		led_power: led-power {
 			color = <LED_COLOR_ID_GREEN>;
 			/* "on" rather than "keep" is the point, not a style choice: with no
 			 * serial port the panel is the only witness that exists before

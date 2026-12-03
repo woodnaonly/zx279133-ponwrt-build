@@ -1,0 +1,298 @@
+From: SK-D840N <sk-d840n@local>
+Subject: [PATCH] net: zx279133: evict stale IPv4 NAT hardware flows on WAN address change
+
+Port IPv4 inetaddr eviction from fxfall/ZWRT (380-net-zx279133-fnoffload)
+onto both the ONU ACL #164 and Fast Hash offload paths:
+
+- Track attached offload instances and listen for NETDEV_DOWN/NETDEV_UP
+  IPv4 interface address events via register_inetaddr_notifier().
+- Record removed local IPv4 addresses and run a bounded worker on
+  system_dfl_wq to retire any hardware flow referencing a dead or inactive
+  local IPv4 SNAT/DNAT address.
+- Refuse new IPv4 SNAT flow installation with -EAGAIN if the translated
+  source address is no longer active on an UP local interface.
+- Unregister the notifier, unlink the instance, and cancel addr_work
+  synchronously on detach/unload to prevent UAF.
+
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index 0c313de..aa50ad3 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -8,6 +8,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/etherdevice.h>
+ #include <linux/if_arp.h>
++#include <linux/inetdevice.h>
+ #include <linux/ip.h>
+ #include <linux/if_vlan.h>
+ #include <linux/if_pppox.h>
+@@ -23,6 +24,7 @@
+ #include <linux/xarray.h>
+ 
+ #include <net/flow_offload.h>
++#include <net/net_namespace.h>
+ #include <net/pkt_cls.h>
+ 
+ #include <linux/kref.h>
+@@ -164,6 +166,7 @@ struct zx279133_flow_entry {
+ 	u16 stat;
+ 	u8 wanid;
+ 	struct zte_nppt_host *host;
++	possible_net_t net;
+ 	/* The flowtable the entry came from. */
+ 	const struct flow_block *fblock;
+ 	bool flowtable;
+@@ -244,9 +247,33 @@ struct zx279133_flow_offload {
+ 	struct zx279133_client_limit clients[ZX279133_CLIENT_LIMITS];
+ 	bool mac_global_owned;
+ 	bool mac_global_saved;
+-
++	struct list_head instance_node;
++	struct delayed_work addr_work;
++	spinlock_t addr_lock;
++	__be32 dead_v4[8];
++	u8 dead_v4_count;
++	bool dead_v4_overflow;
+ };
+ 
++static DEFINE_MUTEX(zx279133_offload_instances_lock);
++static LIST_HEAD(zx279133_offload_instances);
++
++static bool zx279133_ipv4_local_active(struct net *net, __be32 addr)
++{
++	struct net_device *dev;
++	bool active = false;
++
++	if (!addr || ipv4_is_zeronet(addr) || ipv4_is_loopback(addr) ||
++	    ipv4_is_multicast(addr) || ipv4_is_lbcast(addr))
++		return false;
++	rcu_read_lock();
++	dev = __ip_dev_find(net, addr, false);
++	if (dev && (dev->flags & IFF_UP))
++		active = true;
++	rcu_read_unlock();
++	return active;
++}
++
+ static bool experimental_mac_limits;
+ module_param(experimental_mac_limits, bool, 0644);
+ MODULE_PARM_DESC(experimental_mac_limits, "Allow explicit experimental shared MAC policers");
+@@ -1502,8 +1529,18 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 		zx279133_fast_key_build(entry->key, &data->tuple, ip_proto);
+ 
+ 	entry->acl164 = true;
++	entry->snat = !ipv6 && xlate->src_addr != data->tuple.src_addr;
++	write_pnet(&entry->net, dev_net(block->ndev));
+ 	entry->fblock = block->fblock;
+ 	entry->flowtable = block->flowtable;
++	if (!is_pppoe && entry->snat && block->flowtable &&
++	    !zx279133_ipv4_local_active(dev_net(block->ndev),
++					xlate->src_addr)) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "ONU ACL164 IPv4 SNAT source address is not active");
++		kfree(entry);
++		return -EAGAIN;
++	}
+ 	entry->spec.data = *data;
+ 	entry->spec.xlate = *xlate;
+ 	entry->spec.ingress = ingress;
+@@ -1819,8 +1856,16 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	}
+ #endif
+ 	entry->snat = snat;
++	write_pnet(&entry->net, dev_net(bind_dev));
+ 	entry->fblock = block->fblock;
+ 	entry->flowtable = block->flowtable;
++	if (entry->snat && (pppoe_sid || block->flowtable) &&
++	    !zx279133_ipv4_local_active(dev_net(bind_dev), xlate.src_addr)) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "NPPT IPv4 SNAT source address is not active");
++		kfree(entry);
++		return -EAGAIN;
++	}
+ 	entry->upstream = ingress == ZX279133_FLOW_PORT_LAN;
+ 	entry->lan_routed = ingress == ZX279133_FLOW_PORT_LAN &&
+ 			    egress == ZX279133_FLOW_PORT_LAN;
+@@ -2720,6 +2765,125 @@ static int zx279133_flows_debugfs_init(struct zx279133_flow_offload *offload)
+ 
+ #include "zx279133-offload-debug.h"
+ 
++static void zx279133_offload_addr_work(struct work_struct *work)
++{
++	struct zx279133_flow_offload *offload =
++		container_of(work, struct zx279133_flow_offload, addr_work.work);
++	__be32 dead[ARRAY_SIZE(offload->dead_v4)];
++	struct zx279133_flow_entry *entry;
++	unsigned long index;
++	bool overflow;
++	u8 dead_cnt;
++	int ret;
++
++	if (READ_ONCE(offload->detached))
++		return;
++
++	ret = zte_nppt_try_begin(offload->np);
++	if (ret == -EAGAIN) {
++		if (!READ_ONCE(offload->detached))
++			mod_delayed_work(system_dfl_wq, &offload->addr_work,
++					 msecs_to_jiffies(10));
++		return;
++	}
++	if (ret)
++		return;
++	if (READ_ONCE(offload->detached)) {
++		zte_nppt_end(offload->np);
++		return;
++	}
++
++	spin_lock_bh(&offload->addr_lock);
++	dead_cnt = offload->dead_v4_count;
++	overflow = offload->dead_v4_overflow;
++	if (dead_cnt)
++		memcpy(dead, offload->dead_v4, dead_cnt * sizeof(dead[0]));
++	offload->dead_v4_count = 0;
++	offload->dead_v4_overflow = false;
++	spin_unlock_bh(&offload->addr_lock);
++
++	mutex_lock(&offload->lock);
++	xa_for_each(&offload->flows, index, entry) {
++		bool match = false;
++		u8 k;
++
++		if (entry->retired || entry->refused || entry->spec.ipv6)
++			continue;
++
++		for (k = 0; k < dead_cnt; k++) {
++			if (entry->spec.data.tuple.src_addr == dead[k] ||
++			    entry->spec.data.tuple.dst_addr == dead[k] ||
++			    entry->spec.xlate.src_addr == dead[k] ||
++			    entry->spec.xlate.dst_addr == dead[k]) {
++				match = true;
++				break;
++			}
++		}
++		if (!match && entry->snat && (entry->pppoe || entry->flowtable) &&
++		    !zx279133_ipv4_local_active(read_pnet(&entry->net),
++						entry->spec.xlate.src_addr))
++			match = true;
++		if (!match && overflow && !entry->upstream && entry->flowtable &&
++		    entry->spec.xlate.dst_addr != entry->spec.data.tuple.dst_addr &&
++		    !zx279133_ipv4_local_active(read_pnet(&entry->net),
++						entry->spec.data.tuple.dst_addr))
++			match = true;
++		if (!match)
++			continue;
++
++		if (zx279133_flow_entry_remove(offload, entry, index, NULL, true))
++			dev_warn(offload->dev,
++				 "quarantined hardware flow %lu after IPv4 address change\n",
++				 index);
++	}
++	mutex_unlock(&offload->lock);
++	zte_nppt_end(offload->np);
++}
++
++static int zx279133_offload_inetaddr_event(struct notifier_block *nb,
++					   unsigned long event, void *ptr)
++{
++	struct in_ifaddr *ifa = ptr;
++	struct zx279133_flow_offload *offload;
++
++	if (!ifa || (event != NETDEV_DOWN && event != NETDEV_UP))
++		return NOTIFY_DONE;
++
++	mutex_lock(&zx279133_offload_instances_lock);
++	list_for_each_entry(offload, &zx279133_offload_instances, instance_node) {
++		if (READ_ONCE(offload->detached))
++			continue;
++		if (event == NETDEV_DOWN && ifa->ifa_local) {
++			u8 k;
++			bool seen = false;
++
++			spin_lock_bh(&offload->addr_lock);
++			for (k = 0; k < offload->dead_v4_count; k++) {
++				if (offload->dead_v4[k] == ifa->ifa_local) {
++					seen = true;
++					break;
++				}
++			}
++			if (!seen) {
++				if (offload->dead_v4_count <
++				    ARRAY_SIZE(offload->dead_v4))
++					offload->dead_v4[offload->dead_v4_count++] =
++						ifa->ifa_local;
++				else
++					offload->dead_v4_overflow = true;
++			}
++			spin_unlock_bh(&offload->addr_lock);
++		}
++		mod_delayed_work(system_dfl_wq, &offload->addr_work, 0);
++	}
++	mutex_unlock(&zx279133_offload_instances_lock);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block zx279133_offload_inetaddr_nb = {
++	.notifier_call = zx279133_offload_inetaddr_event,
++};
++
+ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
+ {
+ 	struct zx279133_flow_offload *offload;
+@@ -2746,6 +2910,9 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
+ 		goto free;
+ 	}
+ 	mutex_init(&offload->lock);
++	spin_lock_init(&offload->addr_lock);
++	INIT_DELAYED_WORK(&offload->addr_work, zx279133_offload_addr_work);
++	INIT_LIST_HEAD(&offload->instance_node);
+ 	xa_init(&offload->flows);
+ 	hash_init(offload->stat_groups);
+ 	ret = rhashtable_init(&offload->key_flows, &zx279133_flow_key_ht_params);
+@@ -2759,6 +2926,9 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
+ 	zte_nppt_get(np);
+ 	zx279133_flows_debugfs_init(offload);
+ 	zx279133_diag_init(offload);
++	mutex_lock(&zx279133_offload_instances_lock);
++	list_add_tail(&offload->instance_node, &zx279133_offload_instances);
++	mutex_unlock(&zx279133_offload_instances_lock);
+ 	return offload;
+ keys:
+ 	rhashtable_destroy(&offload->key_flows);
+@@ -2798,7 +2968,12 @@ static int zx279133_offload_detach(void *priv)
+ 	struct zte_nppt_info info;
+ 	unsigned int i;
+ 
+-	offload->detached = true;
++	WRITE_ONCE(offload->detached, true);
++	mutex_lock(&zx279133_offload_instances_lock);
++	if (!list_empty(&offload->instance_node))
++		list_del_init(&offload->instance_node);
++	mutex_unlock(&zx279133_offload_instances_lock);
++	cancel_delayed_work_sync(&offload->addr_work);
+ 	/* The supplier holds datapath_lock. No new hardware callbacks can start. */
+ 	zte_nppt_get_info(offload->np, &info);
+ 	zx279133_flow_entries_clear(offload, info.ready, false);
+@@ -2844,11 +3019,20 @@ static const struct zte_nppt_client_ops zx279133_offload_ops = {
+ 
+ static int __init zx279133_fnoffload_init(void)
+ {
+-	return zte_nppt_register_client(&zx279133_offload_ops);
++	int ret;
++
++	ret = register_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
++	if (ret)
++		return ret;
++	ret = zte_nppt_register_client(&zx279133_offload_ops);
++	if (ret)
++		unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
++	return ret;
+ }
+ 
+ static void __exit zx279133_fnoffload_exit(void)
+ {
++	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
+ 	zte_nppt_unregister_client(&zx279133_offload_ops);
+ }
+ 

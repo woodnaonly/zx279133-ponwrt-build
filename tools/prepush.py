@@ -49,7 +49,8 @@ SKIP_DIRS = {".git", "__pycache__", "node_modules"}
 # script, an rc.d link, a preinit hook, a helper in libexec, a command in
 # sbin, a uci-defaults, the upgrade's platform script.
 MUST_RUN = ("/etc/init.d/", "/etc/rc.d/", "/etc/uci-defaults/",
-            "/lib/preinit/", "/usr/libexec/", "/usr/sbin/", "/lib/upgrade/")
+            "/lib/preinit/", "/lib/netifd/", "/usr/libexec/", "/usr/sbin/",
+            "/lib/upgrade/", "/package/network/services/ppp/files/ppp.sh")
 
 
 def strip_c(src):

@@ -383,6 +383,12 @@ mod tests {
             let get_frame = build_oampdu(olt_mac, FLAGS_STABLE, CODE_ORGANIZATION_SPECIFIC, &get_sn);
             let n = zxpon_oam_dispatch(agent, get_frame.as_ptr(), get_frame.len(), tx.as_mut_ptr(), tx.len());
             assert!(n >= 60);
+            let sn_pdu = OamPdu::parse(&tx[..n as usize]).unwrap();
+            assert_eq!(sn_pdu.code, CODE_ORGANIZATION_SPECIFIC);
+            // OUI(3) + ExtOpcode(0x02) + branch(0xc7) + leaf(0x0001) + width(54 for CTC 3.0) + value(54)
+            assert_eq!(&sn_pdu.payload[..8], &[0x11, 0x11, 0x11, 0x02, 0xc7, 0x00, 0x01, 54]);
+            assert_eq!(&sn_pdu.payload[8..12], b"HWTC");
+            assert_eq!(&sn_pdu.payload[8 + 38..8 + 46], b"SK-D840N");
             zxpon_oam_status(agent, &mut st);
             assert_eq!(st.ctc_get_rx, 1);
 

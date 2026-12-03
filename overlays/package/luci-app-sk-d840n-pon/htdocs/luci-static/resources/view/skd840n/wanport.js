@@ -150,16 +150,25 @@ return view.extend({
 			warning.appendChild(mgmtWarning());
 		});
 
-		var pending = false, streak = 0, timer = null;
+		var pending = false, streak = 0, timer = null, busy = false, refreshSeq = 0;
+		var actionButtons = [];
+
+		function setBusy(next) {
+			busy = !!next;
+			actionButtons.forEach(function(btn) { btn.disabled = busy; });
+		}
 
 		function doConfirm() {
-			if (!pending) return;
+			if (!pending || busy) return;
 			pending = false;
 			if (timer) { clearInterval(timer); timer = null; }
+			setBusy(true);
 			wanport.confirmChange().then(function() {
 				banner.textContent = '已确认，改动保留。';
 			}).catch(function(err) {
 				banner.textContent = '确认没有成功：' + (err && err.message ? err.message : String(err));
+			}).finally(function() {
+				setBusy(false);
 			});
 		}
 
@@ -177,6 +186,7 @@ return view.extend({
 		}
 
 		function apply() {
+			if (busy) return;
 			var device = devSel.value;
 			var proto = protoSel.value;
 			if (device !== 'none') {
@@ -185,6 +195,7 @@ return view.extend({
 			}
 			if (mgmtWarning() && typeof window !== 'undefined' && window.confirm &&
 				!window.confirm('管理连接会断。' + DEADLINE + ' 秒内没有确认，系统会自动还原。继续？')) return;
+			setBusy(true);
 			banner.textContent = '正在应用…';
 			wanport.savePolicy(autoBox.checked, excludeBox.value.trim()).then(function() {
 				return wanport.applyWan2({
@@ -197,38 +208,57 @@ return view.extend({
 				armPending();
 			}).catch(function(err) {
 				banner.textContent = '没有改成：' + (err && err.message ? err.message : String(err));
+			}).finally(function() {
+				setBusy(false);
 			});
 		}
 
 		function reset() {
+			if (busy) return;
+			setBusy(true);
 			banner.textContent = '正在恢复…';
 			wanport.resetWan().then(function() {
 				banner.textContent = '已恢复：光口是唯一的 WAN，面板口都回到桥里。';
 				reloadStatus();
 			}).catch(function(err) {
 				banner.textContent = '没有恢复：' + (err && err.message ? err.message : String(err));
+			}).finally(function() {
+				setBusy(false);
 			});
 		}
 
 		function rollback() {
+			if (busy) return;
+			setBusy(true);
 			banner.textContent = '正在撤销…';
 			wanport.rollbackChange().then(function() {
 				banner.textContent = '已撤销。';
 				reloadStatus();
 			}).catch(function(err) {
 				banner.textContent = '没有撤销：' + (err && err.message ? err.message : String(err));
+			}).finally(function() {
+				setBusy(false);
 			});
 		}
 
 		function reloadStatus() {
+			var seq = ++refreshSeq;
 			return wanport.status().then(function(s) {
+				if (seq !== refreshSeq) return;
 				domContent(live, statusCard(s));
 				updated.textContent = '已读取当前快照';
 			}).catch(function() {
+				if (seq !== refreshSeq) return;
 				domContent(live, statusCard(null));
 				updated.textContent = '读取失败';
 			});
 		}
+
+		var applyBtn = E('button', {type: 'button', class: 'cbi-button cbi-button-action', click: apply}, '应用');
+		var confirmBtn = E('button', {type: 'button', class: 'cbi-button', click: doConfirm}, '确认保留');
+		var rollbackBtn = E('button', {type: 'button', class: 'cbi-button', click: rollback}, '撤销上次改动');
+		var resetBtn = E('button', {type: 'button', class: 'cbi-button cbi-button-remove', click: reset}, '恢复默认（只用光口）');
+		actionButtons = [applyBtn, confirmBtn, rollbackBtn, resetBtn];
 
 		var map = E('div', {class: 'skd-config'}, [
 			E('div', {class: 'cbi-map'}, [
@@ -243,12 +273,7 @@ return view.extend({
 						field('自适应', autoBox, '插了线的那个口会被自动选中：板子把口临时拿出桥里问一次 DHCP，有人应答就算数。'),
 						field('排除的网口', excludeBox, '这些口永远不会被自适应拿走，用空格分开，例如 lan3。'),
 						warning,
-						E('div', {class: 'skd-actions'}, [
-							E('button', {type: 'button', class: 'cbi-button cbi-button-action', click: apply}, '应用'),
-							E('button', {type: 'button', class: 'cbi-button', click: doConfirm}, '确认保留'),
-							E('button', {type: 'button', class: 'cbi-button', click: rollback}, '撤销上次改动'),
-							E('button', {type: 'button', class: 'cbi-button cbi-button-remove', click: reset}, '恢复默认（只用光口）')
-						])
+						E('div', {class: 'skd-actions'}, actionButtons)
 					])
 				])
 			])

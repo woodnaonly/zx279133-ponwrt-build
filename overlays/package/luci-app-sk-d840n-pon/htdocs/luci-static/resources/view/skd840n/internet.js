@@ -37,8 +37,9 @@ return view.extend({
 			o = s.taboption('advanced', form.Value, 'mtu', 'MTU'); o.datatype = 'and(uinteger,range(68,9200))';
 			o.placeholder = proto === 'pppoe' ? '1492' : '1500';
 			o = s.taboption('advanced', form.ListValue, 'ipv6', 'PPPoE IPv6 协商');
-			o.value('auto', '自动'); o.value('0', '关闭'); o.value('1', '手动'); o.default = 'auto'; o.depends('proto', 'pppoe'); o.retain = true;
-			o.description = '只控制 PPP 会话的 IPv6 协商，不删除或重写 wan6；复杂双栈配置请使用原生接口管理。';
+			o.value('auto', '自动（按需建动态 wan_6）'); o.value('1', '手动（仅协商，配合静态 wan6）'); o.value('0', '关闭');
+			o.default = 'auto'; o.depends('proto', 'pppoe');
+			o.description = '控制 PPP 会话的 IPv6 协商，切换为 DHCP/静态时自动清理残留值；若已存在绑定 @wan 的静态 wan6，自动模式也会跳过动态 wan_6 防冲突。';
 		}
 		else {
 			this.handleSaveApply = this.handleSave = this.handleReset = null;

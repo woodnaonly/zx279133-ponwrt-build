@@ -154,9 +154,9 @@
     },
     {
       "file": "340-sk-zx279133-bosa-optical.patch",
-      "sha256": "471def192e5072a8f994645506af4edb39549149484bb0d34ada7b5f27c9a0ab",
-      "bytes": 27985,
-      "what": "Add LSP1 I2C0 clock/reset (0x14f0000c), pinctrl i2c0 mux (p0-6/p0-7), the ZX279133/ZX296718 I2C controller driver (0x14f03000), the GN28L95/96/SFF-8472 optical BOSA frontend driver (eye-safe default TX disable, live DDM hwmon telemetry and exported capability/diag API), and the disabled i2c0 node in zx279133.dtsi."
+      "sha256": "09c18b8346600614b3cae1f5ab406e04a6f06b15aea11454d4208c79e2302727",
+      "bytes": 29811,
+      "what": "Add LSP1 I2C0 clock/reset (0x14f0000c), pinctrl i2c0 mux (p0-6/p0-7), the ZX279133/ZX296718 I2C controller driver (0x14f03000), the GN28L95/96/SFF-8472 optical BOSA frontend driver (eye-safe default TX disable, live DDM hwmon telemetry and exported capability/diag API), and the disabled i2c0 node in zx279133.dtsi; add adaptive multi-BOSA I2C 0x51 probe (0xa0=GN28L95, 0xa1=GN28L96, GN28L97, UX3360, UX3361) with safe page restore (ZWRT 616bc39)."
     },
     {
       "file": "350-sk-npu-acl164-hardening.patch",
@@ -199,6 +199,18 @@
       "what": "Skip MDIO_MMD_VEND1 (MMD 30) during get_phy_c45_ids() probing when PMA/PMD ID matches RTL8221B/RTL8226B (0x001cc849 / 0x001cc84a), preventing C45 bus scans from wedging the 2.5G PHY into 0xdead after link-up (OpenWrt PR #25017 / fxfall/ZWRT 6ca4f0e).",
       "sha256": "ad400e3c722a59050851290f93abe0eb707fc59613c12eb0108baed03c12659a",
       "bytes": 3976
+    },
+    {
+      "file": "420-sk-offload-inetaddr-evict.patch",
+      "what": "Evict stale IPv4 SNAT/DNAT hardware flows on WAN address change via register_inetaddr_notifier() and a system_dfl_wq worker across both ONU ACL #164 and Fast Hash paths, and refuse inactive SNAT source addresses with -EAGAIN (ported from fxfall/ZWRT 380-net-zx279133-fnoffload).",
+      "sha256": "b42d105e1030240ee54b3f6c0423fc2b8643f7a8e4ab8bbb6e07a407ba3cbcbe",
+      "bytes": 9904
+    },
+    {
+      "file": "430-sk-idm-works-devm-cancel.patch",
+      "what": "Register devm_add_action_or_reset() cancellation for tx_reclaim_work and rx_refill_work in zx279133-main.c probe teardown (ported from fxfall/ZWRT 330-net-zx279133-npu-datapath).",
+      "sha256": "c2aedec00a5d55cb942da59c85b4fef5f374179fec9fe8efd67fa977e89e715c",
+      "bytes": 1374
     }
   ]
 }

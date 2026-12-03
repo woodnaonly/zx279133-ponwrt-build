@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <syslog.h>
 #include <time.h>
 #include <unistd.h>
 #include "zxpon.h"
@@ -371,10 +372,15 @@ int main(int argc, char **argv)
 
 	if (argc != 1) return 2;
 
+	openlog("zxpond", LOG_PID | (isatty(STDERR_FILENO) ? LOG_PERROR : 0),
+		LOG_DAEMON);
+
 	result = zx_config_load(&config, "/etc/config");
 	valid = !result;
 	enabled = config.enabled;
 	identity = config.has_identity;
+	if (!valid)
+		syslog(LOG_ERR, "configuration load failed (%d)", result);
 	if (valid) {
 		cfg_mode = config.pon_mode;
 		active_mode = (cfg_mode == ZXPON_MODE_AUTO) ? ZXPON_MODE_XGPON : cfg_mode;
@@ -382,6 +388,9 @@ int main(int argc, char **argv)
 	}
 	if (valid && enabled) {
 		mode_error = zx_transport_set_mode(config.pon_mode);
+		if (mode_error)
+			syslog(LOG_WARNING, "PON mode %u apply failed (%d)",
+			       (unsigned)config.pon_mode, mode_error);
 		(void)zx_transport_get_caps(&cfg_mode, &active_mode, &chip_caps, &bosa_caps);
 		if (identity) {
 			if (!zxpon_mode_is_ieee((enum zxpon_mode)config.pon_mode))
@@ -389,32 +398,57 @@ int main(int argc, char **argv)
 			if (config.oam_operator != ZXPON_OAM_OP_OFF)
 				oam_agent = zxpon_oam_new(&config.identity);
 			kernel_error = kernel_identity(&config);
+			if (kernel_error)
+				syslog(LOG_WARNING, "kernel identity apply failed (%d)",
+				       kernel_error);
 		}
 	} else {
 		(void)zx_transport_get_caps(&cfg_mode, &active_mode, &chip_caps, &bosa_caps);
 	}
 	memset(&config, 0, sizeof(config));
 
-	if (process_start(started)) return 1;
+	if (process_start(started)) {
+		syslog(LOG_ERR, "failed to read process start timestamp");
+		if (omci_agent) zxpon_omci_free(omci_agent);
+		if (oam_agent) zxpon_oam_free(oam_agent);
+		closelog();
+		return 1;
+	}
+	syslog(LOG_NOTICE, "started (enabled=%d valid=%d mode=%u active=%u oam=%s)",
+	       enabled, valid, (unsigned)cfg_mode, (unsigned)active_mode,
+	       oam_op_name(oam_op));
 	signal(SIGTERM, stop_signal);
 	signal(SIGINT, stop_signal);
 
-	while (!stopping) {
-		if (oam_agent)
-			zxpon_oam_status(oam_agent, &oam_st);
-		else
-			memset(&oam_st, 0, sizeof(oam_st));
+	{
+		int pub_failed = 0;
 
-		if (publish_status(started, enabled, valid, identity,
-				   omci_agent != NULL, oam_agent != NULL,
-				   kernel_error, mode_error,
-				   cfg_mode, active_mode, chip_caps, bosa_caps,
-				   oam_op, &oam_st))
-			fprintf(stderr, "zxpond: status publication failed\n");
-		sleep(3);
+		while (!stopping) {
+			if (oam_agent)
+				zxpon_oam_status(oam_agent, &oam_st);
+			else
+				memset(&oam_st, 0, sizeof(oam_st));
+
+			if (publish_status(started, enabled, valid, identity,
+					   omci_agent != NULL, oam_agent != NULL,
+					   kernel_error, mode_error,
+					   cfg_mode, active_mode, chip_caps, bosa_caps,
+					   oam_op, &oam_st)) {
+				if (!pub_failed) {
+					syslog(LOG_ERR, "status publication failed");
+					pub_failed = 1;
+				}
+			} else if (pub_failed) {
+				syslog(LOG_INFO, "status publication recovered");
+				pub_failed = 0;
+			}
+			sleep(3);
+		}
 	}
 	if (omci_agent) zxpon_omci_free(omci_agent);
 	if (oam_agent) zxpon_oam_free(oam_agent);
 	unlink(STATUS_PATH);
+	syslog(LOG_NOTICE, "stopped");
+	closelog();
 	return 0;
 }

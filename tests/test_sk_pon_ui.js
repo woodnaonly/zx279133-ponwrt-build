@@ -211,5 +211,15 @@ assert.equal(views.length, 9);
 	assert.match(statusCss, /\.skd-page-header::after\s*\{[^}]*content:\s*none/, 'status.css must disable .skd-page-header::after');
 	assert.match(statusCss, /\.skd-tile\s*>\s*strong/, 'status.css must style .skd-tile > strong');
 
+	// ZWRT round-2 frontend hardening checks
+	const internetSrc = fs.readFileSync(path.join(resources, 'view/skd840n/internet.js'), 'utf8');
+	assert.ok(!/o\.depends\('proto',\s*'pppoe'\);\s*o\.retain\s*=\s*true/.test(internetSrc),
+		'internet.js ipv6 option must not retain stale PPPoE ipv6 value after switching to DHCP/static');
+	const uiSrc = fs.readFileSync(path.join(resources, 'skd840n/ui.js'), 'utf8');
+	assert.match(uiSrc, /refreshSeq/, 'ui.js reload() must guard against stale out-of-order poll responses');
+	const wanportSrc = fs.readFileSync(path.join(resources, 'view/skd840n/wanport.js'), 'utf8');
+	assert.match(wanportSrc, /refreshSeq/, 'wanport.js reloadStatus() must guard against out-of-order responses');
+	assert.match(wanportSrc, /setBusy\(/, 'wanport.js action buttons must lock while submitting');
+
 	console.log(`PASS: ${renders} view renders, menu routes, refresh, protocol discovery, cpufreq control, read-only and credential redaction`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

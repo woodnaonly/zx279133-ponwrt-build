@@ -361,6 +361,82 @@ def test_ppp6_up_static_dhcpv6_guard() -> None:
     assert "add_dynamic" in u and "name=wan_6" in u
 
 
+def test_new_zwrt_adoptions_round2() -> None:
+    manifest = json.loads(
+        (REPO / "kernel-patches/7.3-local/MANIFEST.json").read_text(encoding="utf-8")
+    )
+    by_file = {entry["file"]: entry for entry in manifest["patches"]}
+    for name in (
+        "340-sk-zx279133-bosa-optical.patch",
+        "420-sk-offload-inetaddr-evict.patch",
+        "430-sk-idm-works-devm-cancel.patch",
+    ):
+        assert name in by_file, f"missing {name} in MANIFEST.json"
+        path = REPO / "kernel-patches/7.3-local" / name
+        raw = path.read_bytes()
+        assert by_file[name]["bytes"] == len(raw), f"bytes mismatch for {name}"
+        assert by_file[name]["sha256"] == hashlib.sha256(raw).hexdigest(), (
+            f"sha256 mismatch for {name}"
+        )
+
+    p420 = (REPO / "kernel-patches/7.3-local/420-sk-offload-inetaddr-evict.patch").read_text(
+        encoding="utf-8"
+    )
+    for tok in (
+        "register_inetaddr_notifier",
+        "unregister_inetaddr_notifier",
+        "zx279133_ipv4_local_active",
+        "zx279133_offload_addr_work",
+        "system_dfl_wq",
+        "ONU ACL164 IPv4 SNAT source address is not active",
+    ):
+        assert tok in p420, f"missing {tok} in 420-sk-offload-inetaddr-evict.patch"
+    assert "system_wq" not in p420
+
+    p430 = (REPO / "kernel-patches/7.3-local/430-sk-idm-works-devm-cancel.patch").read_text(
+        encoding="utf-8"
+    )
+    assert "zx279133_idm_works_cancel" in p430
+    assert "tx_reclaim_work" in p430 and "rx_refill_work" in p430
+
+    assert (
+        REPO / "overlays/target/linux/zte/zx279133/base-files/etc/hotplug.d/iface/15-zx279133-wan-ports"
+    ).is_file()
+    assert not (
+        REPO / "overlays/target/linux/zte/zx279133/base-files/etc/hotplug.d/iface/90-zx279133-wan-ports"
+    ).exists()
+
+    dts = (REPO / "kernel-overlays-73/arch/arm64/boot/dts/zte/zx279133-sk-d840n.dts").read_text(
+        encoding="utf-8"
+    )
+    for tok in (
+        'compatible = "gpio-keys";',
+        "button-reset {",
+        "gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;",
+        "linux,code = <KEY_RESTART>;",
+        "led-boot = &led_power;",
+        "led-failsafe = &led_power;",
+        "led-running = &led_power;",
+        "led-upgrade = &led_power;",
+        "secmon_reserved: buffer@9ff70000 {",
+        "/delete-property/ cpu-supply;",
+    ):
+        assert tok in dts, f"missing {tok} in zx279133-sk-d840n.dts"
+
+    zxpond = (REPO / "overlays/package/utils/zxpond/src/zxpond.c").read_text(encoding="utf-8")
+    assert 'openlog("zxpond"' in zxpond and "syslog(LOG_NOTICE" in zxpond and "closelog();" in zxpond
+
+    prepush = (REPO / "tools/prepush.py").read_text(encoding="utf-8")
+    assert '"/lib/netifd/"' in prepush
+
+    cfg = (REPO / "scripts/configure-sk-d840n.sh").read_text(encoding="utf-8")
+    assert "CONFIG_PACKAGE_kmod-gpio-button-hotplug=y" in cfg
+
+    mgmt = (REPO / "scripts/check-sk-d840n-management.sh").read_text(encoding="utf-8")
+    for tok in ("13_zte-dhcp-duid-ll", "15-zx279133-wan-ports", "check_static_dhcpv6"):
+        assert tok in mgmt, f"missing {tok} in check-sk-d840n-management.sh"
+
+
 def main() -> int:
     tests = (
         test_local_manifest_and_patches,
@@ -370,6 +446,7 @@ def main() -> int:
         test_ppp_syncdial_silence,
         test_ppp6_up_static_dhcpv6_guard,
         test_network_init_and_package_patches,
+        test_new_zwrt_adoptions_round2,
     )
     for fn in tests:
         fn()

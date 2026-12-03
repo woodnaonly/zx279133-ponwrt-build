@@ -1,0 +1,37 @@
+From: SK-D840N <sk-d840n@local>
+Subject: [PATCH] net: zx279133: cancel IDM delayed works via devm on probe teardown
+
+Port zx279133_idm_works_cancel() from fxfall/ZWRT (330-net-zx279133-npu-datapath)
+so tx_reclaim_work and rx_refill_work are synchronously cancelled on probe
+failure or driver unbind after netdev unregistration.
+
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index 1fad995..453e4bc 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -268,6 +268,14 @@ static void zx279133_xmac_stats_work_cancel(void *data)
+ 	cancel_delayed_work_sync(&eth->xmac_stats_work);
+ }
+ 
++static void zx279133_idm_works_cancel(void *data)
++{
++	struct zx279133_eth *eth = data;
++
++	cancel_delayed_work_sync(&eth->tx_reclaim_work);
++	cancel_delayed_work_sync(&eth->rx_refill_work);
++}
++
+ static void zx279133_pon_led_cancel(void *data)
+ {
+ 	struct zx279133_eth *eth = data;
+@@ -804,6 +812,9 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 		return ret;
+ 	/* Runs after the netdev is unregistered, when nothing queues it. */
+ 	ret = devm_add_action_or_reset(dev, zx279133_tx_recovery_cancel, eth);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, zx279133_idm_works_cancel, eth);
+ 	if (ret)
+ 		return ret;
+ 	ret = devm_register_netdev(dev, ndev);

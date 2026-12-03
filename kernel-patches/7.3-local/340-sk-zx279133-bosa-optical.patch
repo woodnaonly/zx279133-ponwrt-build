@@ -606,7 +606,7 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +MODULE_LICENSE("GPL");
 --- /dev/null
 +++ b/drivers/phy/zte/zx279133-bosa.c
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,447 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 BOSA optical transceiver frontend driver (GN28L95/96/97, UX336x,
@@ -644,9 +644,19 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +#define BOSA_CTRL_SOFT_TX_DIS	BIT(6)
 +#define BOSA_CTRL_RX_LOS	BIT(1)
 +
-+#define GN28L95_ID_PAGE		0xff
-+#define GN28L95_ID_REG		0x80
-+#define GN28L95_ID_VAL		0xa1
++#define BOSA_GN_ID_PAGE		0xff
++#define BOSA_UX3360_ID_PAGE	0x86
++#define BOSA_UX3361_ID_PAGE	0x87
++#define BOSA_ID_REG		0x80
++#define GN28L95_ID_VAL		0xa0
++#define GN28L96_ID_VAL		0xa1
++#define BOSA_UX_DEFAULT_PAGE	0x80
++
++#define ZX279133_BOSA_CAPS_10G_ASYM \
++	(ZX279133_BOSA_CAP_XGPON | ZX279133_BOSA_CAP_10GEPON_ASYM)
++#define ZX279133_BOSA_CAPS_10G_SYM \
++	(ZX279133_BOSA_CAP_XGPON | ZX279133_BOSA_CAP_XGSPON | \
++	 ZX279133_BOSA_CAP_10GEPON_ASYM | ZX279133_BOSA_CAP_10GEPON_SYM)
 +
 +struct zx279133_bosa {
 +	struct i2c_client *a2;
@@ -726,37 +736,79 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +	bosa->part_number[out] = '\0';
 +}
 +
++static bool zx_bosa_probe_page_id(struct zx279133_bosa *bosa, u8 page,
++				  u8 *buf, size_t len)
++{
++	memset(buf, 0, len);
++	if (zx_bosa_write_byte(bosa->a2, BOSA_A2_PAGE_SELECT, page))
++		return false;
++	return zx_bosa_read_block(bosa->a2, BOSA_ID_REG, buf, len) == 0;
++}
++
 +static void zx_bosa_identify(struct zx279133_bosa *bosa)
 +{
-+	u8 id = 0;
++	u8 id[7];
++	u8 restore_page = 0x00;
++	bool matched = false;
 +
-+	/* Read GN28L95 page 0xff reg 0x80 and always restore page 0x00. */
-+	if (!zx_bosa_write_byte(bosa->a2, BOSA_A2_PAGE_SELECT, GN28L95_ID_PAGE)) {
-+		if (!zx_bosa_read_block(bosa->a2, GN28L95_ID_REG, &id, 1))
-+			bosa->chip_id = id;
-+		zx_bosa_write_byte(bosa->a2, BOSA_A2_PAGE_SELECT, 0x00);
++	/*
++	 * Adaptive multi-BOSA I2C 0x51 probe per OEM bspdriver.ko:
++	 * - Page 0xff reg 0x80 (7B): 0xa0=GN28L95, 0xa1=GN28L96, "GN28L97"=GN28L97
++	 * - Page 0x86 reg 0x80 (6B): "UX3360"=UX3360
++	 * - Page 0x87 reg 0x80 (7B): "UX33631" / "UX3361"=UX3361
++	 */
++	if (zx_bosa_probe_page_id(bosa, BOSA_GN_ID_PAGE, id, 7)) {
++		bosa->chip_id = id[0];
++		if (!memcmp(id, "GN28L97", 7)) {
++			strscpy(bosa->chip_name, "GN28L97", sizeof(bosa->chip_name));
++			bosa->supported_modes = ZX279133_BOSA_CAPS_10G_SYM;
++			matched = true;
++		} else if (id[0] == GN28L95_ID_VAL) {
++			strscpy(bosa->chip_name, "GN28L95", sizeof(bosa->chip_name));
++			bosa->supported_modes = ZX279133_BOSA_CAPS_10G_ASYM;
++			matched = true;
++		} else if (id[0] == GN28L96_ID_VAL) {
++			strscpy(bosa->chip_name, "GN28L96", sizeof(bosa->chip_name));
++			bosa->supported_modes = ZX279133_BOSA_CAPS_10G_ASYM;
++			matched = true;
++		}
 +	}
++
++	if (!matched && zx_bosa_probe_page_id(bosa, BOSA_UX3360_ID_PAGE, id, 6) &&
++	    !memcmp(id, "UX3360", 6)) {
++		strscpy(bosa->chip_name, "UX3360", sizeof(bosa->chip_name));
++		bosa->supported_modes = ZX279133_BOSA_CAPS_10G_SYM;
++		restore_page = BOSA_UX_DEFAULT_PAGE;
++		matched = true;
++	}
++
++	if (!matched && zx_bosa_probe_page_id(bosa, BOSA_UX3361_ID_PAGE, id, 7) &&
++	    (!memcmp(id, "UX33631", 7) || !memcmp(id, "UX3361", 6))) {
++		strscpy(bosa->chip_name, "UX3361", sizeof(bosa->chip_name));
++		bosa->supported_modes = ZX279133_BOSA_CAPS_10G_SYM;
++		restore_page = BOSA_UX_DEFAULT_PAGE;
++		matched = true;
++	}
++
++	zx_bosa_write_byte(bosa->a2, BOSA_A2_PAGE_SELECT, restore_page);
 +
 +	zx_bosa_read_pn(bosa);
 +
-+	if (bosa->chip_id == GN28L95_ID_VAL ||
-+	    strstr(bosa->part_number, "GN28L95")) {
++	if (matched)
++		return;
++
++	if (strstr(bosa->part_number, "GN28L95")) {
 +		strscpy(bosa->chip_name, "GN28L95", sizeof(bosa->chip_name));
-+		bosa->supported_modes = ZX279133_BOSA_CAP_XGPON |
-+					ZX279133_BOSA_CAP_10GEPON_ASYM;
++		bosa->supported_modes = ZX279133_BOSA_CAPS_10G_ASYM;
 +	} else if (strstr(bosa->part_number, "GN28L96")) {
 +		strscpy(bosa->chip_name, "GN28L96", sizeof(bosa->chip_name));
-+		bosa->supported_modes = ZX279133_BOSA_CAP_XGPON |
-+					ZX279133_BOSA_CAP_10GEPON_ASYM;
++		bosa->supported_modes = ZX279133_BOSA_CAPS_10G_ASYM;
 +	} else if (strstr(bosa->part_number, "GN28L97") ||
 +		   strstr(bosa->part_number, "UX336")) {
 +		strscpy(bosa->chip_name,
 +			bosa->part_number[0] ? bosa->part_number : "UX336x",
 +			sizeof(bosa->chip_name));
-+		bosa->supported_modes = ZX279133_BOSA_CAP_XGPON |
-+					ZX279133_BOSA_CAP_XGSPON |
-+					ZX279133_BOSA_CAP_10GEPON_ASYM |
-+					ZX279133_BOSA_CAP_10GEPON_SYM;
++		bosa->supported_modes = ZX279133_BOSA_CAPS_10G_SYM;
 +	} else {
 +		strscpy(bosa->chip_name,
 +			bosa->part_number[0] ? bosa->part_number : "SFF-8472",
