@@ -28,7 +28,7 @@ The repository now has one build line: the Linux 7.3.4 line is the only maintain
 
 ## Project and support status
 
-The target is the SK-D840N with a ZX279133 SoC, two Cortex-A53 cores, 512 MiB RAM and 256 MiB SPI-NAND. Sharing the same SoC does not make an SR1010 or another ONU compatible. Compatibility is not guaranteed across all hardware revisions, ISP firmware or U-Boot versions sold under the same model name.
+The target is the wired-only SK-D840N (no onboard Wi-Fi/PCIe) with a ZX279133 SoC, two Cortex-A53 cores, 512 MiB RAM and 256 MiB SPI-NAND. In addition to the board-verified `Unim UM19A1HISW` (`0xb0 0x24`), the kernel covers mainline `GigaDevice GD5F2GM7UExxG`, `Winbond W25N02KV`, and 16 extra multi-batch SPI-NAND IDs in `440-sk-mtd-spinand-extra-ids.patch` (Dosilicon / Foresee / HeYangTek / ESMT / FMSH / XTX). Sharing the same SoC does not make an SR1010 or another ONU compatible. Compatibility is not guaranteed across all hardware revisions, ISP firmware or U-Boot versions sold under the same model name.
 
 The release line is based on ImmortalWrt 25.12.1, pinned to base commit `31e2ac4`. Its kernel is vanilla linux-7.3.4 with the ZX279133 driver patch series from `kernel-patches/7.3/`. See the [7.3 version configuration](configs/sk-d840n-73.json) for versions and patch checksums, and each release's `kernel-provenance-73.json` for its exact sources.
 
@@ -282,6 +282,9 @@ An SSH disconnect after starting the upgrade is expected. Reconnect using the re
 ### Stock firmware or an unknown bootloader
 
 Do not directly apply the sysupgrade procedure above. This repository does not guarantee a no-disassembly installation path for every stock firmware version. First verify the board, U-Boot, NAND/ECC, partitions and device-specific data, and prepare full backups and a verified rescue method.
+
+- **Serial header reference**: The verified UART console header is the 4-pin `JM01` pad (`3.3V` TTL, `115200 8N1`, no flow control; **never connect VCC**). The adjacent `JM02` header carries the `FS0` boot-mode strap and is not a UART console (see [docs/93](docs/93-the-photos-and-what-they-say-20261028.md)).
+- **Partition layout incompatibility warning**: This repository targets the community `U-Boot 2021.01-svn308776` and the `native241` partition map (`kernel 8M@0x200000`, `dtb 1M@0xa00000`, `root 241M@0xf00000` JFFS2). It is **completely incompatible** in offsets and image format with ZWRT's stock-`zxboot` `kernel1` FIT + `ubi-concat` layout — do not cross-flash images or mix TTL flashing commands between them.
 
 The [early installation record](docs/05-openwrt-flash-procedure.md) and [flashing notes](docs/06-flash-howto.md) describe specific devices, older images and historical layouts. They contain destructive operations and are not a general tutorial for current firmware. See [U-Boot/FIT compatibility](docs/UBOOT-COMPAT.md) for validation limits.
 

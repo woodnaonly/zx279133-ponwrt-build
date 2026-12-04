@@ -31,6 +31,13 @@ var exec = rpc.declare({
 	reject: true
 });
 
+var callUciCommit = rpc.declare({
+	object: 'uci',
+	method: 'commit',
+	params: ['config'],
+	reject: true
+});
+
 // The address of the machine that is talking to the board.  The router
 // answers this from the connection it is serving, and it is what says
 // which jack the management client is in.
@@ -101,12 +108,17 @@ function clientAddresses() {
 }
 
 // The policy file: the adaptive mode and the jacks that must never be
-// taken.  It is plain UCI, so it goes through the uci channel.
+// taken.  Commit only `sk_wan` directly after uci.save() instead of
+// uci.apply(): uci.apply() arms rpcd's 90s auto-rollback without a
+// confirm loop and triggers a global reload_config that races with the
+// immediately following sk-wan-switch invocation.
 function savePolicy(auto, exclude) {
 	uci.set('sk_wan', 'wan', 'auto', auto ? '1' : '0');
 	if (exclude) uci.set('sk_wan', 'wan', 'exclude', exclude);
 	else uci.unset('sk_wan', 'wan', 'exclude');
-	return uci.apply();
+	return uci.save().then(function() {
+		return callUciCommit('sk_wan');
+	});
 }
 
 return baseclass.extend({

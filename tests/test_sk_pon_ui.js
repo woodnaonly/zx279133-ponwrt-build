@@ -35,10 +35,17 @@ function hasClass(node, cls) {
 }
 
 function fixture(scenario) {
-	const modules = {}, maps = [], polls = [], execCalls = [];
+	const modules = {}, maps = [], polls = [], execCalls = [], uciCalls = [];
 	const configs = scenario.network || {};
-	const uci = {load: async () => {}, get: (config, section, option) => (configs[section] || {})[option],
-		sections: (config, type) => Object.entries(configs).filter(([, s]) => s['.type'] === type).map(([name, s]) => ({'.name': name, ...s}))};
+	const uci = {
+		load: async () => {},
+		get: (config, section, option) => (configs[section] || {})[option],
+		set: (config, section, option, val) => { uciCalls.push(['set', config, section, option, val]); },
+		unset: (config, section, option) => { uciCalls.push(['unset', config, section, option]); },
+		save: async () => { uciCalls.push(['save']); },
+		apply: async () => { uciCalls.push(['apply']); },
+		sections: (config, type) => Object.entries(configs).filter(([, s]) => s['.type'] === type).map(([name, s]) => ({'.name': name, ...s}))
+	};
 	const form = {Map: class {
 		constructor(...args) { this.args = args; this.sections = []; maps.push(this); }
 		section(type, ...args) {
@@ -63,6 +70,7 @@ function fixture(scenario) {
 			return {code: 0, stdout: scenario.exec || JSON.stringify(wanStatus), stderr: ''};
 		}
 		if (object === 'luci-rpc' && method === 'getHostHints') return scenario.hints || {'84:47:09:5b:bd:2c': {ipaddrs: ['192.168.9.25'], ip6addrs: []}};
+		if (object === 'uci' && method === 'commit') { uciCalls.push(['commit', args[0]]); return {}; }
 		if (method === 'get_proto_handlers') return scenario.protocols || {};
 		if (method === 'dump') return [];
 		throw Error('unexpected RPC: ' + object + '.' + method);
@@ -89,7 +97,7 @@ function fixture(scenario) {
 		}
 		return modules[name] = vm.runInContext('(function(' + names.join(',') + '){' + code + '\n})', context, {filename: name})(...values);
 	}
-	return {load, maps, polls, execCalls};
+	return {load, maps, polls, execCalls, uciCalls};
 }
 
 // The answer of the privileged command that moves the second WAN around.
@@ -220,6 +228,28 @@ assert.equal(views.length, 9);
 	const wanportSrc = fs.readFileSync(path.join(resources, 'view/skd840n/wanport.js'), 'utf8');
 	assert.match(wanportSrc, /refreshSeq/, 'wanport.js reloadStatus() must guard against out-of-order responses');
 	assert.match(wanportSrc, /setBusy\(/, 'wanport.js action buttons must lock while submitting');
+	assert.match(wanportSrc, /handleSaveApply:\s*null/, 'view/skd840n/wanport.js must suppress default footer buttons');
+
+	// ZWRT #40 regression: savePolicy() must save + commit single sk_wan package, never uci.apply()
+	const wanportApiSrc = fs.readFileSync(path.join(resources, 'skd840n/wanport.js'), 'utf8').replace(/\/\/.*$/gm, '');
+	assert.ok(!/uci\.apply\s*\(/.test(wanportApiSrc), 'skd840n/wanport.js must not call uci.apply() without confirm loop');
+	const wpFix = fixture({pon: state, system: cpuSystem});
+	const wpApi = wpFix.load('skd840n/wanport');
+	await wpApi.savePolicy(true, 'lan3');
+	assert.deepEqual(wpFix.uciCalls, [
+		['set', 'sk_wan', 'wan', 'auto', '1'],
+		['set', 'sk_wan', 'wan', 'exclude', 'lan3'],
+		['save'],
+		['commit', 'sk_wan']
+	]);
+	wpFix.uciCalls.length = 0;
+	await wpApi.savePolicy(false, '');
+	assert.deepEqual(wpFix.uciCalls, [
+		['set', 'sk_wan', 'wan', 'auto', '0'],
+		['unset', 'sk_wan', 'wan', 'exclude'],
+		['save'],
+		['commit', 'sk_wan']
+	]);
 
 	console.log(`PASS: ${renders} view renders, menu routes, refresh, protocol discovery, cpufreq control, read-only and credential redaction`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

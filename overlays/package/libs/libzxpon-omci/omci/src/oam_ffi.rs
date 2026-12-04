@@ -85,11 +85,22 @@ impl OamAgent {
 
         match pdu.code {
             CODE_INFORMATION => {
-                let payload = self
+                let outcome = self
                     .ieee
-                    .handle_information(pdu.payload, self.source_mac, &self.config, &mut self.ctc)
+                    .handle_information(
+                        pdu.flags,
+                        pdu.payload,
+                        self.source_mac,
+                        &self.config,
+                        &mut self.ctc,
+                    )
                     .map_err(|_| -74)?;
-                let frame = build_oampdu(self.source_mac, FLAGS_STABLE, CODE_INFORMATION, &payload);
+                let frame = build_oampdu(
+                    self.source_mac,
+                    outcome.tx_flags,
+                    CODE_INFORMATION,
+                    &outcome.payload,
+                );
                 self.tx_frames += 1;
                 Ok(Some(frame))
             }
@@ -127,19 +138,7 @@ impl OamAgent {
         if !self.enabled {
             return None;
         }
-        // Periodic 1 Hz IEEE 802.3ah Local Information TLV + End TLV keepalive.
-        let mut payload = Vec::with_capacity(17);
-        payload.push(0x01); // INFO_LOCAL
-        payload.push(16);
-        payload.push(0x01); // OAM version 1
-        payload.extend_from_slice(&1u16.to_be_bytes());
-        payload.push(0x00); // state
-        payload.push(0x08); // passive + Link Event support
-        payload.extend_from_slice(&1500u16.to_be_bytes());
-        payload.extend_from_slice(&self.source_mac[..3]);
-        payload.extend_from_slice(&[0; 4]);
-        payload.push(0x00); // INFO_END
-
+        let payload = self.ieee.build_keepalive(self.source_mac)?;
         let frame = build_oampdu(self.source_mac, FLAGS_STABLE, CODE_INFORMATION, &payload);
         self.tx_frames += 1;
         Some(frame)
@@ -392,10 +391,19 @@ mod tests {
             zxpon_oam_status(agent, &mut st);
             assert_eq!(st.ctc_get_rx, 1);
 
-            // 6. Periodic tick generates valid 60B Information OAMPDU
+            // 6. Periodic tick generates valid 60B Information OAMPDU with Local + Remote TLVs
             let tn = zxpon_oam_tick(agent, tx.as_mut_ptr(), tx.len());
             assert_eq!(tn, 60);
-            assert_eq!(OamPdu::parse(&tx[..tn as usize]).unwrap().code, CODE_INFORMATION);
+            let tick_pdu = OamPdu::parse(&tx[..tn as usize]).unwrap();
+            assert_eq!(tick_pdu.flags, FLAGS_STABLE);
+            assert_eq!(tick_pdu.code, CODE_INFORMATION);
+            assert_eq!(tick_pdu.payload[0], 0x01); // INFO_LOCAL
+            assert_eq!(tick_pdu.payload[1], 16);
+            assert_eq!(tick_pdu.payload[5], 0x00); // STATE_FWD
+            assert_eq!(tick_pdu.payload[16], 0x02); // INFO_REMOTE
+            assert_eq!(tick_pdu.payload[17], 16);
+            assert_eq!(&tick_pdu.payload[17..32], &local_info_tlv(olt_mac)[1..16]);
+            assert_eq!(tick_pdu.payload[32], 0x00); // INFO_END
 
             // 7. Reset clears state
             zxpon_oam_reset(agent);
@@ -403,6 +411,94 @@ mod tests {
             assert_eq!(st.discovery_state, 0);
             assert_eq!(st.auth_state, 0);
             assert_eq!(st.rx_frames, 0);
+            assert_eq!(zxpon_oam_tick(agent, tx.as_mut_ptr(), tx.len()), 0);
+
+            zxpon_oam_free(agent);
+        }
+    }
+
+    #[test]
+    fn ieee_discovery_evaluating_handshake_restart_and_ctc_oui_filter() {
+        use crate::oam::{FLAGS_LOCAL_EVAL, FLAGS_LOCAL_STABLE, FLAGS_REMOTE_EVAL};
+
+        let id = sample_identity(2, 0x30);
+        unsafe {
+            let agent = zxpon_oam_new(&id);
+            let olt_mac = [0x00, 0x22, 0x33, 0x44, 0x55, 0x66];
+            let mut tx = [0u8; 1518];
+
+            // Before discovery completes, passive ONU must not transmit keepalive
+            assert_eq!(zxpon_oam_tick(agent, tx.as_mut_ptr(), tx.len()), 0);
+
+            // Step 1: OLT ACTIVE_SEND_LOCAL (0x0008) -> ONU replies 0x0028, State=0x06, rev=2
+            let mut eval_payload = local_info_tlv(olt_mac);
+            eval_payload.push(0x00);
+            let f1 = build_oampdu(olt_mac, FLAGS_LOCAL_EVAL, CODE_INFORMATION, &eval_payload);
+            let n1 = zxpon_oam_dispatch(agent, f1.as_ptr(), f1.len(), tx.as_mut_ptr(), tx.len());
+            assert_eq!(n1, 60);
+            let p1 = OamPdu::parse(&tx[..n1 as usize]).unwrap();
+            assert_eq!(p1.flags, FLAGS_LOCAL_EVAL | FLAGS_REMOTE_EVAL); // 0x0028
+            assert_eq!(u16::from_be_bytes([p1.payload[3], p1.payload[4]]), 2);
+            assert_eq!(p1.payload[5], 0x06);
+            assert_eq!(p1.payload[16], 0x02); // Remote Info TLV echoed
+            assert_eq!(zxpon_oam_tick(agent, tx.as_mut_ptr(), tx.len()), 0);
+
+            // Step 2: OLT SEND_LOCAL_REMOTE (0x0028) -> ONU promotes to 0x0030, State=0x00, rev=3
+            let f2 = build_oampdu(
+                olt_mac,
+                FLAGS_LOCAL_EVAL | FLAGS_REMOTE_EVAL,
+                CODE_INFORMATION,
+                &eval_payload,
+            );
+            let n2 = zxpon_oam_dispatch(agent, f2.as_ptr(), f2.len(), tx.as_mut_ptr(), tx.len());
+            assert_eq!(n2, 60);
+            let p2 = OamPdu::parse(&tx[..n2 as usize]).unwrap();
+            assert_eq!(p2.flags, FLAGS_LOCAL_STABLE | FLAGS_REMOTE_EVAL); // 0x0030
+            assert_eq!(u16::from_be_bytes([p2.payload[3], p2.payload[4]]), 3);
+            assert_eq!(p2.payload[5], 0x00);
+            assert_eq!(zxpon_oam_tick(agent, tx.as_mut_ptr(), tx.len()), 0);
+
+            // Step 3: OLT stable (0x0030) with non-CTC OUI TLV + 7B CTC ver=0 probe
+            let mut probe_payload = local_info_tlv(olt_mac);
+            probe_payload.extend_from_slice(&[0xfe, 5, 0xaa, 0xbb, 0xcc]); // non-CTC vendor TLV ignored
+            probe_payload.extend_from_slice(&[0xfe, 7, 0x11, 0x11, 0x11, 0x01, 0x00, 0x00]); // 7B ver=0 probe
+            let f3 = build_oampdu(
+                olt_mac,
+                FLAGS_LOCAL_STABLE | FLAGS_REMOTE_EVAL,
+                CODE_INFORMATION,
+                &probe_payload,
+            );
+            let n3 = zxpon_oam_dispatch(agent, f3.as_ptr(), f3.len(), tx.as_mut_ptr(), tx.len());
+            assert!(n3 >= 60);
+            let p3 = OamPdu::parse(&tx[..n3 as usize]).unwrap();
+            assert_eq!(p3.flags, FLAGS_STABLE);
+            let rev3 = u16::from_be_bytes([p3.payload[3], p3.payload[4]]);
+            assert_eq!(rev3, 4);
+            let mut st = std::mem::zeroed::<OamStatus>();
+            zxpon_oam_status(agent, &mut st);
+            assert_eq!(st.discovery_state, 1); // Offered
+
+            // Step 4: Steady-state keepalive reply does not bump revision
+            let f4 = build_oampdu(olt_mac, FLAGS_STABLE, CODE_INFORMATION, &eval_payload);
+            let n4 = zxpon_oam_dispatch(agent, f4.as_ptr(), f4.len(), tx.as_mut_ptr(), tx.len());
+            assert_eq!(n4, 60);
+            let p4 = OamPdu::parse(&tx[..n4 as usize]).unwrap();
+            assert_eq!(p4.flags, FLAGS_STABLE);
+            assert_eq!(u16::from_be_bytes([p4.payload[3], p4.payload[4]]), rev3);
+            assert_eq!(zxpon_oam_tick(agent, tx.as_mut_ptr(), tx.len()), 60);
+
+            // Step 5: OLT restarts discovery (0x0008) -> resets CTC state and bumps revision
+            let n5 = zxpon_oam_dispatch(agent, f1.as_ptr(), f1.len(), tx.as_mut_ptr(), tx.len());
+            assert_eq!(n5, 60);
+            let p5 = OamPdu::parse(&tx[..n5 as usize]).unwrap();
+            assert_eq!(p5.flags, FLAGS_LOCAL_EVAL | FLAGS_REMOTE_EVAL);
+            assert_eq!(p5.payload[5], 0x06);
+            assert_eq!(u16::from_be_bytes([p5.payload[3], p5.payload[4]]), rev3 + 1);
+            zxpon_oam_status(agent, &mut st);
+            assert_eq!(st.discovery_state, 0);
+            assert_eq!(st.ctc_version, 0);
+            assert_eq!(st.auth_state, 0);
+            assert_eq!(zxpon_oam_tick(agent, tx.as_mut_ptr(), tx.len()), 0);
 
             zxpon_oam_free(agent);
         }

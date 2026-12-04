@@ -28,7 +28,7 @@
 
 ## 项目与支持状态
 
-适配目标为 ZX279133、双核 Cortex-A53、512 MiB 内存、256 MiB SPI-NAND 的 SK-D840N。不要仅凭 SoC 相同，就刷入 SR1010 或其他 ONU。本项目也不能保证同名设备的所有硬件、运营商固件和 U-Boot 版本都兼容。
+适配目标为 ZX279133、双核 Cortex-A53、512 MiB 内存、256 MiB SPI-NAND 的纯有线 SK-D840N（无板载 Wi-Fi/PCIe）。除已实机验收的 `Unim UM19A1HISW`（`0xb0 0x24`）外，内核同时包含主线 `GigaDevice GD5F2GM7UExxG`、`Winbond W25N02KV` 与 `440-sk-mtd-spinand-extra-ids.patch` 扩展的多批次国产二供 SPI-NAND ID（Dosilicon / Foresee / HeYangTek / ESMT / FMSH / XTX）。不要仅凭 SoC 相同，就刷入 SR1010 或其他 ONU。本项目也不能保证同名设备的所有硬件、运营商固件和 U-Boot 版本都兼容。
 
 当前发布线基于 ImmortalWrt 25.12.1，固定基底提交 `31e2ac4`；内核是 vanilla linux-7.3.4，叠加 `kernel-patches/7.3/` 里的 ZX279133 驱动补丁系列。版本与补丁校验和见 [7.3 版本配置](configs/sk-d840n-73.json)，每次发布的具体来源见 `kernel-provenance-73.json`。
 
@@ -282,6 +282,9 @@ sysupgrade -n /tmp/immortalwrt-sk-d840n-sysupgrade.bin
 ### 原厂系统或未知引导程序
 
 不要直接照搬上面的 sysupgrade 步骤。本仓库不提供覆盖所有原厂版本的免拆初刷保证。先核对板型、U-Boot、NAND/ECC、分区与设备专属数据，并准备完整备份及已验证的救援手段。
+
+- **串口焊盘速查**：主板实测串口控制台为 4 针焊盘 `JM01`（`3.3V` TTL、`115200 8N1`、无流控，**严禁连接 VCC**）；右侧 `JM02` 含 `FS0` 启动模式脚，不是控制台（见 [docs/93](docs/93-the-photos-and-what-they-say-20261028.md)）。
+- **布局不互通警示**：本仓库面向社区 `U-Boot 2021.01-svn308776` 与 `native241` 分区表（`kernel 8M@0x200000`、`dtb 1M@0xa00000`、`root 241M@0xf00000` JFFS2），与上游 ZWRT 面向原厂 `zxboot` 的 `kernel1` FIT + `ubi-concat` 布局**分区偏移与镜像格式完全不互通，严禁混刷或照搬对方 TTL 刷机命令**。
 
 [早期初刷记录](docs/05-openwrt-flash-procedure.md) 和 [刷写操作记录](docs/06-flash-howto.md) 是特定设备、旧镜像和当时布局的历史资料，包含破坏性操作，不能当作当前固件的通用教程。U-Boot/FIT 的检查边界见 [兼容性说明](docs/UBOOT-COMPAT.md)。
 

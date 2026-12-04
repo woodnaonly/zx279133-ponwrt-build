@@ -211,6 +211,12 @@
       "what": "Register devm_add_action_or_reset() cancellation for tx_reclaim_work and rx_refill_work in zx279133-main.c probe teardown (ported from fxfall/ZWRT 330-net-zx279133-npu-datapath).",
       "sha256": "c2aedec00a5d55cb942da59c85b4fef5f374179fec9fe8efd67fa977e89e715c",
       "bytes": 1374
+    },
+    {
+      "file": "440-sk-mtd-spinand-extra-ids.patch",
+      "what": "Add 16 extra multi-batch SPI-NAND flash IDs (Dosilicon DS35Q2GA/2GB/2GBS, Foresee, HeYangTek, ESMT F50L2G41LB, FMSH FM25S02A, XTX XT26G01C/02C/04C) from fxfall/ZWRT 190-mtd-sr1010-spinand.patch without altering upstream 7.3/190 or board-verified unim.c.",
+      "sha256": "56ba6f1d2afa20b31991c459ab9f949e0915ca0a66242d1a195eb30ff731cc12",
+      "bytes": 12737
     }
   ]
 }

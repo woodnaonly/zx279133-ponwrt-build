@@ -22,6 +22,29 @@ grep -q 'zx279133-sk-d840n.dtb' "$KERNEL_TREE/arch/arm64/boot/dts/zte/Makefile" 
 	echo "board dts is not in arch/arm64/boot/dts/zte/Makefile" >&2; exit 1; }
 
 cd "$IW_DIR"
+# Defensive Linux >=6.18/7.3 kmod packaging fix (ported from fxfall/ZWRT 3e025076):
+# crypto-crc32 uses crc32-cryptoapi.ko on >=6.18 and libcrc32c.ko was removed on >=6.18.
+skd840n_fix_linux73_crc32_kmods() {
+	crypto_mk="$1/package/kernel/linux/modules/crypto.mk"
+	lib_mk="$1/package/kernel/linux/modules/lib.mk"
+	if [ -f "$crypto_mk" ]; then
+		sed -i \
+			-e 's|^  FILES:=\$(LINUX_DIR)/crypto/crc32_generic\.ko$|  FILES:=$(LINUX_DIR)/crypto/$(if $(call kernel_patchver_ge,6.18),crc32-cryptoapi,crc32_generic).ko|' \
+			-e 's|^  AUTOLOAD:=\$(call AutoLoad,04,crc32_generic,1)$|  AUTOLOAD:=$(call AutoLoad,04,$(if $(call kernel_patchver_ge,6.18),crc32-cryptoapi,crc32_generic),1)|' \
+			"$crypto_mk"
+	fi
+	if [ -f "$lib_mk" ]; then
+		awk '
+			/^define KernelPackage\/lib-crc32c$/ { in_blk = 1 }
+			in_blk && $0 == "  KCONFIG:=CONFIG_LIBCRC32C" { $0 = "  KCONFIG:=CONFIG_LIBCRC32C@lt6.18" }
+			in_blk && $0 == "  FILES:=$(LINUX_DIR)/lib/libcrc32c.ko" { $0 = "  FILES:=$(if $(call kernel_patchver_ge,6.18),,$(LINUX_DIR)/lib/libcrc32c.ko)" }
+			in_blk && $0 == "  AUTOLOAD:=$(call AutoProbe,libcrc32c)" { $0 = "  AUTOLOAD:=$(if $(call kernel_patchver_ge,6.18),,$(call AutoProbe,libcrc32c))" }
+			in_blk && /^endef$/ { in_blk = 0 }
+			{ print }
+		' "$lib_mk" >"$lib_mk.tmp" && mv "$lib_mk.tmp" "$lib_mk"
+	fi
+}
+skd840n_fix_linux73_crc32_kmods .
 # Native sysupgrade and standalone images must use the same compressor.
 cp "$SCRIPT_DIR/../tools/mkgzip.py" scripts/skd840n-mkgzip.py
 [ -f configs/zte_zx279133_sr1010_initramfs.config ] || { echo "no sr1010 base config" >&2; exit 1; }

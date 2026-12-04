@@ -297,6 +297,10 @@ return view.extend({
 			E('p', {class: 'cbi-map-descr skd-page-descr'}, '把面板上的任意一个网口变成第二个 WAN 口。光口恒是第一个 WAN，不在这里改。'),
 			banner, live, map
 		]);
-	}
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
 });
 

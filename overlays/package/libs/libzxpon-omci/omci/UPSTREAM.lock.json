@@ -57,25 +57,25 @@
       "path": "src/oam/ctc.rs",
       "upstream_path": "airoha-pon-daemons/src/src/oam/ctc.rs",
       "upstream_blob": "58cf5d07a0ee92c1dc8a063a5516080f4aa4bb45",
-      "local_blob": "3a14d87d364809cbfaee44615fd2e48700f78e54",
-      "local_sha256": "0f4f51024fd7a65654dbb494cd9fd69ce5d40f37ff98cdbd83799adeb594a49c",
-      "local_changes": "修复 CTC Extended Variable ONU-SN (c7/0001)：改调 config.ctc_onu_sn() 按协商版本返回 CTC 2.x 38B 或 CTC 3.0 54B（含 16B Extended_Model），替代原 8B GPON SN（ZWRT d696ec3）"
+      "local_blob": "71d058ade623e62a51504f6b3cd17a58461a345a",
+      "local_sha256": "4453a17a5b18b1d8c14b74fd6c5055b971da7e15feb5cd1d6d232d6503320cc3",
+      "local_changes": "修复 CTC Extended Variable ONU-SN (c7/0001) 返回 38B/54B（ZWRT d696ec3）；新增 reset() 供发现重启复位，静默忽略非 CTC OUI 的 0xfe Info TLV 并兼容 7B ext_ver=0 探测帧（ZWRT #47）"
     },
     {
       "path": "src/oam/frame.rs",
       "upstream_path": "airoha-pon-daemons/src/src/oam/frame.rs",
       "upstream_blob": "307324fd25e056822ad8754557d295d9fa399f70",
-      "local_blob": "307324fd25e056822ad8754557d295d9fa399f70",
-      "local_sha256": "5c182ec029a72276c09a54fc4c7f03231770cceb96c2ea9599873ef3f22a14d2",
-      "local_changes": "与上游逐字节相同（未做任何本地改动）：802.3ah OAMPDU 的编解码"
+      "local_blob": "3245f6b984c9439116514132cbbc54edfbe0c7fc",
+      "local_sha256": "8051a51ff13f559f640d623b5c104ae6ae1c220901219214ef8f3de0defbbe38",
+      "local_changes": "OamPdu 新增 flags 字段保留解析出的 rx_flags，并导出 IEEE 802.3ah Discovery Flags 常量（FLAGS_LOCAL_EVAL/LOCAL_STABLE/REMOTE_EVAL/REMOTE_STABLE）（ZWRT #40/#47）"
     },
     {
       "path": "src/oam/ieee.rs",
       "upstream_path": "airoha-pon-daemons/src/src/oam/ieee.rs",
       "upstream_blob": "1f5625284db7357f3d767b69851c092a5cd33d07",
-      "local_blob": "1f5625284db7357f3d767b69851c092a5cd33d07",
-      "local_sha256": "8a8c81b14f981b5e602379a1dfb1ba89afb517a2b0f8f2bc37f1e5f2e3f8aa03",
-      "local_changes": "与上游逐字节相同（未做任何本地改动）：IEEE 802.3ah 的 Information TLV 会话"
+      "local_blob": "d431c384df8c4679e1c67d1631c990f8da440402",
+      "local_sha256": "ee2cad7d0bdd60a278b8c77939f031db9d9219056da6297fb33a7aa27026f57e",
+      "local_changes": "补齐 IEEE 802.3ah Discovery 握手状态机（0x0008->0x0028->0x0030->0x0050、State 0x06/0x00、revision 演进与 OLT 重启发现联动复位 CTC），新增带缓存 Remote Info TLV 的 build_keepalive()（ZWRT #40/#47）"
     }
   ],
   "local_sources": [
@@ -99,15 +99,15 @@
     },
     {
       "path": "src/oam/mod.rs",
-      "local_blob": "e70c52d4b65b36043af8eed64b683a75f1f9cbe2",
-      "local_sha256": "8d165ba736c13dd2b5bb598e628f2e00232082c9c783a7d997444d8c7dd38e11",
-      "local_changes": "我们自己的模块入口：只挂上会话本身，不带上游 daemon 的 raw socket 运行时；由 oam_ffi 暴露 C ABI"
+      "local_blob": "6dc8840939fb520955a56163fbe657b29042bf1b",
+      "local_sha256": "0e34bd2917089aa241af159adaad7256f53aad5686b5ec2b9443c34903d81ad8",
+      "local_changes": "我们自己的模块入口：只挂上会话本身，不带上游 daemon 的 raw socket 运行时；导出新增 Discovery Flags 常量并由 oam_ffi 暴露 C ABI"
     },
     {
       "path": "src/oam_ffi.rs",
-      "local_blob": "46a1773586bb8073bbde3dda386f4465bdc3b88b",
-      "local_sha256": "e0bd390386efaacdfb758b37d48f8000d4e431ae78457a74b5b4b13507930f0f",
-      "local_changes": "我们自己的 IEEE 802.3ah 与 CTC 2.1/3.0 OAM C ABI 桥接层（zxpon_oam_new/free/reset/dispatch/tick/status）与全流程单元测试（含 CTC 3.0 54B ONU-SN 响应校验）"
+      "local_blob": "67b70e3a31b5740d3af7e26df4eba4f1b2afa091",
+      "local_sha256": "0c1d68c5683a51d1f9bda4e5f24919b48b8ccde5f52d41331ba62679209d5cc3",
+      "local_changes": "我们自己的 IEEE 802.3ah 与 CTC 2.1/3.0 OAM C ABI 桥接层：透传 rx_flags/tx_flags、稳态门控并携带 Remote Info TLV 的 tick() 保活，以及全流程与握手重启单元测试"
     }
   ],
   "not_taken": [

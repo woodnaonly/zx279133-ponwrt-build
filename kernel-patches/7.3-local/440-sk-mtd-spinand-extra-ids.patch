@@ -1,0 +1,404 @@
+From: SK-D840N <sk-d840n@local>
+Subject: [PATCH] mtd: spinand: add extra multi-batch SPI-NAND IDs (Dosilicon/Foresee/HeYangTek/ESMT/FMSH/XTX)
+
+Port the 16 additional SPI-NAND flash ID entries from fxfall/ZWRT
+(190-mtd-sr1010-spinand.patch) for multi-batch ONU hardware compatibility:
+- Dosilicon: DS35Q2GA (0x72), DS35Q2GB (0xf2), DS35Q2GBS (0xb2)
+- Foresee: FS35ND02G-S2F1 (0xa2), FS35ND02G-S3Y2 (0xeb), F35SQB004G (0x53)
+- HeYangTek: HYF1GQ4UTDCAE (0x15), HYF2GQ4UDACAE (0x22), HYF2GQ4UAACAE (0x52),
+  HYF4GQ4UAACBE (0xd4), HYF8GQ4UACCAE (0x58)
+- ESMT: F50L2G41LB (0x0a)
+- FMSH: FM25S02A (0xe5)
+- XTX: XT26G01C (0x11), XT26G02C (0x12), XT26G04C (0x13)
+
+Keeps kernel-patches/7.3/190-mtd-sr1010-spinand.patch byte-exact with
+upstream cnjn/immortalwrt and leaves SK-D840N board-verified unim.c
+(planes_per_lun=1 and JFFS2-verified ooblayout) untouched.
+
+---
+--- a/drivers/mtd/nand/spi/dosilicon.c
++++ b/drivers/mtd/nand/spi/dosilicon.c
+@@ -58,6 +58,53 @@
+ 	.free = ds35xx_ooblayout_free,
+ };
+ 
++static int ds35q2gb_ooblayout_ecc(struct mtd_info *mtd, int section,
++				  struct mtd_oob_region *region)
++{
++	if (section)
++		return -ERANGE;
++
++	region->offset = 64;
++	region->length = 64;
++
++	return 0;
++}
++
++static int ds35q2gb_ooblayout_free(struct mtd_info *mtd, int section,
++				   struct mtd_oob_region *region)
++{
++	if (section)
++		return -ERANGE;
++
++	region->offset = 2;
++	region->length = 62;
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops ds35q2gb_ooblayout = {
++	.ecc = ds35q2gb_ooblayout_ecc,
++	.free = ds35q2gb_ooblayout_free,
++};
++
++static int ds35q2gbs_ecc_get_status(struct spinand_device *spinand, u8 status)
++{
++	switch (status & 0x70) {
++	case 0x00:
++		return 0;
++	case 0x10:
++		return 3;
++	case 0x20:
++		return -EBADMSG;
++	case 0x30:
++		return 6;
++	case 0x50:
++		return 8;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static const struct spinand_info dosilicon_spinand_table[] = {
+ 	SPINAND_INFO("DS35Q1GA",
+ 		SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x71),
+@@ -77,6 +124,33 @@
+ 					 &update_cache_variants),
+ 		SPINAND_HAS_QE_BIT,
+ 		SPINAND_ECCINFO(&ds35xx_ooblayout, NULL)),
++	SPINAND_INFO("DS35Q2GA",
++		SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x72),
++		NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 2, 1, 1),
++		NAND_ECCREQ(4, 512),
++		SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					 &write_cache_variants,
++					 &update_cache_variants),
++		SPINAND_HAS_QE_BIT,
++		SPINAND_ECCINFO(&ds35xx_ooblayout, NULL)),
++	SPINAND_INFO("DS35Q2GB",
++		SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xf2),
++		NAND_MEMORG(1, 2048, 128, 64, 2048, 40, 1, 1, 1),
++		NAND_ECCREQ(8, 512),
++		SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					 &write_cache_variants,
++					 &update_cache_variants),
++		SPINAND_HAS_QE_BIT,
++		SPINAND_ECCINFO(&ds35q2gb_ooblayout, NULL)),
++	SPINAND_INFO("DS35Q2GBS",
++		SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xb2),
++		NAND_MEMORG(1, 2048, 128, 64, 2048, 40, 1, 1, 1),
++		NAND_ECCREQ(8, 512),
++		SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					 &write_cache_variants,
++					 &update_cache_variants),
++		SPINAND_HAS_QE_BIT,
++		SPINAND_ECCINFO(&ds35q2gb_ooblayout, ds35q2gbs_ecc_get_status)),
+ };
+ 
+ static const struct spinand_manufacturer_ops dosilicon_spinand_manuf_ops = {
+--- a/drivers/mtd/nand/spi/foresee.c
++++ b/drivers/mtd/nand/spi/foresee.c
+@@ -52,6 +52,35 @@
+ static const struct mtd_ooblayout_ops f35sqa002g_ooblayout = {
+ 	.ecc = f35sqa002g_ooblayout_ecc,
+ 	.free = f35sqa002g_ooblayout_free,
++};
++
++static int f35sqb004g_ooblayout_ecc(struct mtd_info *mtd, int section,
++				    struct mtd_oob_region *region)
++{
++	if (section > 7)
++		return -ERANGE;
++
++	region->offset = 16 * section + 8;
++	region->length = 8;
++
++	return 0;
++}
++
++static int f35sqb004g_ooblayout_free(struct mtd_info *mtd, int section,
++				     struct mtd_oob_region *region)
++{
++	if (section > 7)
++		return -ERANGE;
++
++	region->offset = 16 * section + 2;
++	region->length = 6;
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops f35sqb004g_ooblayout = {
++	.ecc = f35sqb004g_ooblayout_ecc,
++	.free = f35sqb004g_ooblayout_free,
+ };
+ 
+ static int f35sqa002g_ecc_get_status(struct spinand_device *spinand, u8 status)
+@@ -125,6 +154,34 @@
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&f35sqa002g_ooblayout,
+ 				     f35sqb002g_ecc_get_status)),
++	SPINAND_INFO("FS35ND02G-S2F1",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xa2),
++		     NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(4, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     0,
++		     SPINAND_ECCINFO(&f35sqa002g_ooblayout, NULL)),
++	SPINAND_INFO("FS35ND02G-S3Y2",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xeb),
++		     NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(4, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&f35sqa002g_ooblayout, NULL)),
++	SPINAND_INFO("F35SQB004G",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x53),
++		     NAND_MEMORG(1, 4096, 256, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(8, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&f35sqb004g_ooblayout,
++				     f35sqb002g_ecc_get_status)),
+ };
+ 
+ static const struct spinand_manufacturer_ops foresee_spinand_manuf_ops = {
+--- a/drivers/mtd/nand/spi/heyangtek.c
++++ b/drivers/mtd/nand/spi/heyangtek.c
+@@ -73,6 +73,69 @@
+ 	.free = hyf1gq4_ooblayout_free,
+ };
+ 
++static int hyf2gq4uaacae_ooblayout_ecc(struct mtd_info *mtd, int section,
++				       struct mtd_oob_region *region)
++{
++	if (section)
++		return -ERANGE;
++
++	region->offset = 128;
++	region->length = 128;
++
++	return 0;
++}
++
++static int hyf2gq4uaacae_ooblayout_free(struct mtd_info *mtd, int section,
++					struct mtd_oob_region *region)
++{
++	if (section)
++		return -ERANGE;
++
++	region->offset = 2;
++	region->length = 126;
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops hyf2gq4uaacae_ooblayout = {
++	.ecc = hyf2gq4uaacae_ooblayout_ecc,
++	.free = hyf2gq4uaacae_ooblayout_free,
++};
++
++static int hyf4gq4uaacbe_ooblayout_ecc(struct mtd_info *mtd, int section,
++				       struct mtd_oob_region *region)
++{
++	if (section < 0 || section >= mtd->oobsize / 32)
++		return -ERANGE;
++
++	region->offset = 32 * section + 8;
++	region->length = 24;
++
++	return 0;
++}
++
++static int hyf4gq4uaacbe_ooblayout_free(struct mtd_info *mtd, int section,
++					struct mtd_oob_region *region)
++{
++	if (section < 0 || section >= mtd->oobsize / 32)
++		return -ERANGE;
++
++	if (section == 0) {
++		region->offset = 2;
++		region->length = 6;
++	} else {
++		region->offset = 32 * section;
++		region->length = 8;
++	}
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops hyf4gq4uaacbe_ooblayout = {
++	.ecc = hyf4gq4uaacbe_ooblayout_ecc,
++	.free = hyf4gq4uaacbe_ooblayout_free,
++};
++
+ static int hyf1gq4_ecc_get_status(struct spinand_device *spinand, u8 status)
+ {
+ 	struct nand_device *nand = spinand_to_nand(spinand);
+@@ -118,6 +181,56 @@
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&hyf1gq4_ooblayout,
+ 				     hyf1gq4_ecc_get_status)),
++	SPINAND_INFO("HYF2GQ4UDACAE",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x22),
++		     NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(4, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&hyf1gq4_ooblayout,
++				     hyf1gq4_ecc_get_status)),
++	SPINAND_INFO("HYF2GQ4UAACAE",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x52),
++		     NAND_MEMORG(1, 2048, 256, 64, 2048, 40, 2, 1, 1),
++		     NAND_ECCREQ(14, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&hyf2gq4uaacae_ooblayout,
++				     hyf1gq4_ecc_get_status)),
++	SPINAND_INFO("HYF1GQ4UTDCAE",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x15),
++		     NAND_MEMORG(1, 2048, 64, 64, 1024, 20, 1, 1, 1),
++		     NAND_ECCREQ(6, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&hyf1gq4_ooblayout,
++				     hyf1gq4_ecc_get_status)),
++	SPINAND_INFO("HYF4GQ4UAACBE",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0xd4),
++		     NAND_MEMORG(1, 4096, 256, 64, 2048, 40, 2, 1, 1),
++		     NAND_ECCREQ(14, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&hyf4gq4uaacbe_ooblayout,
++				     hyf1gq4_ecc_get_status)),
++	SPINAND_INFO("HYF8GQ4UACCAE",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x58),
++		     NAND_MEMORG(1, 2048, 128, 64, 8192, 160, 2, 1, 1),
++		     NAND_ECCREQ(14, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&hyf4gq4uaacbe_ooblayout,
++				     hyf1gq4_ecc_get_status)),
+ };
+ 
+ static const struct spinand_manufacturer_ops heyangtek_spinand_manuf_ops = {
+--- a/drivers/mtd/nand/spi/esmt.c
++++ b/drivers/mtd/nand/spi/esmt.c
+@@ -235,6 +235,15 @@
+ 					      &update_cache_variants),
+ 		     0,
+ 		     SPINAND_ECCINFO(&f50l1g41lb_ooblayout, NULL)),
++	SPINAND_INFO("F50L2G41LB",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x0a),
++		     NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(1, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     0,
++		     SPINAND_ECCINFO(&f50l1g41lb_ooblayout, NULL)),
+ };
+ 
+ static const struct spinand_manufacturer_ops esmt_spinand_manuf_ops = {
+--- a/drivers/mtd/nand/spi/fmsh.c
++++ b/drivers/mtd/nand/spi/fmsh.c
+@@ -235,6 +235,15 @@
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&fm25s01bi3_ooblayout,
+ 				      fm25s01bi3_ecc_get_status)),
++	SPINAND_INFO("FM25S02A",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xe5),
++		     NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 2, 1, 1),
++		     NAND_ECCREQ(1, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&fm25s01a_ooblayout, NULL)),
+ };
+ 
+ static const struct spinand_manufacturer_ops fmsh_spinand_manuf_ops = {
+--- a/drivers/mtd/nand/spi/xtx.c
++++ b/drivers/mtd/nand/spi/xtx.c
+@@ -138,6 +138,18 @@
+ 
+ 	return -EINVAL;
+ }
++static int xt26g0xc_ecc_get_status(struct spinand_device *spinand, u8 status)
++{
++	unsigned int ecc = FIELD_GET(GENMASK(7, 4), status);
++
++	if (ecc == 0x0f)
++		return -EBADMSG;
++	if (ecc <= 8)
++		return ecc;
++
++	return -EINVAL;
++}
++
+ static const struct spinand_info xtx_spinand_table[] = {
+ 	SPINAND_INFO("XT26G01A",
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0xE1),
+@@ -249,6 +261,36 @@
+ 		     0,
+ 		     SPINAND_ECCINFO(&xt26xxxd_ooblayout,
+ 				     xt26xxxd_ecc_get_status)),
++	SPINAND_INFO("XT26G01C",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x11),
++		     NAND_MEMORG(1, 2048, 128, 64, 1024, 20, 1, 1, 1),
++		     NAND_ECCREQ(8, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&xt26xxxd_ooblayout,
++				     xt26g0xc_ecc_get_status)),
++	SPINAND_INFO("XT26G02C",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x12),
++		     NAND_MEMORG(1, 2048, 128, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(8, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&xt26xxxd_ooblayout,
++				     xt26g0xc_ecc_get_status)),
++	SPINAND_INFO("XT26G04C",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x13),
++		     NAND_MEMORG(1, 4096, 256, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(8, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&xt26xxxd_ooblayout,
++				     xt26g0xc_ecc_get_status)),
+ };
+ 
+ static const struct spinand_manufacturer_ops xtx_spinand_manuf_ops = {

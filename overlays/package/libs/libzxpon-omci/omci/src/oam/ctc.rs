@@ -112,12 +112,26 @@ impl CtcSession {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.state = DiscoveryState::PassiveWait;
+        self.selected_version = None;
+        self.authentication = "not-requested";
+        self.authentication_failure = None;
+        self.vlan = None;
+    }
+
     /// CTC discovery uses an organization-specific Information TLV whose length includes its header.
     pub fn handle_information_tlv(
         &mut self,
         tlv: &[u8],
         config: &OamConfig,
     ) -> Result<Option<Vec<u8>>, &'static str> {
+        if tlv.len() >= 5
+            && tlv[0] == INFO_TYPE_ORGANIZATION_SPECIFIC
+            && tlv[2..5] != config.ctc_oui
+        {
+            return Ok(None);
+        }
         if tlv.len() < 7 || tlv[0] != INFO_TYPE_ORGANIZATION_SPECIFIC {
             return Err("CTC information TLV is truncated");
         }
@@ -126,8 +140,8 @@ impl CtcSession {
             return Err("CTC information TLV has an invalid length");
         }
 
-        let has_version_list = length > 7;
-        if has_version_list {
+        let is_offer = length > 7 || tlv[6] == 0x00;
+        if is_offer {
             self.state = DiscoveryState::Offered;
             self.selected_version = None;
             let mut response = Writer::with_capacity(7 + config.ctc_versions.len() * 4);

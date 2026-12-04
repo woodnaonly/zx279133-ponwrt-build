@@ -10,7 +10,11 @@ pub const CODE_VARIABLE_REQUEST: u8 = 0x02;
 pub const CODE_LOOPBACK_CONTROL: u8 = 0x04;
 pub const CODE_ORGANIZATION_SPECIFIC: u8 = 0xfe;
 
-pub const FLAGS_STABLE: u16 = 0x0050;
+pub const FLAGS_LOCAL_EVAL: u16 = 0x0008;
+pub const FLAGS_LOCAL_STABLE: u16 = 0x0010;
+pub const FLAGS_REMOTE_EVAL: u16 = 0x0020;
+pub const FLAGS_REMOTE_STABLE: u16 = 0x0040;
+pub const FLAGS_STABLE: u16 = FLAGS_LOCAL_STABLE | FLAGS_REMOTE_STABLE;
 pub const SLOW_PROTOCOLS_MULTICAST: [u8; 6] = [0x01, 0x80, 0xc2, 0x00, 0x00, 0x02];
 
 const ETHER_TYPE_SLOW_PROTOCOLS: u16 = 0x8809;
@@ -20,6 +24,7 @@ const MIN_ETHERNET_FRAME_LEN: usize = 60;
 
 #[derive(Debug)]
 pub struct OamPdu<'a> {
+    pub flags: u16,
     pub code: u8,
     pub payload: &'a [u8],
 }
@@ -37,10 +42,11 @@ impl<'a> OamPdu<'a> {
         if reader.u8() != Some(OAM_SUBTYPE) {
             return Err("slow-protocol frame is not an OAMPDU");
         }
-        reader.be16().expect("OAM header length was checked");
+        let flags = reader.be16().expect("OAM header length was checked");
         let code = reader.u8().expect("OAM header length was checked");
 
         Ok(Self {
+            flags,
             code,
             payload: reader.rest(),
         })
@@ -75,6 +81,7 @@ mod tests {
         );
         let pdu = OamPdu::parse(&frame).unwrap();
 
+        assert_eq!(pdu.flags, FLAGS_STABLE);
         assert_eq!(pdu.code, CODE_ORGANIZATION_SPECIFIC);
         assert_eq!(&pdu.payload[..payload.len()], payload);
         assert_eq!(frame.len(), MIN_ETHERNET_FRAME_LEN);

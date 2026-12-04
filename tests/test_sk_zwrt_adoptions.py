@@ -437,6 +437,99 @@ def test_new_zwrt_adoptions_round2() -> None:
         assert tok in mgmt, f"missing {tok} in check-sk-d840n-management.sh"
 
 
+def test_new_zwrt_adoptions_round3() -> None:
+    sh = find_sh()
+    manifest = json.loads(
+        (REPO / "kernel-patches/7.3-local/MANIFEST.json").read_text(encoding="utf-8")
+    )
+    by_file = {entry["file"]: entry for entry in manifest["patches"]}
+    p440_name = "440-sk-mtd-spinand-extra-ids.patch"
+    assert p440_name in by_file, f"missing {p440_name} in MANIFEST.json"
+    p440_path = REPO / "kernel-patches/7.3-local" / p440_name
+    raw = p440_path.read_bytes()
+    assert by_file[p440_name]["bytes"] == len(raw)
+    assert by_file[p440_name]["sha256"] == hashlib.sha256(raw).hexdigest()
+
+    p440 = p440_path.read_text(encoding="utf-8")
+    for tok in (
+        "DS35Q2GA",
+        "DS35Q2GB",
+        "DS35Q2GBS",
+        "FS35ND02G",
+        "HYF2GQ4UDACAE",
+        "F50L2G41LB",
+        "FM25S02A",
+        "XT26G02C",
+    ):
+        assert tok in p440, f"missing {tok} in {p440_name}"
+    assert "+++ b/drivers/mtd/nand/spi/unim.c" not in p440, (
+        "440 patch must not touch board-verified unim.c"
+    )
+    assert "+++ b/drivers/mtd/nand/spi/Makefile" not in p440, (
+        "440 patch must not touch drivers/mtd/nand/spi/Makefile"
+    )
+
+    # Guard board-verified unim.c against ZWRT planes_per_lun=2 regression
+    unim = (REPO / "kernel-overlays-73/drivers/mtd/nand/spi/unim.c").read_text(encoding="utf-8")
+    assert "NAND_MEMORG(1, 2048, 128, 64, 2048, 40, 1, 1, 1)" in unim
+
+    # Verify idempotent Linux 7.3 crypto.mk/lib.mk crc32/libcrc32c kmod fix in configure-sk-d840n.sh
+    cfg = (REPO / "scripts/configure-sk-d840n.sh").read_text(encoding="utf-8")
+    assert "skd840n_fix_linux73_crc32_kmods()" in cfg
+    fn_start = cfg.index("skd840n_fix_linux73_crc32_kmods() {")
+    fn_end = cfg.index("\n}\n", fn_start) + 3
+    fn_body = cfg[fn_start:fn_end]
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        mods = tdp / "package/kernel/linux/modules"
+        mods.mkdir(parents=True)
+        crypto_mk = mods / "crypto.mk"
+        lib_mk = mods / "lib.mk"
+        crypto_mk.write_text(
+            "define KernelPackage/crypto-crc32\n"
+            "  FILES:=$(LINUX_DIR)/crypto/crc32_generic.ko\n"
+            "  AUTOLOAD:=$(call AutoLoad,04,crc32_generic,1)\n"
+            "endef\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        lib_mk.write_text(
+            "define KernelPackage/lib-crc32c\n"
+            "  SUBMENU:=$(LIB_MENU)\n"
+            "  KCONFIG:=CONFIG_LIBCRC32C\n"
+            "  FILES:=$(LINUX_DIR)/lib/libcrc32c.ko\n"
+            "  AUTOLOAD:=$(call AutoProbe,libcrc32c)\n"
+            "endef\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        runner = tdp / "run.sh"
+        runner.write_text(
+            "#!/bin/sh\nset -eu\n"
+            + fn_body
+            + f'skd840n_fix_linux73_crc32_kmods "{tdp.as_posix()}"\n'
+            + f'skd840n_fix_linux73_crc32_kmods "{tdp.as_posix()}"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        env = os.environ.copy()
+        env["PATH"] = str(Path(sh).parent) + os.pathsep + env.get("PATH", "")
+        r = subprocess.run([sh, str(runner)], capture_output=True, text=True, env=env)
+        assert r.returncode == 0, f"crc32 kmod fixer failed: {r.stderr}"
+        c_out = crypto_mk.read_text(encoding="utf-8")
+        l_out = lib_mk.read_text(encoding="utf-8")
+        assert "$(if $(call kernel_patchver_ge,6.18),crc32-cryptoapi,crc32_generic).ko" in c_out
+        assert "AutoLoad,04,$(if $(call kernel_patchver_ge,6.18),crc32-cryptoapi,crc32_generic),1" in c_out
+        assert "KCONFIG:=CONFIG_LIBCRC32C@lt6.18" in l_out
+        assert "FILES:=$(if $(call kernel_patchver_ge,6.18),,$(LINUX_DIR)/lib/libcrc32c.ko)" in l_out
+        assert "AUTOLOAD:=$(if $(call kernel_patchver_ge,6.18),,$(call AutoProbe,libcrc32c))" in l_out
+
+    for doc in ("README.md", "README.en.md"):
+        text = (REPO / doc).read_text(encoding="utf-8")
+        assert "JM01" in text and "native241" in text and "zxboot" in text
+
+
 def main() -> int:
     tests = (
         test_local_manifest_and_patches,
@@ -447,6 +540,7 @@ def main() -> int:
         test_ppp6_up_static_dhcpv6_guard,
         test_network_init_and_package_patches,
         test_new_zwrt_adoptions_round2,
+        test_new_zwrt_adoptions_round3,
     )
     for fn in tests:
         fn()
