@@ -1035,6 +1035,7 @@ jobs:
             --file drivers/pinctrl/pinctrl-zx279133.c \
             --file drivers/soc/zte/zx279133-rootfs.c \
             --file drivers/watchdog/zx279133_wdt.c \
+            --file net/core/flow_offload.c \
             --file net/netfilter/nf_conntrack_core.c \
             --file net/netfilter/nf_flow_table_core.c \
             --file net/netfilter/nf_flow_table_offload.c \

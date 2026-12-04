@@ -530,6 +530,74 @@ def test_new_zwrt_adoptions_round3() -> None:
         assert "JM01" in text and "native241" in text and "zxboot" in text
 
 
+def test_new_zwrt_adoptions_round4() -> None:
+    sh = find_sh()
+    manifest = json.loads(
+        (REPO / "kernel-patches/7.3-local/MANIFEST.json").read_text(encoding="utf-8")
+    )
+    by_file = {entry["file"]: entry for entry in manifest["patches"]}
+    for name in (
+        "340-sk-zx279133-bosa-optical.patch",
+        "450-sk-flow-indr-cleanup.patch",
+    ):
+        assert name in by_file, f"missing {name} in MANIFEST.json"
+        path = REPO / "kernel-patches/7.3-local" / name
+        raw = path.read_bytes()
+        assert b"\r\n" not in raw, f"{name} must use LF line endings"
+        assert by_file[name]["bytes"] == len(raw), f"bytes mismatch for {name}"
+        assert by_file[name]["sha256"] == hashlib.sha256(raw).hexdigest(), (
+            f"sha256 mismatch for {name}"
+        )
+
+    p450 = (REPO / "kernel-patches/7.3-local/450-sk-flow-indr-cleanup.patch").read_text(
+        encoding="utf-8"
+    )
+    for tok in (
+        "net/core/flow_offload.c",
+        "cur->data == data && cur->dev == dev",
+        "indir_dev_remove(void *data, struct net_device *dev)",
+        "if (added && bo && list_empty(&bo->cb_list) && type == TC_SETUP_FT)",
+        "indir_dev_remove(data, dev);",
+    ):
+        assert tok in p450, f"missing {tok} in 450-sk-flow-indr-cleanup.patch"
+
+    wf = (REPO / ".github/workflows/build-sk-d840n-73.yml").read_text(encoding="utf-8")
+    assert "--file net/core/flow_offload.c" in wf
+
+    p340 = (REPO / "kernel-patches/7.3-local/340-sk-zx279133-bosa-optical.patch").read_text(
+        encoding="utf-8"
+    )
+    for tok in (
+        "#include <linux/delay.h>",
+        "BOSA_A2_PW_START",
+        "BOSA_GN95_DEFAULT_PAGE",
+        "BOSA_PW_DELAY_MIN_US",
+        "BOSA_PAGE_DELAY_MIN_US",
+        "zx_bosa_unlock_ff",
+        "zx_bosa_select_page",
+        "usleep_range(BOSA_PAGE_DELAY_MIN_US, BOSA_PAGE_DELAY_MAX_US)",
+    ):
+        assert tok in p340, f"missing {tok} in 340-sk-zx279133-bosa-optical.patch"
+
+    base = REPO / "overlays/target/linux/zte/zx279133/base-files"
+    for rel in (
+        "usr/libexec/zx279133-wan-ports",
+        "etc/hotplug.d/iface/15-zx279133-wan-ports",
+        "usr/libexec/sk-wan-adapt",
+    ):
+        script = base / rel
+        raw = script.read_bytes()
+        assert b"\r\n" not in raw, f"{rel} must use LF line endings"
+        res = subprocess.run([sh, "-n", str(script)], capture_output=True, text=True)
+        assert res.returncode == 0, f"sh -n failed for {rel}: {res.stderr}"
+
+    hp = (base / "etc/hotplug.d/iface/15-zx279133-wan-ports").read_text(encoding="utf-8")
+    assert "/usr/libexec/zx279133-wan-ports || true" in hp
+
+    adapt = (base / "usr/libexec/sk-wan-adapt").read_text(encoding="utf-8")
+    assert "network.wan2.disabled" in adapt
+
+
 def main() -> int:
     tests = (
         test_local_manifest_and_patches,
@@ -541,6 +609,7 @@ def main() -> int:
         test_network_init_and_package_patches,
         test_new_zwrt_adoptions_round2,
         test_new_zwrt_adoptions_round3,
+        test_new_zwrt_adoptions_round4,
     )
     for fn in tests:
         fn()

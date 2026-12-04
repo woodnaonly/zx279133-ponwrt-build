@@ -154,9 +154,9 @@
     },
     {
       "file": "340-sk-zx279133-bosa-optical.patch",
-      "sha256": "09c18b8346600614b3cae1f5ab406e04a6f06b15aea11454d4208c79e2302727",
-      "bytes": 29811,
-      "what": "Add LSP1 I2C0 clock/reset (0x14f0000c), pinctrl i2c0 mux (p0-6/p0-7), the ZX279133/ZX296718 I2C controller driver (0x14f03000), the GN28L95/96/SFF-8472 optical BOSA frontend driver (eye-safe default TX disable, live DDM hwmon telemetry and exported capability/diag API), and the disabled i2c0 node in zx279133.dtsi; add adaptive multi-BOSA I2C 0x51 probe (0xa0=GN28L95, 0xa1=GN28L96, GN28L97, UX3360, UX3361) with safe page restore (ZWRT 616bc39)."
+      "sha256": "a42f0cab5bb20d9c4f61c8eb66d076f10ea766238b48b87da5ab8ed4e6c7c107",
+      "bytes": 31065,
+      "what": "Add LSP1 I2C0 clock/reset (0x14f0000c), pinctrl i2c0 mux (p0-6/p0-7), the ZX279133/ZX296718 I2C controller driver (0x14f03000), the GN28L95/96/SFF-8472 optical BOSA frontend driver (eye-safe default TX disable, live DDM hwmon telemetry and exported capability/diag API), and the disabled i2c0 node in zx279133.dtsi; add adaptive multi-BOSA I2C 0x51 probe (0xa0=GN28L95, 0xa1=GN28L96, GN28L97, UX3360, UX3361) with safe page restore (ZWRT 616bc39); harden multi-BOSA probe with 0x7b..0x7e=0xff unlock, 5ms page-settle delays, GN28L95 0x02 / orig_page restore (ZWRT #51)."
     },
     {
       "file": "350-sk-npu-acl164-hardening.patch",
@@ -217,6 +217,12 @@
       "what": "Add 16 extra multi-batch SPI-NAND flash IDs (Dosilicon DS35Q2GA/2GB/2GBS, Foresee, HeYangTek, ESMT F50L2G41LB, FMSH FM25S02A, XTX XT26G01C/02C/04C) from fxfall/ZWRT 190-mtd-sr1010-spinand.patch without altering upstream 7.3/190 or board-verified unim.c.",
       "sha256": "56ba6f1d2afa20b31991c459ab9f949e0915ca0a66242d1a195eb30ff731cc12",
       "bytes": 12737
+    },
+    {
+      "file": "450-sk-flow-indr-cleanup.patch",
+      "what": "Key flow_indir_dev_list by (data, dev) and remove failed TC_SETUP_FT indirect probes with empty bo->cb_list in net/core/flow_offload.c to prevent stale flowtable/netdev leaks on fw4 per-device probes (ported from fxfall/ZWRT #51 2768eb4e).",
+      "sha256": "37c0459a608d5b6ce180f088997576055c08671e6a9e6cd1de77630563016207",
+      "bytes": 2595
     }
   ]
 }

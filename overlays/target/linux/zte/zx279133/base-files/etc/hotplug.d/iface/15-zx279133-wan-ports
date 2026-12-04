@@ -7,7 +7,7 @@
 case "$ACTION" in
 ifup|ifdown|ifupdate)
 	if [ "$INTERFACE" != "loopback" ] && [ -x /usr/libexec/zx279133-wan-ports ]; then
-		/usr/libexec/zx279133-wan-ports
+		/usr/libexec/zx279133-wan-ports || true
 	fi
 	;;
 esac

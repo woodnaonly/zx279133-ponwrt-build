@@ -168,6 +168,10 @@ put_back() {
 # an address, so a port that wandered back in leaves the second WAN without
 # one and the interface quietly dead.
 keep_out_of_bridge() {
+	disabled=$($UCI -q get network.wan2.disabled 2>/dev/null)
+	case "$disabled" in
+	1|true|TRUE|yes|YES|on|ON) return 0 ;;
+	esac
 	port=$($UCI -q get network.wan2.device 2>/dev/null)
 	[ -n "$port" ] || return 0
 	is_panel_port "$port" || return 0

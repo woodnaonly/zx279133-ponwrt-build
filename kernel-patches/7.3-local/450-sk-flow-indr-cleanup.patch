@@ -1,0 +1,87 @@
+From: SK-D840N <sk-d840n@local>
+Subject: [PATCH] net: flow_offload: key flow_indir_dev_list by (data, dev) and clean up failed TC_SETUP_FT probes
+
+Port the net/core/flow_offload.c indirect-offload cleanup fix from
+fxfall/ZWRT (#51, 2768eb4e):
+
+- Match flow_indir_dev_list entries by both (data, dev) instead of data
+  alone so multiple indirect devices bound to the same nf_flowtable do
+  not collide on -EEXIST or evict each other on UNBIND.
+- When flow_indr_dev_setup_offload() adds an entry for a TC_SETUP_FT
+  probe (such as fw4 per-device nft_try_hw_offload() probing pppoe-wan,
+  fallback VLAN, veth, or bridge devices without ndo_setup_tc) and no
+  indirect offload driver binds to it (bo->cb_list remains empty),
+  remove the entry before returning -EOPNOTSUPP so freed nf_flowtable
+  and net_device pointers never leak onto flow_indir_dev_list.
+
+---
+--- a/net/core/flow_offload.c
++++ b/net/core/flow_offload.c
+@@ -548,12 +548,13 @@
+ }
+ EXPORT_SYMBOL(flow_indr_block_cb_alloc);
+ 
+-static struct flow_indir_dev_info *find_indir_dev(void *data)
++static struct flow_indir_dev_info *find_indir_dev(void *data,
++						  struct net_device *dev)
+ {
+ 	struct flow_indir_dev_info *cur;
+ 
+ 	list_for_each_entry(cur, &flow_indir_dev_list, list) {
+-		if (cur->data == data)
++		if (cur->data == data && cur->dev == dev)
+ 			return cur;
+ 	}
+ 	return NULL;
+@@ -565,7 +566,7 @@
+ {
+ 	struct flow_indir_dev_info *info;
+ 
+-	info = find_indir_dev(data);
++	info = find_indir_dev(data, dev);
+ 	if (info)
+ 		return -EEXIST;
+ 
+@@ -586,11 +587,11 @@
+ 	return 0;
+ }
+ 
+-static int indir_dev_remove(void *data)
++static int indir_dev_remove(void *data, struct net_device *dev)
+ {
+ 	struct flow_indir_dev_info *info;
+ 
+-	info = find_indir_dev(data);
++	info = find_indir_dev(data, dev);
+ 	if (!info)
+ 		return -ENOENT;
+ 
+@@ -606,15 +607,16 @@
+ 				void (*cleanup)(struct flow_block_cb *block_cb))
+ {
+ 	struct flow_indr_dev *this;
++	bool added = false;
+ 	u32 count = 0;
+ 	int err;
+ 
+ 	mutex_lock(&flow_indr_block_lock);
+ 	if (bo) {
+ 		if (bo->command == FLOW_BLOCK_BIND)
+-			indir_dev_add(data, dev, sch, type, cleanup, bo);
++			added = (indir_dev_add(data, dev, sch, type, cleanup, bo) == 0);
+ 		else if (bo->command == FLOW_BLOCK_UNBIND)
+-			indir_dev_remove(data);
++			indir_dev_remove(data, dev);
+ 	}
+ 
+ 	list_for_each_entry(this, &flow_block_indr_dev_list, list) {
+@@ -623,6 +625,9 @@
+ 			count++;
+ 	}
+ 
++	if (added && bo && list_empty(&bo->cb_list) && type == TC_SETUP_FT)
++		indir_dev_remove(data, dev);
++
+ 	mutex_unlock(&flow_indr_block_lock);
+ 
+ 	return (bo && list_empty(&bo->cb_list)) ? -EOPNOTSUPP : count;

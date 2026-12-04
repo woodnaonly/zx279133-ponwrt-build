@@ -130,6 +130,37 @@ class AdaptTests(unittest.TestCase):
         self.assertEqual(self.board.uci_get("network.wan.metric"), "10")
         self.assertEqual(self.board.uci_get("network.wan2.metric"), "20")
 
+    # ---- keep_out_of_bridge disabled guard ----
+
+    def test_a_disabled_second_wan_is_not_pulled_out_of_the_bridge(self):
+        """A disabled wan2 that returned to br-lan must not be stripped with nomaster."""
+        self.policy(auto="0", primary="wan")
+        self.board.write_config(
+            "network",
+            fx.default_network(wan2_device="lan2") + "\toption disabled '1'\n",
+        )
+        (self.board.root / "sys" / "class" / "net" / "lan2" / "master").mkdir(
+            parents=True, exist_ok=True
+        )
+        proc = self.run_adapt(SKW_ROUNDS=1)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        link_log = self.board.state / "link.log"
+        logged = link_log.read_text(encoding="utf-8") if link_log.is_file() else ""
+        self.assertNotIn("set lan2 nomaster", logged)
+
+    def test_an_enabled_second_wan_is_pulled_out_of_the_bridge(self):
+        """An enabled wan2 that wandered into br-lan is still pulled out."""
+        self.policy(auto="0", primary="wan")
+        self.board.write_config("network", fx.default_network(wan2_device="lan2"))
+        (self.board.root / "sys" / "class" / "net" / "lan2" / "master").mkdir(
+            parents=True, exist_ok=True
+        )
+        proc = self.run_adapt(SKW_ROUNDS=1)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        link_log = self.board.state / "link.log"
+        logged = link_log.read_text(encoding="utf-8") if link_log.is_file() else ""
+        self.assertIn("set lan2 nomaster", logged)
+
 
 if __name__ == "__main__":
     sys.exit(0 if fx.run_tests(sys.modules[__name__]) else 1)

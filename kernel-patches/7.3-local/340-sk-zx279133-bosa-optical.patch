@@ -606,7 +606,7 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +MODULE_LICENSE("GPL");
 --- /dev/null
 +++ b/drivers/phy/zte/zx279133-bosa.c
-@@ -0,0 +1,447 @@
+@@ -0,0 +1,492 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 BOSA optical transceiver frontend driver (GN28L95/96/97, UX336x,
@@ -619,6 +619,7 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +
 +#include <linux/bits.h>
 +#include <linux/ctype.h>
++#include <linux/delay.h>
 +#include <linux/device.h>
 +#include <linux/hwmon.h>
 +#include <linux/i2c.h>
@@ -638,6 +639,9 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +#define BOSA_A2_TX_PWR		0x66
 +#define BOSA_A2_RX_PWR		0x68
 +#define BOSA_A2_STATUS_CTRL	0x6e
++#define BOSA_A2_PW_START	0x7b
++#define BOSA_A2_PW_END		0x7e
++#define BOSA_A2_PW_VAL		0xff
 +#define BOSA_A2_PAGE_SELECT	0x7f
 +
 +#define BOSA_CTRL_TX_DIS_STATE	BIT(7)
@@ -650,7 +654,13 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +#define BOSA_ID_REG		0x80
 +#define GN28L95_ID_VAL		0xa0
 +#define GN28L96_ID_VAL		0xa1
++#define BOSA_GN95_DEFAULT_PAGE	0x02
 +#define BOSA_UX_DEFAULT_PAGE	0x80
++
++#define BOSA_PW_DELAY_MIN_US	3000
++#define BOSA_PW_DELAY_MAX_US	3500
++#define BOSA_PAGE_DELAY_MIN_US	5000
++#define BOSA_PAGE_DELAY_MAX_US	5500
 +
 +#define ZX279133_BOSA_CAPS_10G_ASYM \
 +	(ZX279133_BOSA_CAP_XGPON | ZX279133_BOSA_CAP_10GEPON_ASYM)
@@ -736,11 +746,33 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +	bosa->part_number[out] = '\0';
 +}
 +
++static void zx_bosa_unlock_ff(struct zx279133_bosa *bosa)
++{
++	u8 reg;
++
++	for (reg = BOSA_A2_PW_START; reg <= BOSA_A2_PW_END; reg++) {
++		if (zx_bosa_write_byte(bosa->a2, reg, BOSA_A2_PW_VAL))
++			return;
++		usleep_range(BOSA_PW_DELAY_MIN_US, BOSA_PW_DELAY_MAX_US);
++	}
++	usleep_range(BOSA_PAGE_DELAY_MIN_US, BOSA_PAGE_DELAY_MAX_US);
++}
++
++static int zx_bosa_select_page(struct zx279133_bosa *bosa, u8 page)
++{
++	int ret;
++
++	ret = zx_bosa_write_byte(bosa->a2, BOSA_A2_PAGE_SELECT, page);
++	if (!ret)
++		usleep_range(BOSA_PAGE_DELAY_MIN_US, BOSA_PAGE_DELAY_MAX_US);
++	return ret;
++}
++
 +static bool zx_bosa_probe_page_id(struct zx279133_bosa *bosa, u8 page,
 +				  u8 *buf, size_t len)
 +{
 +	memset(buf, 0, len);
-+	if (zx_bosa_write_byte(bosa->a2, BOSA_A2_PAGE_SELECT, page))
++	if (zx_bosa_select_page(bosa, page))
 +		return false;
 +	return zx_bosa_read_block(bosa->a2, BOSA_ID_REG, buf, len) == 0;
 +}
@@ -748,28 +780,39 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +static void zx_bosa_identify(struct zx279133_bosa *bosa)
 +{
 +	u8 id[7];
-+	u8 restore_page = 0x00;
++	u8 orig_page = 0x00;
++	u8 restore_page;
 +	bool matched = false;
 +
++	if (zx_bosa_read_block(bosa->a2, BOSA_A2_PAGE_SELECT, &orig_page, 1))
++		orig_page = 0x00;
++	restore_page = orig_page;
++
 +	/*
-+	 * Adaptive multi-BOSA I2C 0x51 probe per OEM bspdriver.ko:
++	 * Adaptive multi-BOSA I2C 0x51 probe per OEM bspdriver.ko & ZWRT #51:
++	 * - Unlock engineering password 0x7b..0x7e = 0xff with settle delays
 +	 * - Page 0xff reg 0x80 (7B): 0xa0=GN28L95, 0xa1=GN28L96, "GN28L97"=GN28L97
 +	 * - Page 0x86 reg 0x80 (6B): "UX3360"=UX3360
 +	 * - Page 0x87 reg 0x80 (7B): "UX33631" / "UX3361"=UX3361
 +	 */
++	zx_bosa_unlock_ff(bosa);
++
 +	if (zx_bosa_probe_page_id(bosa, BOSA_GN_ID_PAGE, id, 7)) {
 +		bosa->chip_id = id[0];
 +		if (!memcmp(id, "GN28L97", 7)) {
 +			strscpy(bosa->chip_name, "GN28L97", sizeof(bosa->chip_name));
 +			bosa->supported_modes = ZX279133_BOSA_CAPS_10G_SYM;
++			restore_page = 0x00;
 +			matched = true;
 +		} else if (id[0] == GN28L95_ID_VAL) {
 +			strscpy(bosa->chip_name, "GN28L95", sizeof(bosa->chip_name));
 +			bosa->supported_modes = ZX279133_BOSA_CAPS_10G_ASYM;
++			restore_page = BOSA_GN95_DEFAULT_PAGE;
 +			matched = true;
 +		} else if (id[0] == GN28L96_ID_VAL) {
 +			strscpy(bosa->chip_name, "GN28L96", sizeof(bosa->chip_name));
 +			bosa->supported_modes = ZX279133_BOSA_CAPS_10G_ASYM;
++			restore_page = 0x00;
 +			matched = true;
 +		}
 +	}
@@ -790,7 +833,7 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +		matched = true;
 +	}
 +
-+	zx_bosa_write_byte(bosa->a2, BOSA_A2_PAGE_SELECT, restore_page);
++	zx_bosa_select_page(bosa, restore_page);
 +
 +	zx_bosa_read_pn(bosa);
 +
@@ -997,9 +1040,11 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +		bosa->a0 = NULL;
 +
 +	/* Eye safety: keep TX laser disabled by default without active fiber. */
-+	if (!(ctrl & BOSA_CTRL_SOFT_TX_DIS))
++	if (!(ctrl & BOSA_CTRL_SOFT_TX_DIS)) {
 +		zx_bosa_write_byte(client, BOSA_A2_STATUS_CTRL,
 +				   ctrl | BOSA_CTRL_SOFT_TX_DIS);
++		usleep_range(BOSA_PAGE_DELAY_MIN_US, BOSA_PAGE_DELAY_MAX_US);
++	}
 +
 +	zx_bosa_identify(bosa);
 +
