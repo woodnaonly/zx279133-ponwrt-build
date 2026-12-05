@@ -386,7 +386,7 @@ reload_network() {
 		sleep 5 8>&-
 		"$3" reload 8>&-
 		[ -x "$4" ] && "$4" 8>&- >/dev/null 2>&1
-	' _ "$RELOAD_LOCKFILE" "$NET_INIT" "$FW_INIT" "$PORTS_SCRIPT" 9>&- >/dev/null 2>&1 &
+	' _ "$RELOAD_LOCKFILE" "$NET_INIT" "$FW_INIT" "$PORTS_SCRIPT" 9>&- </dev/null >/dev/null 2>&1 &
 	return 0
 }
 
@@ -523,7 +523,7 @@ apply_wan2() {
 		# anything, and the change it watches would then stay
 		# unconfirmed for ever.  Close inherited fd 9 so the sleeping
 		# watchdog does not hold the config lock for 90 seconds.
-		setsid /bin/sh "$SELF" watchdog 90 "$token" 9>&- >/dev/null 2>&1 &
+		setsid /bin/sh "$SELF" watchdog 90 "$token" 9>&- </dev/null >/dev/null 2>&1 &
 	fi
 
 	reload_network

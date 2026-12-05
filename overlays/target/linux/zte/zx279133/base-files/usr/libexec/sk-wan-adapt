@@ -202,7 +202,7 @@ set_metrics() {
 	fi
 	$UCI commit network
 	ip route flush default 2>/dev/null
-	setsid "$NET_INIT" reload >/dev/null 2>&1 &
+	setsid "$NET_INIT" reload </dev/null >/dev/null 2>&1 &
 	log "the preference is now $preferred"
 }
 

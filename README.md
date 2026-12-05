@@ -290,6 +290,8 @@ sysupgrade -n /tmp/immortalwrt-sk-d840n-sysupgrade.bin
 
 ### RAM 试运行与恢复镜像
 
+> **U-Boot 安全提醒**：通过 U-Boot TFTP 在 RAM 试跑 `initramfs.itb` 时，**切勿修改持久化环境变量（如 `mtdparts`/`bootcmd`）或执行 `saveenv`**；试跑失败只需直接断电重启即可回到原有闪存系统（详见 [docs/UBOOT-COMPAT.md](docs/UBOOT-COMPAT.md)）。
+
 initramfs 发布里的 `immortalwrt-zte-zx279133-skyworth_sk-d840n-initramfs.itb` 用于经验证的 U-Boot RAM 启动（6.18 线时代它叫 `sk-d840n-initramfs.itb`）；同代的 `trial-set.tgz` 用于有相应 kexec 能力的存活系统，已随那条线停建不再产生。它们不会自动替换已安装固件，但启动路径、内存范围、看门狗及回退方式必须事先核实。kexec 可执行程序及依赖不包含在 release 中，不能仅解开 trial 包就假定可运行。
 
 RAM 镜像包含 `zrec`，启动并确认该次 RAM 系统可达后，可打开 `http://192.168.9.1/` 使用恢复页面。RAM 运行本身不写 flash，页面中的刷写操作会写 flash；必须另行核对匹配的维护包与分区。正常 flash 系统不包含 `zrec`。相关入口见 [试运行脚本](templates/trial-kexec.sh) 和 [RAM 诊断脚本](trial-files/etc/rc.d/S15trial)；诊断镜像带有自动重启逻辑，不能作为日常系统使用。

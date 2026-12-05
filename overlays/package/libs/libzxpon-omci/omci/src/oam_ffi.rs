@@ -54,7 +54,7 @@ impl OamAgent {
             config.ctc_versions = vec![0x21, 0x30];
         }
         let source_mac = if identity.mac_address == [0; 6] {
-            [0xd0, 0x45, 0x8d, 0x84, 0x09, 0x00]
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x01]
         } else {
             identity.mac_address
         };
@@ -517,5 +517,13 @@ mod tests {
             assert_eq!(st.ctc_enabled, 0);
             zxpon_oam_free(agent);
         }
+    }
+
+    #[test]
+    fn zero_mac_falls_back_to_locally_administered_unicast() {
+        let mut id = sample_identity(1, 0);
+        id.mac_address = [0; 6];
+        let agent = OamAgent::from_identity(&id);
+        assert_eq!(agent.source_mac, [0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
     }
 }

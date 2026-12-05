@@ -598,6 +598,158 @@ def test_new_zwrt_adoptions_round4() -> None:
     assert "network.wan2.disabled" in adapt
 
 
+def test_new_zwrt_adoptions_round5() -> None:
+    sh = find_sh()
+
+    # 1. Kernel zx279133-pon.c synchronizes oam netdev MAC on NETDEV_CHANGEADDR
+    pon_c = (
+        REPO / "kernel-overlays-73/drivers/net/ethernet/zte/zx279133-pon.c"
+    ).read_text(encoding="utf-8")
+    for tok in (
+        "event == NETDEV_CHANGEADDR",
+        "dev_hold(oam);",
+        "oam->reg_state == NETREG_REGISTERED",
+        "eth_hw_addr_inherit(oam, dev);",
+        "dev_put(oam);",
+    ):
+        assert tok in pon_c, f"missing {tok} in zx279133-pon.c"
+
+    # 2. zxpond.init syntax, network reload trigger, and sandboxed legacy MAC migration
+    init_path = REPO / "overlays/package/utils/zxpond/files/zxpond.init"
+    init_raw = init_path.read_bytes()
+    assert b"\r\n" not in init_raw, "zxpond.init must use LF line endings"
+    res = subprocess.run([sh, "-n", str(init_path)], capture_output=True, text=True)
+    assert res.returncode == 0, f"sh -n failed for zxpond.init: {res.stderr}"
+    init_txt = init_raw.decode("utf-8")
+    assert "procd_add_reload_trigger pon network" in init_txt
+    assert "procd_set_param file /etc/config/pon /etc/config/network" in init_txt
+    assert "migrate_legacy_pon_mac" in init_txt
+
+    helper_start = init_txt.index("is_valid_unicast_mac() {")
+    helper_end = init_txt.index("\nstart_service() {", helper_start)
+    helper_body = init_txt[helper_start:helper_end]
+
+    def run_mig(pon_mac: str, net_mac: str) -> tuple[str, str]:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            pon_f = tdp / "pon_mac"
+            net_f = tdp / "net_mac"
+            if pon_mac:
+                pon_f.write_text(pon_mac + "\n", encoding="utf-8", newline="\n")
+            if net_mac:
+                net_f.write_text(net_mac + "\n", encoding="utf-8", newline="\n")
+            harness = tdp / "mig.sh"
+            harness.write_text(
+                "#!/bin/sh\n"
+                f'PON_F="{pon_f.as_posix()}"\n'
+                f'NET_F="{net_f.as_posix()}"\n'
+                "HAS_DEV=0\n"
+                '[ -f "$NET_F" ] && HAS_DEV=1\n'
+                "uci() {\n"
+                '  if [ "$1" = "-q" ]; then shift; fi\n'
+                '  cmd="$1"; shift\n'
+                '  case "$cmd" in\n'
+                "    get)\n"
+                '      case "$1" in\n'
+                '        pon.pon.mac_address) [ -f "$PON_F" ] && cat "$PON_F" || return 1 ;;\n'
+                '        network.@device\\[0\\]) [ "$HAS_DEV" = 1 ] && echo device || return 1 ;;\n'
+                '        network.@device\\[0\\].name) [ "$HAS_DEV" = 1 ] && echo eth0 || return 1 ;;\n'
+                '        network.@device\\[0\\].macaddr) [ -f "$NET_F" ] && cat "$NET_F" || return 1 ;;\n'
+                "        *) return 1 ;;\n"
+                "      esac ;;\n"
+                "    add)\n"
+                '      HAS_DEV=1; echo "@device[0]" ;;\n'
+                "    set)\n"
+                '      case "$1" in\n'
+                '        network.*.macaddr=*) printf "%s\\n" "${1#*=}" > "$NET_F" ;;\n'
+                "      esac ;;\n"
+                "    delete)\n"
+                '      [ "$1" = "pon.pon.mac_address" ] && rm -f "$PON_F" ;;\n'
+                "    commit) : ;;\n"
+                "  esac\n"
+                "}\n"
+                + helper_body
+                + "\nmigrate_legacy_pon_mac\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            env = os.environ.copy()
+            env["PATH"] = str(Path(sh).parent) + os.pathsep + env.get("PATH", "")
+            r = subprocess.run([sh, str(harness)], capture_output=True, text=True, env=env)
+            assert r.returncode == 0, f"migrate_legacy_pon_mac failed: {r.stderr}"
+            p_out = pon_f.read_text(encoding="utf-8").strip() if pon_f.exists() else ""
+            n_out = net_f.read_text(encoding="utf-8").strip() if net_f.exists() else ""
+            return p_out, n_out
+
+    # 2a. Valid legacy pon.pon.mac_address migrates normalized to network and clears pon
+    assert run_mig("02-11-22-33-44-55", "") == ("", "02:11:22:33:44:55")
+    # 2b. Existing network eth0 macaddr is preserved, legacy pon option cleaned
+    assert run_mig("02:11:22:33:44:55", "02:aa:bb:cc:dd:ee") == ("", "02:aa:bb:cc:dd:ee")
+    # 2c. Invalid multicast legacy MAC is never copied into network
+    assert run_mig("01:22:33:44:55:66", "") == ("01:22:33:44:55:66", "")
+
+    # 3. P2-A: Idempotent Linux 7.3 include/kernel.mk collect_module_symvers fix
+    cfg = (REPO / "scripts/configure-sk-d840n.sh").read_text(encoding="utf-8")
+    assert "skd840n_fix_linux73_symvers()" in cfg
+    fn_start = cfg.index("skd840n_fix_linux73_symvers() {")
+    fn_end = cfg.index("\n}\n", fn_start) + 3
+    fn_body = cfg[fn_start:fn_end]
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        inc = tdp / "include"
+        inc.mkdir(parents=True)
+        kmk = inc / "kernel.mk"
+        kmk.write_text(
+            "PKG_SYMVERS_DIR = $(KERNEL_BUILD_DIR)/symvers\n\n"
+            "define collect_module_symvers\n"
+            "\tfor subdir in $(PKG_EXTMOD_SUBDIRS); do \\\n"
+            "\t\trealdir=$$$$(readlink -f $(PKG_BUILD_DIR)); \\\n"
+            "\t\tgrep -F $(PKG_BUILD_DIR) $(PKG_BUILD_DIR)/$$$$subdir/Module.symvers >> $(PKG_BUILD_DIR)/Module.symvers.tmp; \\\n"
+            "\tdone; \\\n"
+            "\tsort -u $(PKG_BUILD_DIR)/Module.symvers.tmp > $(PKG_BUILD_DIR)/Module.symvers; \\\n"
+            "\tmkdir -p $(PKG_SYMVERS_DIR); \\\n"
+            "\tmv $(PKG_BUILD_DIR)/Module.symvers $(PKG_SYMVERS_DIR)/$(PKG_NAME).symvers\n"
+            "endef\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        runner = tdp / "sym.sh"
+        runner.write_text(
+            "#!/bin/sh\nset -eu\n"
+            + fn_body
+            + f'skd840n_fix_linux73_symvers "{tdp.as_posix()}"\n'
+            + f'skd840n_fix_linux73_symvers "{tdp.as_posix()}"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        env = os.environ.copy()
+        env["PATH"] = str(Path(sh).parent) + os.pathsep + env.get("PATH", "")
+        r = subprocess.run([sh, str(runner)], capture_output=True, text=True, env=env)
+        assert r.returncode == 0, f"symvers fixer failed: {r.stderr}"
+        out = kmk.read_text(encoding="utf-8")
+        assert "symfile=$(PKG_BUILD_DIR)/$$$$subdir/Module.symvers;" in out
+        assert "grep -Ev '^[^[:blank:]]+[[:blank:]]+[^[:blank:]]+[[:blank:]]+/'" in out
+        assert "2>/dev/null || : > $(PKG_BUILD_DIR)/Module.symvers;" in out
+        assert out.count("define collect_module_symvers") == 1
+
+    # 4. P2-B: Background child FD hygiene and shell syntax
+    for rel, needle in (
+        ("overlays/package/utils/zrec/files/usr/libexec/zrec-bringup", ") </dev/null >/dev/null 2>&1 &"),
+        ("overlays/target/linux/zte/zx279133/base-files/usr/libexec/sk-wan-adapt", "</dev/null >/dev/null 2>&1 &"),
+        ("overlays/target/linux/zte/zx279133/base-files/usr/libexec/sk-wan-switch", "9>&- </dev/null >/dev/null 2>&1 &"),
+    ):
+        p = REPO / rel
+        raw = p.read_bytes()
+        assert b"\r\n" not in raw, f"{rel} must use LF line endings"
+        r = subprocess.run([sh, "-n", str(p)], capture_output=True, text=True)
+        assert r.returncode == 0, f"sh -n failed for {rel}: {r.stderr}"
+        assert needle in raw.decode("utf-8"), f"missing FD guard {needle} in {rel}"
+
+    # 5. P2-C: README RAM trial saveenv safety note
+    for doc in ("README.md", "README.en.md"):
+        assert "saveenv" in (REPO / doc).read_text(encoding="utf-8")
+
+
 def main() -> int:
     tests = (
         test_local_manifest_and_patches,
@@ -610,6 +762,7 @@ def main() -> int:
         test_new_zwrt_adoptions_round2,
         test_new_zwrt_adoptions_round3,
         test_new_zwrt_adoptions_round4,
+        test_new_zwrt_adoptions_round5,
     )
     for fn in tests:
         fn()

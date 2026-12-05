@@ -102,4 +102,4 @@ scan() {
 		sleep 5
 		scan
 	done
-) &
+) </dev/null >/dev/null 2>&1 &

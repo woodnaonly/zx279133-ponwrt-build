@@ -81,6 +81,11 @@ int main(void)
 	assert(zx_vendor("", vendor) == -EINVAL);
 	assert(!zx_mac_address("021122334455", mac) && !memcmp(mac, "\x02\x11\x22\x33\x44\x55", 6));
 	assert(!zx_mac_address("02:11:22:33:44:55", mac) && !memcmp(mac, "\x02\x11\x22\x33\x44\x55", 6));
+	assert(zx_mac_is_valid_unicast(mac) == 1);
+	assert(!zx_mac_address("00:00:00:00:00:00", mac) && zx_mac_is_valid_unicast(mac) == 0);
+	assert(!zx_mac_address("ff:ff:ff:ff:ff:ff", mac) && zx_mac_is_valid_unicast(mac) == 0);
+	assert(!zx_mac_address("01:22:33:44:55:66", mac) && zx_mac_is_valid_unicast(mac) == 0);
+	assert(zx_mac_is_valid_unicast(NULL) == 0);
 	assert(zx_mac_address("0211223344", mac) == -EINVAL);
 	assert(zx_mac_address("", mac) == -EINVAL);
 	assert(!zx_onu_serial("5445535401020304", vendor, mac, serial));

@@ -103,6 +103,20 @@ int zx_mac_address(const char *text, uint8_t output[6])
 	return zx_hex(digits, output, 6);
 }
 
+int zx_mac_is_valid_unicast(const uint8_t mac[6])
+{
+	int i, nonzero = 0;
+
+	if (!mac)
+		return 0;
+	if (mac[0] & 0x01)
+		return 0;
+	for (i = 0; i < 6; i++)
+		if (mac[i])
+			nonzero = 1;
+	return nonzero;
+}
+
 int zx_registration(const char *text, const char *format, uint8_t output[36])
 {
 	memset(output, 0, 36);
@@ -211,6 +225,97 @@ static const char *option(struct uci_context *ctx, struct uci_section *section, 
 	return uci_lookup_option_string(ctx, section, key);
 }
 
+static int uci_is_true(const char *value)
+{
+	return value && (!strcmp(value, "1") || !strcmp(value, "true") ||
+			 !strcmp(value, "TRUE") || !strcmp(value, "yes") ||
+			 !strcmp(value, "YES") || !strcmp(value, "on") ||
+			 !strcmp(value, "ON"));
+}
+
+static int read_network_eth0_mac(struct uci_context *ctx, uint8_t output[6], int *found)
+{
+	struct uci_package *net_pkg = NULL;
+	struct uci_element *e;
+	int result = 0;
+
+	*found = 0;
+	if (uci_load(ctx, "network", &net_pkg) != UCI_OK || !net_pkg)
+		return 0;
+
+	/* Prefer explicit config device (name='eth0') macaddr. */
+	uci_foreach_element(&net_pkg->sections, e) {
+		struct uci_section *s = uci_to_section(e);
+		const char *name, *mac;
+
+		if (!s->type || strcmp(s->type, "device"))
+			continue;
+		name = option(ctx, s, "name");
+		if (!name || strcmp(name, "eth0"))
+			continue;
+		mac = option(ctx, s, "macaddr");
+		if (!mac || !mac[0])
+			continue;
+		if (zx_mac_address(mac, output) || !zx_mac_is_valid_unicast(output)) {
+			result = -EINVAL;
+			goto out;
+		}
+		*found = 1;
+		goto out;
+	}
+
+	/* Fallback to an enabled config interface directly referencing eth0. */
+	uci_foreach_element(&net_pkg->sections, e) {
+		struct uci_section *s = uci_to_section(e);
+		const char *dev, *mac;
+
+		if (!s->type || strcmp(s->type, "interface"))
+			continue;
+		if (uci_is_true(option(ctx, s, "disabled")))
+			continue;
+		dev = option(ctx, s, "device");
+		if (!dev || !dev[0])
+			dev = option(ctx, s, "ifname");
+		if (!dev || strcmp(dev, "eth0"))
+			continue;
+		mac = option(ctx, s, "macaddr");
+		if (!mac || !mac[0])
+			continue;
+		if (zx_mac_address(mac, output) || !zx_mac_is_valid_unicast(output)) {
+			result = -EINVAL;
+			goto out;
+		}
+		*found = 1;
+		goto out;
+	}
+
+out:
+	uci_unload(ctx, net_pkg);
+	return result;
+}
+
+static int read_sysfs_eth0_mac(uint8_t output[6])
+{
+	FILE *fp = fopen("/sys/class/net/eth0/address", "r");
+	char line[64];
+	size_t len;
+
+	if (!fp)
+		return 0;
+	if (!fgets(line, sizeof(line), fp)) {
+		fclose(fp);
+		return 0;
+	}
+	fclose(fp);
+	len = strlen(line);
+	while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' ||
+			   line[len - 1] == ' ' || line[len - 1] == '\t'))
+		line[--len] = '\0';
+	if (zx_mac_address(line, output) || !zx_mac_is_valid_unicast(output))
+		return 0;
+	return 1;
+}
+
 int zx_config_load(struct zx_config *config, const char *directory)
 {
 	struct uci_context *ctx = uci_alloc_context();
@@ -218,6 +323,7 @@ int zx_config_load(struct zx_config *config, const char *directory)
 	struct uci_section *section;
 	const char *value, *mode_val;
 	int result = -EINVAL;
+	int net_mac_found = 0;
 	memset(config, 0, sizeof(*config));
 	if (!ctx) return -ENOMEM;
 	if (uci_set_confdir(ctx, directory) != UCI_OK) goto done;
@@ -236,10 +342,20 @@ int zx_config_load(struct zx_config *config, const char *directory)
 	value = option(ctx, section, "vendor_id");
 	if (zx_vendor(value && value[0] ? value : "OWRT", config->vendor)) goto done;
 
-	value = option(ctx, section, "mac_address");
-	if (value && value[0]) {
-		if (zx_mac_address(value, config->identity.mac_address)) goto done;
+	if (read_network_eth0_mac(ctx, config->identity.mac_address, &net_mac_found))
+		goto done;
+	if (net_mac_found) {
 		config->has_mac = 1;
+	} else {
+		value = option(ctx, section, "mac_address");
+		if (value && value[0]) {
+			if (zx_mac_address(value, config->identity.mac_address) ||
+			    !zx_mac_is_valid_unicast(config->identity.mac_address))
+				goto done;
+			config->has_mac = 1;
+		} else if (read_sysfs_eth0_mac(config->identity.mac_address)) {
+			config->has_mac = 1;
+		}
 	}
 
 	value = option(ctx, section, "serial_number");

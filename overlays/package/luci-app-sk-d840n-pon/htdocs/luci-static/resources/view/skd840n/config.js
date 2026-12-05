@@ -7,10 +7,30 @@
 function bytes(limit) {
 	return function(section, value) { return !/[\x00-\x1f\x7f]/.test(value) && new TextEncoder().encode(value).length <= limit || '不能包含控制字符，最多 ' + limit + ' 字节。'; };
 }
+function normalizeUnicastMac(value) {
+	var hex = String(value || '').replace(/[:.-]/g, '').toLowerCase();
+	if (!/^[0-9a-f]{12}$/.test(hex)) return null;
+	if (hex === '000000000000' || hex === 'ffffffffffff') return null;
+	if (parseInt(hex.slice(0, 2), 16) & 1) return null;
+	return hex.match(/.{2}/g).join(':');
+}
+function findEth0Device() {
+	var devices = uci.sections('network', 'device') || [];
+	for (var i = 0; i < devices.length; i++)
+		if (devices[i] && devices[i].name === 'eth0') return devices[i];
+	return null;
+}
 return view.extend({
-	load: function() { return Promise.all([uci.load('pon'), status.callStatus().catch(function() { return null; })]); },
+	load: function() {
+		return Promise.all([
+			uci.load('pon'),
+			uci.load('network').catch(function() { return null; }),
+			status.callStatus().catch(function() { return null; })
+		]);
+	},
 	render: function(data) {
-		var live = data[1] || {}, pon = live.pon || {};
+		var live = data[2] || {}, pon = live.pon || {};
+		var eth0Port = (live.ports || []).filter(function(p) { return p && p.name === 'eth0' && p.mac; })[0];
 		var m = new form.Map('pon', '全协议 PON 本地配置', '保存并应用更新本地协议配置、PON SerDes 制式及 OMCI/OAM 引擎，不代表光链路已向 OLT 注册。');
 		m.readonly = !L.hasViewPermission();
 		var s = m.section(form.NamedSection, 'pon', 'pon'), o;
@@ -53,9 +73,30 @@ return view.extend({
 
 		o = s.taboption('identity', form.Value, 'mac_address', 'ONU MAC 地址');
 		o.retain = true;
-		o.placeholder = 'd0:45:8d:84:09:00';
-		o.validate = function(section, value) { return value === '' || /^([0-9a-fA-F]{2}[:.-]?){5}[0-9a-fA-F]{2}$/.test(value) || '请输入 6 字节 MAC 地址（如 d0:45:8d:84:09:00）。'; };
-		o.description = '用于 IEEE EPON/10G-EPON OAM 源地址，以及 SN 留空时的自动推导。';
+		o.placeholder = eth0Port ? eth0Port.mac : '留空沿用 eth0 默认 MAC';
+		o.cfgvalue = function(section) {
+			var dev = findEth0Device();
+			if (dev && dev.macaddr) return dev.macaddr;
+			return uci.get('pon', section, 'mac_address') || '';
+		};
+		o.validate = function(section, value) {
+			return value === '' || normalizeUnicastMac(value) !== null || '请输入合法的单播 MAC 地址（不可为全零、广播或组播地址）。';
+		};
+		o.write = function(section, value) {
+			var mac = normalizeUnicastMac(value);
+			if (!mac) return;
+			var dev = findEth0Device();
+			var sid = dev ? dev['.name'] : uci.add('network', 'device');
+			if (!dev) uci.set('network', sid, 'name', 'eth0');
+			uci.set('network', sid, 'macaddr', mac);
+			uci.unset('pon', section, 'mac_address');
+		};
+		o.remove = function(section) {
+			var dev = findEth0Device();
+			if (dev) uci.unset('network', dev['.name'], 'macaddr');
+			uci.unset('pon', section, 'mac_address');
+		};
+		o.description = '持久化写入 /etc/config/network（eth0 设备），同步生效于 eth0、oam 网卡、EPON/10G-EPON OAM 源地址及 SN 自动推导。';
 
 		o = s.taboption('identity', form.Value, 'gpon_password', 'GPON 认证密码（10 字节）');
 		o.password = true;
@@ -121,7 +162,7 @@ return view.extend({
 
 		return m.render().then(function(formEl) {
 			return ui.page('线路与认证', '支持全部 6 种 PON 协议制式配置与 OMCI/OAM 双协议引擎；配置态与实际光链路状态独立。',
-				data[1], status.callStatus, status.ponCard, E('section', {class: 'skd-config'}, formEl));
+				data[2], status.callStatus, status.ponCard, E('section', {class: 'skd-config'}, formEl));
 		});
 	}
 });

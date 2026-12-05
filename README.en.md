@@ -290,6 +290,8 @@ The [early installation record](docs/05-openwrt-flash-procedure.md) and [flashin
 
 ### RAM trials and recovery images
 
+> **U-Boot safety note**: When testing `initramfs.itb` in RAM over U-Boot TFTP, **never alter persistent environment variables (such as `mtdparts`/`bootcmd`) or run `saveenv`**; if a trial fails, a simple power cycle returns cleanly to the installed flash system (see [docs/UBOOT-COMPAT.md](docs/UBOOT-COMPAT.md)).
+
 The initramfs release's `immortalwrt-zte-zx279133-skyworth_sk-d840n-initramfs.itb` is for a verified U-Boot RAM boot path (in the 6.18 line era it was called `sk-d840n-initramfs.itb`); the `trial-set.tgz` of the same era is for a running system with the required kexec support and is no longer produced since that line stopped building. Neither automatically replaces installed firmware, but the boot path, memory ranges, watchdog handling and rollback method must be verified beforehand. The kexec executable and its dependencies are not included in the release; extracting the trial package alone is insufficient.
 
 The RAM image includes `zrec`. Once booted and confirmed reachable as that RAM system, open `http://192.168.9.1/` for its recovery page. Running in RAM does not itself write flash; flashing actions on the page do. Independently verify the matching maintenance bundle and partitions. Normal flash images exclude `zrec`. See the [trial script](templates/trial-kexec.sh) and [RAM diagnostic script](trial-files/etc/rc.d/S15trial); diagnostic images include automatic reboot logic and are not intended for daily use.

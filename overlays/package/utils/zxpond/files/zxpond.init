@@ -3,19 +3,71 @@
 START=96
 USE_PROCD=1
 
+is_valid_unicast_mac() {
+	hex=$(printf '%s' "$1" | tr -d ':.-' | tr 'A-F' 'a-f')
+	case "$hex" in
+	[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+	*) return 1 ;;
+	esac
+	case "$hex" in
+	000000000000|ffffffffffff) return 1 ;;
+	?[13579bdf]*) return 1 ;;
+	esac
+	return 0
+}
+
+normalize_mac() {
+	printf '%s' "$1" | tr -d ':.-' | tr 'A-F' 'a-f' | sed 's/\(..\)/\1:/g; s/:$//'
+}
+
+find_eth0_device_section() {
+	idx=0
+	while uci -q get "network.@device[$idx]" >/dev/null 2>&1; do
+		if [ "$(uci -q get "network.@device[$idx].name" 2>/dev/null)" = "eth0" ]; then
+			printf '@device[%d]' "$idx"
+			return 0
+		fi
+		idx=$((idx + 1))
+	done
+	return 1
+}
+
+migrate_legacy_pon_mac() {
+	legacy=$(uci -q get pon.pon.mac_address 2>/dev/null)
+	[ -n "$legacy" ] || return 0
+	sec=$(find_eth0_device_section 2>/dev/null)
+	existing=""
+	[ -n "$sec" ] && existing=$(uci -q get "network.$sec.macaddr" 2>/dev/null)
+	if [ -n "$existing" ]; then
+		uci -q delete pon.pon.mac_address && uci commit pon
+		return 0
+	fi
+	if is_valid_unicast_mac "$legacy"; then
+		norm=$(normalize_mac "$legacy")
+		if [ -z "$sec" ]; then
+			sec=$(uci add network device 2>/dev/null)
+			[ -n "$sec" ] && uci set "network.$sec.name=eth0"
+		fi
+		if [ -n "$sec" ] && uci set "network.$sec.macaddr=$norm" && uci commit network; then
+			uci -q delete pon.pon.mac_address && uci commit pon
+		fi
+	fi
+}
+
 start_service() {
 	/usr/sbin/zxpond --migrate || return 1
+	migrate_legacy_pon_mac
 	chmod 600 /etc/config/pon
 	[ ! -L /etc/pon/identity ] && [ -f /etc/pon/identity ] && chmod 600 /etc/pon/identity
 	procd_open_instance
 	procd_set_param command /usr/sbin/zxpond
 	procd_set_param respawn 3600 5 0
-	procd_set_param file /etc/config/pon
+	procd_set_param file /etc/config/pon /etc/config/network
 	procd_close_instance
 }
 
 service_triggers() {
-	procd_add_reload_trigger pon
+	procd_add_reload_trigger pon network
 }
 
 reload_service() {

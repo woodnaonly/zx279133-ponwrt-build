@@ -58,6 +58,7 @@ static struct led_trigger *zx_green;
 
 static enum zxpon_mode zx_configured_mode = ZXPON_MODE_XGPON;
 static enum zxpon_mode zx_active_mode = ZXPON_MODE_XGPON;
+/* Software shadow of ONU credentials until 0x17000000 PON MAC hardware binding lands. */
 static uint8_t zx_gpon_pwd[ZXPON_GPON_PWD_LEN];
 static uint8_t zx_onu_mac[ZXPON_MAC_LEN];
 static u64 zx_oam_submitted;
@@ -163,13 +164,24 @@ static void zxpon_tick_work(struct work_struct *work)
 static int zxpon_net_event(struct notifier_block *nb, unsigned long event, void *ptr)
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	struct net_device *oam = NULL;
 	bool match;
 
 	mutex_lock(&zx_pon_lock);
 	match = zx_alive && zx_wan && dev == zx_wan;
+	if (match && event == NETDEV_CHANGEADDR && zx_oam) {
+		oam = zx_oam;
+		dev_hold(oam);
+	}
 	mutex_unlock(&zx_pon_lock);
 	if (!match)
 		return NOTIFY_DONE;
+	if (event == NETDEV_CHANGEADDR && oam) {
+		if (oam->reg_state == NETREG_REGISTERED)
+			eth_hw_addr_inherit(oam, dev);
+		dev_put(oam);
+		return NOTIFY_DONE;
+	}
 	if (event == NETDEV_CHANGE || event == NETDEV_UP)
 		zxpon_apply_carrier();
 	return NOTIFY_DONE;

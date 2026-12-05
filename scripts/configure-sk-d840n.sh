@@ -45,6 +45,43 @@ skd840n_fix_linux73_crc32_kmods() {
 	fi
 }
 skd840n_fix_linux73_crc32_kmods .
+# Defensive Linux >=6.13/7.3 external kmod symvers fix (ported from fxfall/ZWRT 05978f53):
+# Linux >=6.13 writes relative paths in Module.symvers, so grep -F $(PKG_BUILD_DIR)
+# drops all entries unless we fall back to non-absolute-path entries.
+skd840n_fix_linux73_symvers() {
+	kernel_mk="$1/include/kernel.mk"
+	[ -f "$kernel_mk" ] || return 0
+	grep -q 'symfile=\$(PKG_BUILD_DIR)/\$\$\$\$subdir/Module\.symvers' "$kernel_mk" && return 0
+	awk '
+		/^define collect_module_symvers$/ {
+			print
+			print "\trm -f $(PKG_BUILD_DIR)/Module.symvers.tmp; \\"
+			print "\tfor subdir in $(PKG_EXTMOD_SUBDIRS); do \\"
+			print "\t\tsymfile=$(PKG_BUILD_DIR)/$$$$subdir/Module.symvers; \\"
+			print "\t\t[ -s \"$$$$symfile\" ] || continue; \\"
+			print "\t\trealdir=$$$$(readlink -f $(PKG_BUILD_DIR)); \\"
+			print "\t\tif grep -F $(PKG_BUILD_DIR) \"$$$$symfile\" >> $(PKG_BUILD_DIR)/Module.symvers.tmp || \\"
+			print "\t\t   { [ \"$(PKG_BUILD_DIR)\" != \"$$$$realdir\" ] && grep -F $$$$realdir \"$$$$symfile\" >> $(PKG_BUILD_DIR)/Module.symvers.tmp; }; then \\"
+			print "\t\t\ttrue; \\"
+			print "\t\telse \\"
+			print "\t\t\tgrep -Ev \047^[^[:blank:]]+[[:blank:]]+[^[:blank:]]+[[:blank:]]+/\047 \"$$$$symfile\" >> $(PKG_BUILD_DIR)/Module.symvers.tmp || true; \\"
+			print "\t\tfi; \\"
+			print "\tdone; \\"
+			print "\tsort -u $(PKG_BUILD_DIR)/Module.symvers.tmp > $(PKG_BUILD_DIR)/Module.symvers 2>/dev/null || : > $(PKG_BUILD_DIR)/Module.symvers; \\"
+			print "\tmkdir -p $(PKG_SYMVERS_DIR); \\"
+			print "\tmv $(PKG_BUILD_DIR)/Module.symvers $(PKG_SYMVERS_DIR)/$(PKG_NAME).symvers"
+			in_blk = 1
+			next
+		}
+		in_blk && /^endef$/ {
+			in_blk = 0
+			print
+			next
+		}
+		!in_blk { print }
+	' "$kernel_mk" >"$kernel_mk.tmp" && mv "$kernel_mk.tmp" "$kernel_mk"
+}
+skd840n_fix_linux73_symvers .
 # Native sysupgrade and standalone images must use the same compressor.
 cp "$SCRIPT_DIR/../tools/mkgzip.py" scripts/skd840n-mkgzip.py
 [ -f configs/zte_zx279133_sr1010_initramfs.config ] || { echo "no sr1010 base config" >&2; exit 1; }

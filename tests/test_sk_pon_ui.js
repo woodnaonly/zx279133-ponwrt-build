@@ -36,15 +36,21 @@ function hasClass(node, cls) {
 
 function fixture(scenario) {
 	const modules = {}, maps = [], polls = [], execCalls = [], uciCalls = [];
-	const configs = scenario.network || {};
+	const pkgConfigs = {network: scenario.network || {}, pon: scenario.ponUci || {}};
+	let addSeq = 0;
 	const uci = {
 		load: async () => {},
-		get: (config, section, option) => (configs[section] || {})[option],
+		get: (config, section, option) => ((pkgConfigs[config] || pkgConfigs.network)[section] || {})[option],
+		add: (config, type) => {
+			const sid = `cfg_${config}_${++addSeq}`;
+			uciCalls.push(['add', config, type, sid]);
+			return sid;
+		},
 		set: (config, section, option, val) => { uciCalls.push(['set', config, section, option, val]); },
 		unset: (config, section, option) => { uciCalls.push(['unset', config, section, option]); },
 		save: async () => { uciCalls.push(['save']); },
 		apply: async () => { uciCalls.push(['apply']); },
-		sections: (config, type) => Object.entries(configs).filter(([, s]) => s['.type'] === type).map(([name, s]) => ({'.name': name, ...s}))
+		sections: (config, type) => Object.entries(pkgConfigs[config] || pkgConfigs.network).filter(([, s]) => s['.type'] === type).map(([name, s]) => ({'.name': name, ...s}))
 	};
 	const form = {Map: class {
 		constructor(...args) { this.args = args; this.sections = []; maps.push(this); }
@@ -249,6 +255,51 @@ assert.equal(views.length, 9);
 		['unset', 'sk_wan', 'wan', 'exclude'],
 		['save'],
 		['commit', 'sk_wan']
+	]);
+
+	// ZWRT round-5: config.js PON MAC single source of truth in /etc/config/network (eth0 device)
+	const macFixNew = fixture({
+		pon: {...state, ports: [{name: 'eth0', mac: '02:aa:bb:cc:dd:ee'}]},
+		network: {},
+		ponUci: {pon: {mac_address: '02:11:22:33:44:66'}}
+	});
+	const macPageNew = macFixNew.load('view/skd840n/config');
+	await macPageNew.render(await macPageNew.load());
+	const macOptNew = macFixNew.maps[0].sections[0].options.find(o => o.name === 'mac_address');
+	assert.equal(macOptNew.placeholder, '02:aa:bb:cc:dd:ee');
+	assert.equal(macOptNew.cfgvalue('pon'), '02:11:22:33:44:66');
+	assert.equal(macOptNew.validate('pon', ''), true);
+	assert.equal(macOptNew.validate('pon', '02-11-22-33-44-55'), true);
+	assert.notEqual(macOptNew.validate('pon', '00:00:00:00:00:00'), true);
+	assert.notEqual(macOptNew.validate('pon', 'ff:ff:ff:ff:ff:ff'), true);
+	assert.notEqual(macOptNew.validate('pon', '01:22:33:44:55:66'), true);
+	macOptNew.write('pon', '02-11-22-33-44-55');
+	assert.deepEqual(macFixNew.uciCalls, [
+		['add', 'network', 'device', 'cfg_network_1'],
+		['set', 'network', 'cfg_network_1', 'name', 'eth0'],
+		['set', 'network', 'cfg_network_1', 'macaddr', '02:11:22:33:44:55'],
+		['unset', 'pon', 'pon', 'mac_address']
+	]);
+
+	const macFixExist = fixture({
+		pon: state,
+		network: {dev_eth0: {'.type': 'device', name: 'eth0', macaddr: '02:de:ad:be:ef:01'}},
+		ponUci: {pon: {mac_address: '02:11:22:33:44:66'}}
+	});
+	const macPageExist = macFixExist.load('view/skd840n/config');
+	await macPageExist.render(await macPageExist.load());
+	const macOptExist = macFixExist.maps[0].sections[0].options.find(o => o.name === 'mac_address');
+	assert.equal(macOptExist.cfgvalue('pon'), '02:de:ad:be:ef:01');
+	macOptExist.write('pon', '02:aa:bb:cc:dd:ff');
+	assert.deepEqual(macFixExist.uciCalls, [
+		['set', 'network', 'dev_eth0', 'macaddr', '02:aa:bb:cc:dd:ff'],
+		['unset', 'pon', 'pon', 'mac_address']
+	]);
+	macFixExist.uciCalls.length = 0;
+	macOptExist.remove('pon');
+	assert.deepEqual(macFixExist.uciCalls, [
+		['unset', 'network', 'dev_eth0', 'macaddr'],
+		['unset', 'pon', 'pon', 'mac_address']
 	]);
 
 	console.log(`PASS: ${renders} view renders, menu routes, refresh, protocol discovery, cpufreq control, read-only and credential redaction`);
