@@ -1873,6 +1873,52 @@ jobs:
           fi
           exit "$rc"
 
+      # The recovery web flasher (zrec) must be staged, executable, hooked into
+      # preinit, and listed in the manifest for initramfs RAM images, and must
+      # never be present in released flash images.
+      - name: 'Gate: zrec delivery'
+        run: |
+          set -euo pipefail
+          ROOT=$(find openwrt/build_dir -maxdepth 3 -type d -name root-zte | head -1)
+          test -n "$ROOT" || { echo "::error::no staged root-zte image"; exit 1; }
+          MAN=$(find openwrt/bin/targets -name '*.manifest' | head -1)
+          want="usr/sbin/zrec usr/sbin/zrec-run usr/libexec/zrec-ops usr/libexec/zrec-bringup lib/preinit/85_zrec etc/rc.d/S21zrec www/zrec/index.html"
+          noexec="lib/preinit/85_zrec www/zrec/index.html"
+          if [ "${{ matrix.mode }}" = initramfs ]; then
+            for f in $want; do
+              test -f "$ROOT/$f" || { echo "::error::$f is missing from staged initramfs root"; exit 1; }
+            done
+            for f in $want; do
+              case " $noexec " in *" $f "*) continue ;; esac
+              test -x "$ROOT/$f" || { echo "::error::$f lost its exec bit ($(ls -l "$ROOT/$f"))"; exit 1; }
+            done
+            grep -aq '/www/zrec/index.html' "$ROOT/usr/sbin/zrec" || {
+              echo "::error::the compiled zrec does not reference /www/zrec/index.html"; exit 1; }
+            P="$ROOT/lib/preinit/85_zrec"
+            grep -q 'boot_hook_add failsafe zrec_recovery' "$P" || {
+              echo "::error::85_zrec does not register the failsafe hook"; exit 1; }
+            grep -q 'boot_hook_add preinit_main zrec_recovery' "$P" || {
+              echo "::error::85_zrec does not register preinit_main"; exit 1; }
+            grep -q 'zrec-bringup' "$P" || {
+              echo "::error::85_zrec no longer calls zrec-bringup"; exit 1; }
+            sh -n "$P"
+            sh -n "$ROOT/usr/libexec/zrec-bringup"
+            sh -n "$ROOT/etc/rc.d/S21zrec"
+            if [ -n "$MAN" ]; then
+              grep -qw zrec "$MAN" || {
+                echo "::error::zrec is staged but missing from image manifest $MAN"; exit 1; }
+            fi
+            echo "PASS: zrec recovery service is staged, executable, hooked, and listed for initramfs"
+          else
+            if [ -e "$ROOT/usr/sbin/zrec" ] || [ -e "$ROOT/www/zrec/index.html" ]; then
+              echo "::error::flash mode staged zrec files - a released root must not ship a flasher"; exit 1
+            fi
+            if [ -n "$MAN" ] && grep -qw zrec "$MAN"; then
+              echo "::error::the flash rootfs manifest selects zrec"; exit 1
+            fi
+            echo "PASS: flash mode contains no zrec, as intended"
+          fi
+
       # Validate the native sysupgrade image and export its members.
       # This is the release line's own tool: it checks the fwtool metadata
       # and its CRC, the board's compatibility string, that every member

@@ -163,7 +163,7 @@ for const in re.findall(r'#define\s+(PAGE|OPS|RUNNER)\s+"([^"]+)"', SERVER):
 
 # The delivery gate in the build workflow must look for exactly what the package
 # installs; otherwise it passes on files nobody shipped, or fails on a rename.
-wf = (PKG.parents[3] / ".github/workflows/build-sk-d840n.yml").read_text(encoding="utf-8")
+wf = (PKG.parents[3] / ".github/workflows/build-sk-d840n-73.yml").read_text(encoding="utf-8")
 m = re.search(r'want="([^"]*zrec[^"]*)"', wf)
 check("build workflow carries a zrec delivery gate", bool(m), "")
 if m:
