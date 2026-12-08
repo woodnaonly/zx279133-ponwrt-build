@@ -906,6 +906,150 @@ def test_new_zwrt_adoptions_round6() -> None:
             assert expected_trim in out
 
 
+def test_new_zwrt_adoptions_round7() -> None:
+    sh = find_sh()
+
+    # 1. rpcd ACL grants write.ubus.uci = ["commit"] without widening write.uci
+    acl_path = (
+        REPO
+        / "overlays/package/luci-app-sk-d840n-pon/root/usr/share/rpcd/acl.d/luci-app-sk-d840n-pon.json"
+    )
+    acl = json.loads(acl_path.read_text(encoding="utf-8"))
+    pon_write = acl["luci-app-sk-d840n-pon"]["write"]
+    assert pon_write["ubus"]["uci"] == ["commit"], f"unexpected write.ubus.uci: {pon_write}"
+    assert pon_write["uci"] == ["pon", "network", "sk_wan"]
+
+    # 2. zxpond.keep uses LF and preserves both /etc/config/pon and /etc/pon/identity
+    keep_path = REPO / "overlays/package/utils/zxpond/files/zxpond.keep"
+    keep_raw = keep_path.read_bytes()
+    assert not keep_raw.startswith(b"\xef\xbb\xbf"), "zxpond.keep must not have UTF-8 BOM"
+    assert b"\r" not in keep_raw, "zxpond.keep must use LF line endings"
+    keep_lines = [ln.strip() for ln in keep_raw.decode("utf-8").splitlines() if ln.strip()]
+    assert "/etc/config/pon" in keep_lines, f"missing /etc/config/pon in {keep_lines}"
+    assert "/etc/pon/identity" in keep_lines, f"missing /etc/pon/identity in {keep_lines}"
+
+    # 3. zxpond/Makefile declares Package/zxpond/conffiles and installs /lib/upgrade/keep.d/zxpond
+    mk_path = REPO / "overlays/package/utils/zxpond/Makefile"
+    mk_txt = mk_path.read_text(encoding="utf-8")
+    assert "define Package/zxpond/conffiles" in mk_txt
+    assert "/etc/pon/identity" in mk_txt
+    assert "$(1)/lib/upgrade/keep.d" in mk_txt
+    assert "$(1)/lib/upgrade/keep.d/zxpond" in mk_txt
+
+    # 4. check-sk-d840n-management.sh checks lib/upgrade/keep.d/zxpond and passes sh -n
+    mgmt_path = REPO / "scripts/check-sk-d840n-management.sh"
+    mgmt_raw = mgmt_path.read_bytes()
+    assert b"\r" not in mgmt_raw, "check-sk-d840n-management.sh must use LF line endings"
+    res = subprocess.run([sh, "-n", str(mgmt_path)], capture_output=True, text=True)
+    assert res.returncode == 0, f"sh -n failed for check-sk-d840n-management.sh: {res.stderr}"
+    assert "lib/upgrade/keep.d/zxpond" in mgmt_raw.decode("utf-8")
+
+    # 5. zxpond.init syntax and sandboxed migration failure rollback
+    init_path = REPO / "overlays/package/utils/zxpond/files/zxpond.init"
+    init_raw = init_path.read_bytes()
+    assert b"\r" not in init_raw, "zxpond.init must use LF line endings"
+    res = subprocess.run([sh, "-n", str(init_path)], capture_output=True, text=True)
+    assert res.returncode == 0, f"sh -n failed for zxpond.init: {res.stderr}"
+    init_txt = init_raw.decode("utf-8")
+
+    helper_start = init_txt.index("is_valid_unicast_mac() {")
+    helper_end = init_txt.index("\nstart_service() {", helper_start)
+    helper_body = init_txt[helper_start:helper_end]
+
+    def run_mig_failure(fail_on: str, pre_existing_eth0: bool = False) -> tuple[str, str, list[str]]:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            pon_f = tdp / "pon_mac"
+            sec_f = tdp / "sections"
+            log_f = tdp / "uci.log"
+            pon_f.write_text("02:11:22:33:44:55\n", encoding="utf-8", newline="\n")
+            if pre_existing_eth0:
+                sec_f.write_text("@device[0]:eth0\n", encoding="utf-8", newline="\n")
+            else:
+                sec_f.write_text("", encoding="utf-8", newline="\n")
+            harness = tdp / "mig_fail.sh"
+            harness.write_text(
+                "#!/bin/sh\n"
+                f'PON_F="{pon_f.as_posix()}"\n'
+                f'SEC_F="{sec_f.as_posix()}"\n'
+                f'LOG_F="{log_f.as_posix()}"\n'
+                f'FAIL_ON="{fail_on}"\n'
+                "uci() {\n"
+                '  if [ "$1" = "-q" ]; then shift; fi\n'
+                '  cmd="$1"; shift\n'
+                '  printf "%s %s\\n" "$cmd" "$*" >> "$LOG_F"\n'
+                '  case "$cmd" in\n'
+                "    get)\n"
+                '      case "$1" in\n'
+                '        pon.pon.mac_address) [ -f "$PON_F" ] && cat "$PON_F" || return 1 ;;\n'
+                '        network.@device\\[0\\]) grep -Fq "@device[0]:" "$SEC_F" && echo device || return 1 ;;\n'
+                '        network.@device\\[0\\].name) grep -Fqx "@device[0]:eth0" "$SEC_F" && echo eth0 || return 1 ;;\n'
+                '        network.@device\\[0\\].macaddr) return 1 ;;\n'
+                "        *) return 1 ;;\n"
+                "      esac ;;\n"
+                "    add)\n"
+                '      printf "cfg_new:\\n" >> "$SEC_F"\n'
+                '      echo "cfg_new"\n'
+                "      ;;\n"
+                "    set)\n"
+                '      case "$1" in\n'
+                '        network.*.name=eth0)\n'
+                '          [ "$FAIL_ON" = "set_name" ] && return 1\n'
+                '          sec="${1#network.}"; sec="${sec%.name=eth0}"\n'
+                '          grep -Fv "${sec}:" "$SEC_F" > "${SEC_F}.tmp" || true\n'
+                '          printf "%s:eth0\\n" "$sec" >> "${SEC_F}.tmp"\n'
+                '          mv "${SEC_F}.tmp" "$SEC_F"\n'
+                "          ;;\n"
+                '        network.*.macaddr=*)\n'
+                '          [ "$FAIL_ON" = "set_mac" ] && return 1\n'
+                "          ;;\n"
+                "      esac ;;\n"
+                "    delete)\n"
+                '      if [ "$1" = "pon.pon.mac_address" ]; then\n'
+                '        rm -f "$PON_F"\n'
+                "      else\n"
+                '        sec="${1#network.}"\n'
+                '        grep -Fv "${sec}:" "$SEC_F" > "${SEC_F}.tmp" || true\n'
+                '        mv "${SEC_F}.tmp" "$SEC_F"\n'
+                "      fi ;;\n"
+                "    commit)\n"
+                '      [ "$1" = "network" ] && [ "$FAIL_ON" = "commit" ] && return 1\n'
+                "      return 0 ;;\n"
+                "  esac\n"
+                "}\n"
+                + helper_body
+                + "\nmigrate_legacy_pon_mac\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            env = os.environ.copy()
+            env["PATH"] = str(Path(sh).parent) + os.pathsep + env.get("PATH", "")
+            r = subprocess.run([sh, str(harness)], capture_output=True, text=True, env=env)
+            assert r.returncode == 0, f"migrate_legacy_pon_mac ({fail_on}) failed: {r.stderr}"
+            pon_out = pon_f.read_text(encoding="utf-8").strip() if pon_f.exists() else ""
+            sec_out = sec_f.read_text(encoding="utf-8").strip() if sec_f.exists() else ""
+            log_lines = log_f.read_text(encoding="utf-8").splitlines() if log_f.exists() else []
+            return pon_out, sec_out, log_lines
+
+    # 5a. Failing uci set network.$sec.name=eth0 on a newly created device section
+    #     must preserve pon.pon.mac_address and delete the newly created unnamed section.
+    pon_out, sec_out, log_lines = run_mig_failure("set_name", pre_existing_eth0=False)
+    assert pon_out == "02:11:22:33:44:55", f"pon.pon.mac_address was deleted on set_name failure: {log_lines}"
+    assert sec_out == "", f"unnamed device section leaked on set_name failure: {sec_out!r} ({log_lines})"
+    assert "delete network.cfg_new" in log_lines, f"expected cleanup of network.cfg_new: {log_lines}"
+
+    # 5b. Failing uci commit network on a newly created device section also rolls back cleanly.
+    pon_out, sec_out, log_lines = run_mig_failure("commit", pre_existing_eth0=False)
+    assert pon_out == "02:11:22:33:44:55", f"pon.pon.mac_address was deleted on commit failure: {log_lines}"
+    assert sec_out == "", f"device section leaked on commit failure: {sec_out!r}"
+    assert "delete network.cfg_new" in log_lines
+
+    # 5c. Pre-existing eth0 section must NOT be deleted if a subsequent uci set fails.
+    pon_out, sec_out, log_lines = run_mig_failure("set_mac", pre_existing_eth0=True)
+    assert pon_out == "02:11:22:33:44:55"
+    assert sec_out == "@device[0]:eth0", f"pre-existing eth0 section was deleted: {sec_out!r}"
+
+
 def main() -> int:
     tests = (
         test_local_manifest_and_patches,
@@ -920,6 +1064,7 @@ def main() -> int:
         test_new_zwrt_adoptions_round4,
         test_new_zwrt_adoptions_round5,
         test_new_zwrt_adoptions_round6,
+        test_new_zwrt_adoptions_round7,
     )
     for fn in tests:
         fn()

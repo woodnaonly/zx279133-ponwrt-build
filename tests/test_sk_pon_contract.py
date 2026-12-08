@@ -38,7 +38,7 @@ for role_name, role in acl.items():
 # allowlisted helper binary. Nothing else: no other section, no other program, no wildcard.
 assert acl["luci-app-sk-d840n-pon"]["write"] == {
     "uci": ["pon", "network", "sk_wan"],
-    "ubus": {"file": ["exec"]},
+    "ubus": {"file": ["exec"], "uci": ["commit"]},
     "file": ROLE_ALLOWED_EXEC["luci-app-sk-d840n-pon"],
 }
 assert acl["luci-skd840n-system"]["write"] == {
@@ -65,6 +65,71 @@ for resource in PACKAGE.rglob("*"):
     if resource.suffix == ".js":
         for program in re.findall(r"/usr/(?:s?bin|libexec)/[A-Za-z0-9._-]+", source):
             assert program in ALLOWED_EXEC, (resource, program)
+
+# Static cross-check: every frontend rpc.declare({ object, method }) under htdocs/**/*.js
+# must be explicitly granted in luci-app-sk-d840n-pon.json (read.ubus or write.ubus),
+# preventing -32002 Access denied regressions when new RPC calls are introduced.
+# Exception: view/system/led-trigger/usbport.js is a luci-mod-system LED trigger plugin
+# whose ("luci", "getUSBDevices") call is authorized by upstream luci-mod-system.json.
+UPSTREAM_ACL_RPC = {
+    "htdocs/luci-static/resources/view/system/led-trigger/usbport.js": {("luci", "getUSBDevices")},
+}
+granted_ubus = {
+    (obj, method)
+    for role in acl.values()
+    for access in ("read", "write")
+    for obj, methods in role.get(access, {}).get("ubus", {}).items()
+    for method in methods
+}
+
+
+def _iter_rpc_declarations(js_source: str):
+    for match in re.finditer(r"rpc\.declare\s*\(\s*\{", js_source):
+        idx = match.end() - 1
+        depth = 0
+        quote = None
+        escaped = False
+        end = None
+        while idx < len(js_source):
+            ch = js_source[idx]
+            if quote:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+            else:
+                if ch in ("'", '"'):
+                    quote = ch
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = idx + 1
+                        break
+            idx += 1
+        assert end is not None, "unterminated rpc.declare({...}) literal"
+        body = js_source[match.end() - 1 : end]
+        obj_m = re.search(r"\bobject\s*:\s*(['\"])([^'\"]+)\1", body)
+        meth_m = re.search(r"\bmethod\s*:\s*(['\"])([^'\"]+)\1", body)
+        assert obj_m and meth_m, f"rpc.declare missing literal object/method: {body}"
+        yield obj_m.group(2), meth_m.group(2)
+
+
+declared_rpcs = set()
+for js_file in sorted((PACKAGE / "htdocs").rglob("*.js")):
+    rel_posix = js_file.relative_to(PACKAGE).as_posix()
+    exempt = UPSTREAM_ACL_RPC.get(rel_posix, set())
+    for obj, method in _iter_rpc_declarations(js_file.read_text(encoding="utf-8")):
+        declared_rpcs.add((obj, method))
+        if (obj, method) in exempt:
+            continue
+        assert (obj, method) in granted_ubus, (
+            f"{rel_posix} declares ubus {obj}.{method} not granted in luci-app-sk-d840n-pon.json"
+        )
+assert ("uci", "commit") in declared_rpcs, "expected uci.commit rpc.declare in frontend JS"
 configure = (ROOT / "scripts/configure-sk-d840n.sh").read_text(encoding="utf-8")
 # include/scan.mk scans recipe text before evaluating luci.mk. Without this
 # signature a custom LuCI package disappears entirely, not merely as '=n'.

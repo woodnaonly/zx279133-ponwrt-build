@@ -17,7 +17,7 @@ skd840n_check_theme_image "$ROOT" "$MANIFEST"
 python3 tools/check-sk-mtd-rw.py --tree "$TREE" --root "$ROOT" --manifest "$MANIFEST"
 python3 tools/check-sk-offload.py --root "$ROOT" --manifest "$MANIFEST"
 [ -L "$ROOT/etc/rc.d/S96zxpond" ] || { echo 'Protocol daemon is not enabled in the image'; exit 1; }
-for file in usr/sbin/zxpond etc/init.d/zxpond sbin/fw4 etc/init.d/firewall etc/config/firewall \
+for file in usr/sbin/zxpond etc/init.d/zxpond lib/upgrade/keep.d/zxpond sbin/fw4 etc/init.d/firewall etc/config/firewall \
 	usr/sbin/nft usr/share/rpcd/ucode/luci.skd840n-pon usr/share/rpcd/ucode/luci.skd840n-system \
 	usr/share/rpcd/acl.d/luci-app-sk-d840n-pon.json usr/share/luci/menu.d/luci-app-sk-d840n-pon.json \
 	www/luci-static/resources/skd840n/ui.js www/luci-static/resources/skd840n/cpufreq.js \

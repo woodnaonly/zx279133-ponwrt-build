@@ -57,9 +57,9 @@
       "path": "src/oam/ctc.rs",
       "upstream_path": "airoha-pon-daemons/src/src/oam/ctc.rs",
       "upstream_blob": "58cf5d07a0ee92c1dc8a063a5516080f4aa4bb45",
-      "local_blob": "71d058ade623e62a51504f6b3cd17a58461a345a",
-      "local_sha256": "4453a17a5b18b1d8c14b74fd6c5055b971da7e15feb5cd1d6d232d6503320cc3",
-      "local_changes": "修复 CTC Extended Variable ONU-SN (c7/0001) 返回 38B/54B（ZWRT d696ec3）；新增 reset() 供发现重启复位，静默忽略非 CTC OUI 的 0xfe Info TLV 并兼容 7B ext_ver=0 探测帧（ZWRT #47）"
+      "local_blob": "0e8b16d6550de73ae4ce939226baee81ca630d03",
+      "local_sha256": "4bb10ada9ea7fd9e07f015552c4b097634777c80379acba02a5e16b86e0e8af8",
+      "local_changes": "修复 CTC Extended Variable ONU-SN (c7/0001) 返回 38B/54B（ZWRT d696ec3）；新增 reset() 供发现重启复位，静默忽略非 CTC OUI 的 0xfe Info TLV 并兼容 7B ext_ver=0 探测帧（ZWRT #47）；修复空 LOID 时收到 AUTH_REQUEST 改为回复 Auth NAK (desired=0x00) 并补充单元测试（ZWRT e63beae5）"
     },
     {
       "path": "src/oam/frame.rs",

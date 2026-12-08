@@ -296,16 +296,21 @@ impl CtcSession {
 
                 let mut response = Writer::new();
                 response.u8(AUTH_RESPONSE);
-                if auth_type == AUTH_TYPE_LOID_PASSWORD {
+                if auth_type == AUTH_TYPE_LOID_PASSWORD && !config.loid.is_empty() {
                     response.be16(0x0025);
                     response.u8(AUTH_TYPE_LOID_PASSWORD);
                     // CTC stores the LOID right-aligned in a 24-byte field.
                     response.bytes(&fixed_width_right(&config.loid, 24));
                     response.bytes(&fixed_width(&config.loid_password, 12));
                 } else {
+                    let desired = if config.loid.is_empty() {
+                        0x00
+                    } else {
+                        AUTH_TYPE_LOID_PASSWORD
+                    };
                     response.be16(2);
                     response.u8(AUTH_TYPE_NAK);
-                    response.u8(AUTH_TYPE_LOID_PASSWORD);
+                    response.u8(desired);
                 }
                 Ok(OrgOutcome {
                     response: Some(with_org_header(
@@ -721,5 +726,82 @@ mod tests {
             "CTC SET object=global branch=0xc7 leaf=0x0022 length=1 result=0x86 value=00"
         );
         assert_eq!(session.unsupported_requests, 1);
+    }
+
+    #[test]
+    fn empty_loid_replies_auth_nak_with_zero_desired_type() {
+        let config = OamConfig::default();
+        assert!(config.loid.is_empty());
+
+        for request in [
+            &[AUTH_REQUEST, 0x00, 0x01, AUTH_TYPE_LOID_PASSWORD][..],
+            &[AUTH_REQUEST, 0x01, 0x01][..],
+            &[AUTH_REQUEST, 0x00, 0x01, 0x03][..],
+        ] {
+            let mut session = CtcSession::new();
+            let outcome = session
+                .handle_authentication(request, &config)
+                .expect("valid auth request");
+            let response = outcome.response.expect("NAK response");
+            assert_eq!(
+                &response[..4],
+                &[
+                    config.ctc_oui[0],
+                    config.ctc_oui[1],
+                    config.ctc_oui[2],
+                    OPCODE_AUTHENTICATION,
+                ]
+            );
+            assert_eq!(&response[4..], &[0x02, 0x00, 0x02, 0x02, 0x00]);
+        }
+    }
+
+    #[test]
+    fn non_empty_loid_replies_loid_response_and_nak_desires_loid() {
+        let mut config = OamConfig::default();
+        config.loid = b"12345678".to_vec();
+        config.loid_password = b"secret".to_vec();
+
+        let mut session = CtcSession::new();
+        let loid_req = [AUTH_REQUEST, 0x00, 0x01, AUTH_TYPE_LOID_PASSWORD];
+        let loid_resp = session
+            .handle_authentication(&loid_req, &config)
+            .expect("valid LOID auth request")
+            .response
+            .expect("LOID response");
+        assert_eq!(
+            &loid_resp[..4],
+            &[
+                config.ctc_oui[0],
+                config.ctc_oui[1],
+                config.ctc_oui[2],
+                OPCODE_AUTHENTICATION,
+            ]
+        );
+        let body = &loid_resp[4..];
+        assert_eq!(body.len(), 40);
+        assert_eq!(
+            &body[..4],
+            &[AUTH_RESPONSE, 0x00, 0x25, AUTH_TYPE_LOID_PASSWORD]
+        );
+        assert_eq!(&body[4..28], &fixed_width_right(b"12345678", 24));
+        assert_eq!(&body[28..40], &fixed_width(b"secret", 12));
+
+        let other_req = [AUTH_REQUEST, 0x00, 0x01, 0x03];
+        let nak_resp = session
+            .handle_authentication(&other_req, &config)
+            .expect("valid non-LOID auth request")
+            .response
+            .expect("NAK response");
+        assert_eq!(
+            &nak_resp[4..],
+            &[
+                AUTH_RESPONSE,
+                0x00,
+                0x02,
+                AUTH_TYPE_NAK,
+                AUTH_TYPE_LOID_PASSWORD,
+            ]
+        );
     }
 }

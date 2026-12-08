@@ -20,6 +20,10 @@ define Package/zxpond/description
   missing optical activation, RX and integrity-key integration explicitly.
 endef
 
+define Package/zxpond/conffiles
+/etc/pon/identity
+endef
+
 # The sole daemon links the Rust engine statically; host tests use the same FFI.
 define Build/Compile
 	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) -Os -Wall -Wextra -Werror \
@@ -29,10 +33,11 @@ define Build/Compile
 endef
 
 define Package/zxpond/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/pon $(1)/etc/init.d
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/pon $(1)/etc/init.d $(1)/lib/upgrade/keep.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zxpond $(1)/usr/sbin/zxpond
 	$(INSTALL_DATA) -m0600 ./files/identity $(1)/etc/pon/identity
 	$(INSTALL_BIN) ./files/zxpond.init $(1)/etc/init.d/zxpond
+	$(INSTALL_DATA) ./files/zxpond.keep $(1)/lib/upgrade/keep.d/zxpond
 endef
 
 $(eval $(call BuildPackage,zxpond))

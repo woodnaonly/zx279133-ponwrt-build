@@ -16,7 +16,10 @@
     },
     "write": {
       "uci": ["pon", "network", "sk_wan"],
-      "ubus": { "file": ["exec"] },
+      "ubus": {
+        "file": ["exec"],
+        "uci": ["commit"]
+      },
       "file": { "/usr/libexec/sk-wan-switch": ["exec"] }
     }
   },

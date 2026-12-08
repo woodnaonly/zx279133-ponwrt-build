@@ -44,12 +44,15 @@ migrate_legacy_pon_mac() {
 	fi
 	if is_valid_unicast_mac "$legacy"; then
 		norm=$(normalize_mac "$legacy")
+		created=0
 		if [ -z "$sec" ]; then
 			sec=$(uci add network device 2>/dev/null)
-			[ -n "$sec" ] && uci set "network.$sec.name=eth0"
+			[ -n "$sec" ] && created=1
 		fi
-		if [ -n "$sec" ] && uci set "network.$sec.macaddr=$norm" && uci commit network; then
+		if [ -n "$sec" ] && uci set "network.$sec.name=eth0" && uci set "network.$sec.macaddr=$norm" && uci commit network; then
 			uci -q delete pon.pon.mac_address && uci commit pon
+		elif [ "$created" = 1 ]; then
+			uci -q delete "network.$sec" || true
 		fi
 	fi
 }
