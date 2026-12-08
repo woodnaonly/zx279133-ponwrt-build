@@ -427,7 +427,7 @@ index 453e4bc..eb9b088 100644
  	led_trigger_unregister_simple(eth->los_trigger);
  }
  
-@@ -290,7 +341,141 @@ static void zx279133_pon_cleanup(void *data)
+@@ -290,7 +341,178 @@ static void zx279133_pon_cleanup(void *data)
  
  	/* Stop optical callbacks before tearing down the PON trigger/state. */
  	cancel_delayed_work_sync(&eth->pon_led_work);
@@ -470,13 +470,17 @@ index 453e4bc..eb9b088 100644
 +					    bool epon_10g_us)
 +{
 +	struct zx279133_eth *eth = ctx;
++	bool already_locked;
 +	int ret;
 +
 +	if (!eth)
 +		return -EINVAL;
-+	mutex_lock(&eth->datapath_lock);
++	already_locked = (READ_ONCE(eth->pon_reinit_owner) == current);
++	if (!already_locked)
++		mutex_lock(&eth->datapath_lock);
 +	ret = zx279133_pon_sync_wan_mode(eth, pon_mode, epon_10g_us);
-+	mutex_unlock(&eth->datapath_lock);
++	if (!already_locked)
++		mutex_unlock(&eth->datapath_lock);
 +	return ret;
 +}
 +
@@ -484,24 +488,44 @@ index 453e4bc..eb9b088 100644
 +						 u8 llid)
 +{
 +	struct zx279133_eth *eth = ctx;
++	bool already_locked;
 +
 +	if (!eth)
 +		return;
-+	mutex_lock(&eth->datapath_lock);
++	if (llid == ZX279133_PON_REINIT_LOCK_LLID) {
++		if (quiesce) {
++			zx279133_flow_offload_lock(eth);
++			mutex_lock(&eth->datapath_lock);
++			WRITE_ONCE(eth->pon_reinit_owner, current);
++		} else if (READ_ONCE(eth->pon_reinit_owner) == current) {
++			WRITE_ONCE(eth->pon_reinit_owner, NULL);
++			mutex_unlock(&eth->datapath_lock);
++			zx279133_flow_offload_unlock(eth);
++		}
++		return;
++	}
++	already_locked = (READ_ONCE(eth->pon_reinit_owner) == current);
++	if (!already_locked)
++		mutex_lock(&eth->datapath_lock);
 +	zx279133_tm_epon_usch_quiesce(eth, quiesce, llid);
-+	mutex_unlock(&eth->datapath_lock);
++	if (!already_locked)
++		mutex_unlock(&eth->datapath_lock);
 +}
 +
 +static int zx279133_pon_hw_cb_set_red_fec(void *ctx, bool enable)
 +{
 +	struct zx279133_eth *eth = ctx;
++	bool already_locked;
 +
 +	if (!eth)
 +		return -EINVAL;
-+	mutex_lock(&eth->datapath_lock);
++	already_locked = (READ_ONCE(eth->pon_reinit_owner) == current);
++	if (!already_locked)
++		mutex_lock(&eth->datapath_lock);
 +	if (eth->hardware_prepared)
 +		writel(enable ? 1U : 0U, eth->base + ZX279133_RED_10G_US_FEC_EN);
-+	mutex_unlock(&eth->datapath_lock);
++	if (!already_locked)
++		mutex_unlock(&eth->datapath_lock);
 +	return 0;
 +}
 +
@@ -527,13 +551,21 @@ index 453e4bc..eb9b088 100644
 +static void zx279133_pon_hw_cb_flush_offload(void *ctx)
 +{
 +	struct zx279133_eth *eth = ctx;
++	bool already_locked;
 +
 +	if (!eth)
 +		return;
-+	mutex_lock(&eth->datapath_lock);
++	already_locked = (READ_ONCE(eth->pon_reinit_owner) == current);
++	if (!already_locked) {
++		zx279133_flow_offload_lock(eth);
++		mutex_lock(&eth->datapath_lock);
++	}
 +	if (eth->hardware_prepared)
 +		zx279133_flow_offload_flush(eth);
-+	mutex_unlock(&eth->datapath_lock);
++	if (!already_locked) {
++		mutex_unlock(&eth->datapath_lock);
++		zx279133_flow_offload_unlock(eth);
++	}
 +}
 +
 +static int zx279133_pon_hw_cb_get_opsd_state(void *ctx)
@@ -554,8 +586,11 @@ index 453e4bc..eb9b088 100644
 +	if (!diag)
 +		return;
 +	memset(diag, 0, sizeof(*diag));
-+	if (!eth || !eth->base || !READ_ONCE(eth->hardware_prepared))
++	if (!eth)
 +		return;
++	mutex_lock(&eth->datapath_lock);
++	if (!eth->base || !eth->hardware_prepared)
++		goto out_unlock;
 +	idm = eth->base + ZX279133_IDM_BASE;
 +	diag->uopc_tcont_cmd = readl(eth->base + ZX279133_UOPC_TCONT_CMD);
 +	diag->uopc_fifo_sel0 = readl(eth->base + ZX279133_UOPC_FIFO_SELECT0);
@@ -567,10 +602,12 @@ index 453e4bc..eb9b088 100644
 +	diag->idm_cfg44 = readl(idm + 0x0044);
 +	diag->idm_cfg50 = readl(idm + 0x0050);
 +	diag->idm_cfg5c0 = readl(idm + 0x05c0);
++out_unlock:
++	mutex_unlock(&eth->datapath_lock);
  }
  
  static void zx279133_pon_led_work(struct work_struct *work)
-@@ -304,10 +489,8 @@ static void zx279133_pon_led_work(struct work_struct *work)
+@@ -304,10 +526,8 @@ static void zx279133_pon_led_work(struct work_struct *work)
  		return;
  
  	rxsd = gpiod_get_value_cansleep(eth->opsd_gpio);
@@ -582,7 +619,7 @@ index 453e4bc..eb9b088 100644
  
  	queue_delayed_work(system_dfl_wq, &eth->pon_led_work, msecs_to_jiffies(200));
  }
-@@ -393,6 +576,22 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+@@ -393,6 +613,22 @@ static int zx279133_eth_probe(struct platform_device *pdev)
  		dev_warn(dev, "LOS LED trigger unavailable\n");
  	led_trigger_event(eth->los_trigger, LED_FULL);
  
@@ -605,7 +642,7 @@ index 453e4bc..eb9b088 100644
  	ret = devm_add_action_or_reset(dev, zx279133_pon_led_cancel, eth);
  	if (ret)
  		return ret;
-@@ -820,7 +1019,29 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+@@ -820,7 +1056,29 @@ static int zx279133_eth_probe(struct platform_device *pdev)
  	ret = devm_register_netdev(dev, ndev);
  	if (ret)
  		return dev_err_probe(dev, ret, "failed to register netdev\n");
@@ -698,6 +735,8 @@ index d96941c..11a8c07 100644
  			goto drop;
  	}
  
+ 	if (skb_linearize(skb))
+ 		goto drop;
 +	pon_tx = (ndev == hw_ndev) && zx279133_pon_hw_is_active();
 +	if (pon_tx) {
 +		int fix_ret = zx279133_pon_hw_tx_vlan_fixup(&skb);
@@ -711,8 +750,6 @@ index d96941c..11a8c07 100644
 +		}
 +	}
 +
- 	if (skb_linearize(skb))
- 		goto drop;
  	if (skb->ip_summed == CHECKSUM_PARTIAL) {
 -		hw_csum = zx279133_tx_hw_csum &&
 +		hw_csum = !pon_tx && zx279133_tx_hw_csum &&
@@ -761,7 +798,30 @@ diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ether
 index 4d721bf..9866563 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -423,16 +423,18 @@ static int zx279133_flow_lan_vid(struct zx279133_eth *eth,
+@@ -395,6 +395,22 @@ void zx279133_flow_offload_flush(struct zx279133_eth *eth)
+ 	if (zx279133_flow_offload_reset(eth))
+ 		dev_warn(eth->dev, "flow invalidation incomplete before hardware shutdown\n");
+ }
++
++void zx279133_flow_offload_lock(struct zx279133_eth *eth)
++{
++	struct zte_nppt *np = eth ? eth->flow_offload : NULL;
++
++	if (np)
++		mutex_lock(&np->access);
++}
++
++void zx279133_flow_offload_unlock(struct zx279133_eth *eth)
++{
++	struct zte_nppt *np = eth ? eth->flow_offload : NULL;
++
++	if (np)
++		mutex_unlock(&np->access);
++}
+ 
+ static int zx279133_flow_lan_vid(struct zx279133_eth *eth,
+ 				 struct net_device *dev, u16 *vid)
+@@ -423,16 +439,18 @@ static int zx279133_flow_lan_vid(struct zx279133_eth *eth,
   * WAN-type, a second WAN, counts as WAN; 0 when a LAN device is not one port.
   */
  static enum zx279133_flow_port
@@ -782,7 +842,7 @@ index 4d721bf..9866563 100644
  		return ZX279133_FLOW_PORT_WAN;
  	}
  	if (!eth->lan_ndev ||
-@@ -451,7 +453,7 @@ zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
+@@ -451,7 +469,7 @@ zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
  enum zx279133_flow_port zte_nppt_dev_port(struct zte_nppt *np,
  					struct net_device *dev, u16 *port)
  {
@@ -1418,7 +1478,7 @@ index 50de98d..88bb01e 100644
  	u32 se_parser_debug_saved;
  	u32 se_hash_smmu1_saved[8];
  	u32 se_hash_alg_crc_saved;
-@@ -855,15 +894,19 @@ struct zx279133_eth {
+@@ -855,15 +894,20 @@ struct zx279133_eth {
  	spinlock_t rx_buffer_lock;
  	atomic_t rx_poll_active;
  	struct zx279133_tx_ring tx[ZX279133_CPU_TX_QUEUES];
@@ -1437,6 +1497,7 @@ index 50de98d..88bb01e 100644
 +	u64 omci_ring_packets;
 +	u64 omci_ring_drops;
 +	struct zx279133_pon_hw_ops pon_hw_ops;
++	struct task_struct *pon_reinit_owner;
 +	bool pon_hw_present;
 +	bool wan_phylink_started;
 +	bool pon_serdes_attr_ok;
@@ -1444,7 +1505,7 @@ index 50de98d..88bb01e 100644
  	u32 idm_tx_base_saved;
  	u64 tx_doorbell_writes;
  	u64 tx_doorbell_descs;
-@@ -933,6 +976,7 @@ struct zx279133_eth {
+@@ -933,6 +977,7 @@ struct zx279133_eth {
  	struct delayed_work pon_led_work;
  	struct gpio_desc *opsd_gpio;
  	struct led_trigger *los_trigger;
@@ -1452,7 +1513,7 @@ index 50de98d..88bb01e 100644
  	struct ptp_clock_info ptp_info;
  	struct ptp_clock *ptp_clock;
  	u32 ptp_agc_saved;
-@@ -1162,22 +1206,24 @@ extern const struct net_device_ops zx279133_netdev_ops;
+@@ -1162,22 +1207,27 @@ extern const struct net_device_ops zx279133_netdev_ops;
  extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;
  
  /*
@@ -1478,7 +1539,10 @@ index 50de98d..88bb01e 100644
 +
 +#define ZX279133_OMCI_TX_SLOTS		16U
 +#define ZX279133_OMCI_TX_BUF_SIZE	2048U
++#define ZX279133_PON_REINIT_LOCK_LLID	0xffU
 +
++void zx279133_flow_offload_lock(struct zx279133_eth *eth);
++void zx279133_flow_offload_unlock(struct zx279133_eth *eth);
 +int zx279133_idm_omci_xmit_ppu(struct zx279133_eth *eth, const void *data,
 +			       size_t len, u16 omcc_gem_id, bool add_ppu_hdr);
 +int zx279133_idm_epon_oam_xmit(struct zx279133_eth *eth, const void *data,

@@ -4,9 +4,11 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +19,12 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+#define ZTE_IPC_CLIENT_TIMEOUT_MS 50ULL
 
 static volatile sig_atomic_t g_stop_flag = 0;
 static volatile sig_atomic_t g_reload_flag = 0;
@@ -1184,9 +1192,10 @@ static void poll_uci_and_live_mac(struct zte_pond_ctx *ctx,
 
 static void handle_ipc_accept(struct zte_pond_ctx *ctx, const char *pon_cfg_path)
 {
-	int cfd;
+	int cfd, fl;
 	char req[128];
-	ssize_t n;
+	size_t rlen = 0;
+	uint64_t deadline;
 	struct zte_strbuf sb;
 
 	if (ctx->sock_fd < 0)
@@ -1195,14 +1204,52 @@ static void handle_ipc_accept(struct zte_pond_ctx *ctx, const char *pon_cfg_path
 	if (cfd < 0)
 		return;
 
-	n = read(cfd, req, sizeof(req) - 1U);
-	if (n <= 0) {
+	fl = fcntl(cfd, F_GETFL, 0);
+	if (fl >= 0)
+		(void)fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+	(void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
+
+	deadline = zte_mono_ms() + ZTE_IPC_CLIENT_TIMEOUT_MS;
+	while (rlen < sizeof(req) - 1U) {
+		ssize_t n = read(cfd, req + rlen, sizeof(req) - 1U - rlen);
+
+		if (n > 0) {
+			rlen += (size_t)n;
+			if (memchr(req, '\n', rlen) != NULL)
+				break;
+			continue;
+		}
+		if (n == 0)
+			break;
+		if (errno == EINTR)
+			continue;
+		if (errno == EAGAIN || errno == EWOULDBLOCK) {
+			uint64_t now = zte_mono_ms();
+			struct pollfd pfd;
+			int rem, pr;
+
+			if (now >= deadline)
+				break;
+			rem = (int)(deadline - now);
+			pfd.fd = cfd;
+			pfd.events = POLLIN;
+			pfd.revents = 0;
+			pr = poll(&pfd, 1, rem);
+			if (pr <= 0)
+				break;
+			continue;
+		}
+		break;
+	}
+	if (rlen == 0U) {
 		close(cfd);
 		return;
 	}
-	req[n] = '\0';
-	while (n > 0 && (req[n - 1] == '\n' || req[n - 1] == '\r' || req[n - 1] == ' '))
-		req[--n] = '\0';
+	req[rlen] = '\0';
+	while (rlen > 0U &&
+	       (req[rlen - 1U] == '\n' || req[rlen - 1U] == '\r' ||
+		req[rlen - 1U] == ' '))
+		req[--rlen] = '\0';
 
 	sb_init(&sb, 1024);
 	if (!strcasecmp(req, "STATUS")) {
@@ -1211,12 +1258,37 @@ static void handle_ipc_accept(struct zte_pond_ctx *ctx, const char *pon_cfg_path
 		zte_pond_format_datapath_json(ctx, &sb);
 	} else if (!strcasecmp(req, "MIB")) {
 		zte_pond_format_mib_json(ctx, &sb);
-	} else if (!strncasecmp(req, "EVENTS", 6)) {
+	} else if (!strncasecmp(req, "EVENTS", 6) &&
+		   (req[6] == '\0' || req[6] == ' ')) {
 		uint32_t after = 0;
+		bool invalid_after = false;
 
-		if (req[6] == ' ')
-			after = (uint32_t)strtoul(req + 7, NULL, 10);
-		zte_pond_format_events_json(ctx, after, &sb);
+		if (req[6] == ' ') {
+			const char *arg = req + 7;
+			char *end = NULL;
+			unsigned long long v;
+
+			while (*arg == ' ' || *arg == '\t')
+				arg++;
+			if (*arg == '\0') {
+				after = 0;
+			} else if (*arg < '0' || *arg > '9') {
+				invalid_after = true;
+			} else {
+				errno = 0;
+				v = strtoull(arg, &end, 10);
+				if (errno == ERANGE || v > UINT32_MAX ||
+				    end == arg ||
+				    (*end != '\0' && *end != ' ' && *end != '\t'))
+					invalid_after = true;
+				else
+					after = (uint32_t)v;
+			}
+		}
+		if (invalid_after)
+			sb_puts(&sb, "[]");
+		else
+			zte_pond_format_events_json(ctx, after, &sb);
 	} else if (!strcasecmp(req, "RELOAD")) {
 		reload_runtime_cfg(ctx, pon_cfg_path);
 		sb_puts(&sb, "{\"ok\":true}");
@@ -1229,11 +1301,32 @@ static void handle_ipc_accept(struct zte_pond_ctx *ctx, const char *pon_cfg_path
 		size_t off = 0;
 
 		while (off < sb.len) {
-			ssize_t w = write(cfd, sb.buf + off, sb.len - off);
+			ssize_t w = send(cfd, sb.buf + off, sb.len - off,
+					 MSG_NOSIGNAL);
 
-			if (w <= 0)
-				break;
-			off += (size_t)w;
+			if (w > 0) {
+				off += (size_t)w;
+				continue;
+			}
+			if (w < 0 && errno == EINTR)
+				continue;
+			if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+				uint64_t now = zte_mono_ms();
+				struct pollfd pfd;
+				int rem, pr;
+
+				if (now >= deadline)
+					break;
+				rem = (int)(deadline - now);
+				pfd.fd = cfd;
+				pfd.events = POLLOUT;
+				pfd.revents = 0;
+				pr = poll(&pfd, 1, rem);
+				if (pr <= 0)
+					break;
+				continue;
+			}
+			break;
 		}
 	}
 	sb_free(&sb);

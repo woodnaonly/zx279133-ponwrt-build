@@ -79,13 +79,47 @@ def check_repo():
         "pon->miscdev.mode = 0600;",
         "capable(CAP_NET_ADMIN)",
         "zx279133_pon_ops_set_o5_state",
+        "DEFINE_STATIC_SRCU(g_pon_ops_srcu);",
+        "synchronize_srcu(&g_pon_ops_srcu);",
+        "synchronize_net();",
+        "pskb_may_pull(skb, VLAN_ETH_HLEN)",
+        "regid_hw_sync_pending",
+        'platform_get_resource_byname(pdev, IORESOURCE_MEM, "serdes-pll")',
+        "pinctrl_select_default_state(pon->dev)",
+        "devm_clk_bulk_get(",
+        "devm_reset_control_get_exclusive_released(",
+        "zx279133_pon_ops_reinit_begin(&reinit_guard)",
+        "zx279133_pon_ops_reinit_end(&reinit_guard)",
     ):
         assert sym in pon_hw_c, f"missing {sym} in zx279133-pon-hw.c"
+    assert "0x10e10000" not in pon_hw_c and "0x10e20000" not in pon_hw_c, (
+        "raw 0x10e10000/0x10e20000 ioremap must not appear in zx279133-pon-hw.c"
+    )
+    assert re.search(r"\bstatic\s+uint\s+omci_tx_mode\s*=\s*0\s*;", pon_hw_c), (
+        "default omci_tx_mode must be 0 in zx279133-pon-hw.c"
+    )
+    chr_read_m = re.search(
+        r"static ssize_t zx279133_pon_chr_read\s*\([^)]*\)\s*\{.*?\n\}",
+        pon_hw_c, re.S)
+    assert chr_read_m and "0x28002c" not in chr_read_m.group(0), (
+        "zx279133_pon_chr_read() must not read pon_base + 0x28002c locklessly"
+    )
+    ingest_m = re.search(
+        r"static bool zx279133_pon_ingest_omci_frame\s*\([^)]*\)\s*\{.*?\n\}",
+        pon_hw_c, re.S)
+    assert ingest_m and "0x59854" not in ingest_m.group(0), (
+        "zx279133_pon_ingest_omci_frame() must not write 0x59854 MMIO in softirq/NAPI"
+    )
 
     p560 = P560.read_text(encoding="utf-8")
     for tok in (
         "pon-hw@17000000",
         'compatible = "zte,zx279133-pon-hw";',
+        'reg-names = "pon", "serdes-pll", "serdes";',
+        "ZX279133_TOPCRM_CLK_PON_GATE_B4",
+        "ZX279133_TOPCRM_CLK_PON_WCLK0_MUX",
+        "ZX279133_TOPCRM_RESET_PON_MAC",
+        "pinctrl-0 = <&pon_ben_pins>;",
         "txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;",
         "zte,defer-tx-until-configured;",
         "zx279133_pon_serdes_hw_owned",
@@ -115,6 +149,27 @@ def check_repo():
         "zx279133_pon_hw_flow_gem",
     ):
         assert tok in p580, f"missing {tok} in 580-sk-pon-datapath-offload.patch"
+    cb_diag_m = re.search(
+        r"zx279133_pon_hw_cb_read_npu_diag\s*\([^)]*\)\s*\n\+?\s*\{.*?\n[+ ]\}",
+        p580, re.S)
+    assert cb_diag_m and "mutex_lock(&eth->datapath_lock)" in cb_diag_m.group(0), (
+        "580 must lock eth->datapath_lock in zx279133_pon_hw_cb_read_npu_diag()"
+    )
+    assert "zx279133_flow_offload_lock(eth)" in p580 and "ZX279133_PON_REINIT_LOCK_LLID" in p580, (
+        "580 must serialize PON hw_init/flush_offload under np->access -> datapath_lock"
+    )
+    assert p580.index("if (skb_linearize(skb))") < p580.index("zx279133_pon_hw_tx_vlan_fixup(&skb)"), (
+        "580 must call skb_linearize(skb) before zx279133_pon_hw_tx_vlan_fixup(&skb)"
+    )
+
+    # r11-5d userspace IPC / events wrap hardening
+    omci_flow_c = (ROOT / "tools/zte-pon-tools/src/omci_flow.c").read_text(encoding="utf-8")
+    assert "after_seq >= ctx->event_seq" in omci_flow_c
+    assert "count = ctx->event_seq - oldest + 1U;" in omci_flow_c
+    pond_main_c = (ROOT / "tools/zte-pon-tools/src/main.c").read_text(encoding="utf-8")
+    assert "ZTE_IPC_CLIENT_TIMEOUT_MS" in pond_main_c
+    assert "MSG_NOSIGNAL" in pond_main_c
+    assert "O_NONBLOCK" in pond_main_c and "v > UINT32_MAX" in pond_main_c
 
     # 3. Rust OAM FFI header exports full IEEE/CTC OAM ABI
     oam_h = OAM_H.read_text(encoding="utf-8")
@@ -227,7 +282,10 @@ def check_dtb(dtb_path: Path):
     assert nodes[pon_hw_path].get("compatible") == b"zte,zx279133-pon-hw\0", nodes[pon_hw_path]
     assert "txp-gpios" in nodes[pon_hw_path], "txp-gpios missing on pon-hw@17000000"
     assert "zte,defer-tx-until-configured" in nodes[pon_hw_path], "zte,defer-tx-until-configured missing on pon-hw@17000000"
-    print(f"PASS: DTB verified ({i2c_path} okay + {bosa_path} zte,zx279133-bosa + {pon_hw_path} zte,zx279133-pon-hw eye-safe)")
+    for prop in ("reg-names", "clocks", "clock-names", "resets", "reset-names", "pinctrl-0"):
+        assert prop in nodes[pon_hw_path], f"{prop} missing on pon-hw@17000000"
+    assert b"serdes-pll\0" in nodes[pon_hw_path]["reg-names"], "serdes-pll missing from pon-hw reg-names"
+    print(f"PASS: DTB verified ({i2c_path} okay + {bosa_path} zte,zx279133-bosa + {pon_hw_path} zte,zx279133-pon-hw eye-safe + DT clk/reset/pinctrl)")
 
 
 if __name__ == "__main__":

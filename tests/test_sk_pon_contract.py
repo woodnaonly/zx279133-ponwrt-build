@@ -162,6 +162,19 @@ assert '"zte,defer-tx-until-configured"' in pon_hw
 assert 'devm_gpiod_get_optional(dev, "txp", GPIOD_OUT_LOW)' in pon_hw
 assert "zx279133_bosa_set_tx_enable(false)" in pon_hw
 assert "zx279133_pon_serdes_claim_hw(true)" in pon_hw
+# r11 hardening contracts: zero raw TOPCRM/pinctrl ioremap, RCU/SRCU, SKB pull, omci_tx_mode=0, wrap-safe IPC
+assert "0x10e10000" not in pon_hw and "0x10e20000" not in pon_hw
+assert "synchronize_net()" in pon_hw and "synchronize_srcu(&g_pon_ops_srcu)" in pon_hw
+assert "pskb_may_pull(skb, VLAN_ETH_HLEN)" in pon_hw
+assert re.search(r"\bstatic\s+uint\s+omci_tx_mode\s*=\s*0\s*;", pon_hw)
+assert "regid_hw_sync_pending" in pon_hw
+omci_flow_c = (ROOT / "tools/zte-pon-tools/src/omci_flow.c").read_text(encoding="utf-8")
+assert "after_seq >= ctx->event_seq" in omci_flow_c
+assert "count = ctx->event_seq - oldest + 1U;" in omci_flow_c
+pond_main_c = (ROOT / "tools/zte-pon-tools/src/main.c").read_text(encoding="utf-8")
+assert "ZTE_IPC_CLIENT_TIMEOUT_MS" in pond_main_c
+assert "MSG_NOSIGNAL" in pond_main_c
+assert "v > UINT32_MAX" in pond_main_c
 uapi_h = (ROOT / "kernel-overlays-73/include/uapi/linux/zte_pon.h").read_text(encoding="utf-8")
 for sym in ("ZTE_PON_ABI_VERSION", '"/dev/zte-pon"', "ZTE_PON_IOC_GET_INFO",
             "ZTE_PON_IOC_SET_CONFIG", "ZTE_PON_IOC_SET_DATAPATH", "ZTE_PON_IOC_GET_EPON_INFO"):

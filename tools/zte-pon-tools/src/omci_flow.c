@@ -1808,32 +1808,38 @@ void zte_pond_format_mib_json(const struct zte_pond_ctx *ctx,
 void zte_pond_format_events_json(const struct zte_pond_ctx *ctx,
 				 uint32_t after_seq, struct zte_strbuf *sb)
 {
-	uint32_t oldest, s;
+	uint32_t oldest, count, i;
 	bool first = true;
 
-	sb_puts(sb, "[");
-	if (ctx->event_seq > 0U) {
-		oldest = (ctx->event_seq > ZTE_MAX_EVENTS) ?
-			 (ctx->event_seq - ZTE_MAX_EVENTS + 1U) : 1U;
-		if (after_seq + 1U > oldest)
-			oldest = after_seq + 1U;
-		for (s = oldest; s <= ctx->event_seq; s++) {
-			const struct zte_pond_event *ev =
-				&ctx->events[(s - 1U) % ZTE_MAX_EVENTS];
+	if (!ctx || ctx->event_seq == 0U || after_seq >= ctx->event_seq) {
+		sb_puts(sb, "[]");
+		return;
+	}
 
-			if (ev->seq != s)
-				continue;
-			if (!first)
-				sb_puts(sb, ",");
-			first = false;
-			sb_appendf(sb, "{\"sequence\":%u,\"timestamp_ms\":%llu,\"kind\":",
-				   (unsigned int)ev->seq,
-				   (unsigned long long)ev->ts_ms);
-			sb_put_json_str(sb, ev->type);
-			sb_puts(sb, ",\"message\":");
-			sb_put_json_str(sb, ev->detail);
-			sb_puts(sb, "}");
-		}
+	oldest = (ctx->event_seq > ZTE_MAX_EVENTS) ?
+		 (ctx->event_seq - ZTE_MAX_EVENTS + 1U) : 1U;
+	if (after_seq >= oldest)
+		oldest = after_seq + 1U;
+
+	count = ctx->event_seq - oldest + 1U;
+	sb_puts(sb, "[");
+	for (i = 0; i < count; i++) {
+		uint32_t s = oldest + i;
+		const struct zte_pond_event *ev =
+			&ctx->events[(s - 1U) % ZTE_MAX_EVENTS];
+
+		if (ev->seq != s)
+			continue;
+		if (!first)
+			sb_puts(sb, ",");
+		first = false;
+		sb_appendf(sb, "{\"sequence\":%u,\"timestamp_ms\":%llu,\"kind\":",
+			   (unsigned int)ev->seq,
+			   (unsigned long long)ev->ts_ms);
+		sb_put_json_str(sb, ev->type);
+		sb_puts(sb, ",\"message\":");
+		sb_put_json_str(sb, ev->detail);
+		sb_puts(sb, "}");
 	}
 	sb_puts(sb, "]");
 }

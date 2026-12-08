@@ -117,6 +117,18 @@ KERNEL_APIS = {
         ("spin_unlock_irqrestore", "linux/spinlock.h"),
         ("cancel_delayed_work_sync", "linux/workqueue.h"),
         ("msecs_to_jiffies", "linux/jiffies.h"),
+        ("devm_clk_bulk_get", "linux/clk.h"),
+        ("clk_bulk_prepare_enable", "linux/clk.h"),
+        ("clk_set_parent", "linux/clk.h"),
+        ("devm_reset_control_get_exclusive", "linux/reset.h"),
+        ("devm_reset_control_get_exclusive_released", "linux/reset.h"),
+        ("reset_control_acquire", "linux/reset.h"),
+        ("reset_control_release", "linux/reset.h"),
+        ("pinctrl_select_default_state", "linux/pinctrl/consumer.h"),
+        ("srcu_read_lock", "linux/srcu.h"),
+        ("synchronize_srcu", "linux/srcu.h"),
+        ("synchronize_net", "linux/netdevice.h"),
+        ("pskb_may_pull", "linux/skbuff.h"),
     ],
 }
 
@@ -481,6 +493,67 @@ def main():
     report.require("zx279133_pon_serdes_claim_hw(true)" in pon_hw_c,
                    "zx279133-pon-hw.c claims PON SerDes hardware ownership")
 
+    # r11 hardening checks: MMIO/locking, datapath_lock, SKB bounds, RCU/SRCU, clk/reset/pinctrl
+    report.require(
+        "0x10e10000" not in pon_hw_c and "0x10e20000" not in pon_hw_c,
+        "r11-5c: zx279133-pon-hw.c has zero raw 0x10e10000/0x10e20000 ioremap")
+    report.require(
+        'platform_get_resource_byname(pdev, IORESOURCE_MEM, "serdes-pll")' in pon_hw_c
+        and "pinctrl_select_default_state(" in pon_hw_c
+        and "devm_clk_bulk_get(" in pon_hw_c
+        and "devm_reset_control_get_exclusive_released(" in pon_hw_c,
+        "r11-5c: zx279133-pon-hw.c uses DT reg-names, clk, reset, and pinctrl APIs")
+    diag_match = re.search(
+        r"zx279133_pon_hw_cb_read_npu_diag\s*\([^)]*\)\s*\{.*?\n\}",
+        main_c, re.S)
+    diag_body = diag_match.group(0) if diag_match else ""
+    report.require(
+        "mutex_lock(&eth->datapath_lock)" in diag_body
+        and "eth->hardware_prepared" in diag_body
+        and "mutex_unlock(&eth->datapath_lock)" in diag_body,
+        "r11-2: zx279133_pon_hw_cb_read_npu_diag serializes under eth->datapath_lock")
+    report.require(
+        "ZX279133_PON_REINIT_LOCK_LLID" in main_c
+        and "zx279133_flow_offload_lock(eth)" in main_c
+        and "zx279133_pon_ops_reinit_begin(" in pon_hw_c
+        and "zx279133_pon_ops_reinit_end(" in pon_hw_c,
+        "r11-reinit: PON hw_init/soft_reset and flush_offload serialize under np->access -> datapath_lock")
+    netdev_c_path = zte / "zx279133-netdev.c"
+    if netdev_c_path.is_file():
+        netdev_c = strip_comments(read(netdev_c_path))
+        lin_pos = netdev_c.find("skb_linearize(skb)")
+        fix_pos = netdev_c.find("zx279133_pon_hw_tx_vlan_fixup(&skb)")
+        report.require(
+            lin_pos != -1 and fix_pos != -1 and lin_pos < fix_pos,
+            "r11-4: zx279133-netdev.c calls skb_linearize() before zx279133_pon_hw_tx_vlan_fixup()")
+    tx_fix_m = re.search(
+        r"zx279133_pon_hw_tx_vlan_fixup\s*\([^)]*\)\s*\{.*?\n\}",
+        pon_hw_c, re.S)
+    rx_fix_m = re.search(
+        r"zx279133_pon_hw_rx_fixup\s*\([^)]*\)\s*\{.*?\n\}",
+        pon_hw_c, re.S)
+    report.require(
+        tx_fix_m is not None and "pskb_may_pull(skb, VLAN_ETH_HLEN)" in tx_fix_m.group(0)
+        and rx_fix_m is not None and "pskb_may_pull(skb, VLAN_ETH_HLEN)" in rx_fix_m.group(0),
+        "r11-4: tx_vlan_fixup and rx_fixup guard header reads with pskb_may_pull(skb, VLAN_ETH_HLEN)")
+    unreg_m = re.search(
+        r"zx279133_pon_hw_unregister_ops\s*\([^)]*\)\s*\{.*?\n\}",
+        pon_hw_c, re.S)
+    rem_m = re.search(
+        r"zx279133_pon_hw_remove\s*\([^)]*\)\s*\{.*?\n\}",
+        pon_hw_c, re.S)
+    report.require(
+        unreg_m is not None and "synchronize_srcu(&g_pon_ops_srcu)" in unreg_m.group(0)
+        and rem_m is not None and "synchronize_net()" in rem_m.group(0),
+        "r11-5a: teardown/unregister drain readers via synchronize_net() and synchronize_srcu()")
+    chr_rd_m = re.search(
+        r"zx279133_pon_chr_read\s*\([^)]*\)\s*\{.*?\n\}",
+        pon_hw_c, re.S)
+    report.require(
+        re.search(r"\bstatic\s+uint\s+omci_tx_mode\s*=\s*0\s*;", pon_hw_c) is not None
+        and chr_rd_m is not None and "0x28002c" not in chr_rd_m.group(0),
+        "r11-1/5b: default omci_tx_mode=0 and chr_read() performs zero lockless 0x28002c MMIO")
+
     serdes_c_path = tree / "drivers/phy/zte/phy-zx279133-pon-serdes.c"
     if serdes_c_path.is_file():
         serdes_c = strip_comments(read(serdes_c_path))
@@ -522,9 +595,13 @@ def main():
         soc = read(dtsi)
         report.require("pon-hw@17000000" in soc
                        and 'compatible = "zte,zx279133-pon-hw"' in soc
+                       and '"serdes-pll"' in soc
+                       and "clock-names =" in soc
+                       and "reset-names =" in soc
+                       and "pinctrl-0 = <&pon_ben_pins>;" in soc
                        and "txp-gpios" in soc
                        and "zte,defer-tx-until-configured" in soc,
-                       "the SoC dtsi declares eye-safe pon-hw@17000000 with txp-gpios")
+                       "the SoC dtsi declares eye-safe pon-hw@17000000 with DT clocks/resets/pinctrl/txp-gpios")
     else:
         report.note("the SoC dtsi is not in this tree")
 

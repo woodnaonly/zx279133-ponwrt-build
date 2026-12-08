@@ -286,9 +286,9 @@
     },
     {
       "file": "560-sk-pon-pinctrl-dts-bosa-serdes.patch",
-      "sha256": "f1e24abd9f03f0be6ba5a8aa509462b52e19acef2f86cf7aa3d1edce3e4ac1ff",
-      "bytes": 17460,
-      "what": "Add pon_ben pinmux on p2-2 (0x10e20008 BIT(4)=0), declare pon_ben_pins and enabled pon_hw: pon-hw@17000000 (GIC_SPI 6, txp-gpios active-low, zte,defer-tx-until-configured) in zx279133.dtsi, fix the four ZX279133 PON SerDes profile/TOPCRM-mux/post-EPON-clear/SGMII-claim bugs ported from fxfall/ZWRT with an entry-level -EBUSY guard in zx279133_pon_serdes_set_pon_mode() when zx279133_pon_serdes_hw_owned is set while preserving C-05a/C-05b, and add eye-safe zx279133_bosa_set_tx_enable() keeping SOFT_TX_DIS=1 by default."
+      "sha256": "aaf9bb15d6e6f746d400182259863bdb1e1c3fc069c91b420590a28c34bab665",
+      "bytes": 29982,
+      "what": "Add pon_ben pinmux on p2-2 (0x10e20008 BIT(4)=0), extend TOPCRM clk-zx279133.c and reset bindings with the 5 missing 0x48 PON gate clocks (IDs 32..36), 4 writable PON muxes (IDs 37..40), 2 parent clocks (IDs 41..42), and top_reset PON MAC reset (ID 9), declare pon_ben_pins and enabled pon_hw: pon-hw@17000000 (reg-names pon/serdes-pll/serdes, 18 clocks, 3 resets, pinctrl-0, GIC_SPI 6, txp-gpios active-low, zte,defer-tx-until-configured) in zx279133.dtsi, update phy-zx279133-pon-serdes.c to use exclusive_released resets + acquire/release alongside the four ZX279133 PON SerDes fixes and -EBUSY hw_owned guard while preserving C-05a/C-05b, and add eye-safe zx279133_bosa_set_tx_enable() keeping SOFT_TX_DIS=1 by default."
     },
     {
       "file": "570-sk-pon-hw-mac.patch",
@@ -298,9 +298,9 @@
     },
     {
       "file": "580-sk-pon-datapath-offload.patch",
-      "sha256": "9b2d5a15e62d2fd96ef81a7484744050c9834b851d419333fbbe8e8ea3aec943",
-      "bytes": 51466,
-      "what": "Unify ZX279133 NPU/IDM/TM/ACL164 PON datapath on zx279133-pon-hw and retire legacy stub hooks: remove zx279133_pon_attach/stop/carrier_kick/note_rxsd, register zx279133-pon LED trigger in zx279133-main.c and drive eth0 carrier + green LED exclusively from zx279133_pon_hw_cb_set_o5_state() (keeping carrier OFF until O5 and skipping fixed-link phylink when pon-hw is present), keep read-only pon_serdes and pon_bosa sysfs attrs on eth0, move Queue 0 zx279133_omci_prepare()/reclaim() into zx279133-idm.c, and wire OMCI/OAM RX/TX, UOPC/USCH WAN sync, and ACL #164 PON GEM/T-CONT offload."
+      "sha256": "41c4e723ab4d55c196a5505e2ed609abd4cd6514399621e60fcce37c9c65a09a",
+      "bytes": 53433,
+      "what": "Unify ZX279133 NPU/IDM/TM/ACL164 PON datapath on zx279133-pon-hw and retire legacy stub hooks: remove zx279133_pon_attach/stop/carrier_kick/note_rxsd, register zx279133-pon LED trigger in zx279133-main.c and drive eth0 carrier + green LED exclusively from zx279133_pon_hw_cb_set_o5_state() (keeping carrier OFF until O5 and skipping fixed-link phylink when pon-hw is present), serialize zx279133_pon_hw_cb_read_npu_diag() under eth->datapath_lock, serialize zx279133_pon_hw_cb_flush_offload() and PON HW reinit/soft-reset transactions under np->access -> eth->datapath_lock, linearize TX SKBs before zx279133_pon_hw_tx_vlan_fixup(), keep read-only pon_serdes and pon_bosa sysfs attrs on eth0, move Queue 0 zx279133_omci_prepare()/reclaim() into zx279133-idm.c, and wire OMCI/OAM RX/TX, UOPC/USCH WAN sync, and ACL #164 PON GEM/T-CONT offload."
     }
   ]
 }
