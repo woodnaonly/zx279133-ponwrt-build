@@ -353,7 +353,7 @@ class PlatformTests(TemporaryTest):
         self.assertEqual([int(s) for s in result.stdout.split()], list(firmware.LIMITS.values()))
 
     def run_platform(self, action, *, capacities=None, backup=None, default_backup=False,
-                     live="native241", checker_missing=False):
+                     live="native241", checker_missing=False, readonly=()):
         capacities = capacities or {"kernel": 1024, "dtb": 4096, "root": 2048}
         script = self.directory / "platform.sh"
         config = self.directory / "sysupgrade.tgz"
@@ -370,6 +370,7 @@ class PlatformTests(TemporaryTest):
         written.mkdir(exist_ok=True)
         quote = lambda p: shlex.quote(shell_path(p))
         cases = "\n".join(f"{name}) echo {size} ;;" for name, size in capacities.items())
+        ro_cases = "\n".join(f"{shlex.quote(name)}) return 1 ;;" for name in readonly)
         command = f"""
 set -u
 . {quote(script)}
@@ -378,6 +379,9 @@ command -v hexdump >/dev/null 2>&1 || hexdump() {{ od -An -tx1 -N2 | tr -d ' \\n
 skd840n_part_size() {{ case "$1" in
 {cases}
 *) return 1 ;; esac; }}
+skd840n_part_writeable() {{ case "$1" in
+{ro_cases}
+*) return 0 ;; esac; }}
 skd840n_live_layout() {{ printf '%s\\n' {shlex.quote(live)}; }}
 mtd() {{
     printf '%s\\n' "$*" >> {quote(log)}
@@ -505,6 +509,16 @@ UPGRADE_BACKUP={quote(backup) if backup else "''"}
         self.assertEqual(result.returncode, 0, result.stderr)
         parts = members(); parts["dtb"] = bytes.fromhex("d00dfeed") + bytes(36)
         self.assert_rejected_before_write(parts)
+
+    def test_readonly_partition_is_rejected_before_write(self):
+        make_image(self.image)
+        for part in ("kernel", "dtb", "root"):
+            for action in ("platform_check_image", "platform_do_upgrade"):
+                with self.subTest(part=part, action=action):
+                    result, writes = self.run_platform(action, readonly=(part,))
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"{part} partition is read-only", result.stderr)
+                    self.assertEqual(writes, [])
 
 
 class WorkflowTests(unittest.TestCase):
