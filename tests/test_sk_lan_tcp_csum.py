@@ -68,7 +68,8 @@ MUTATIONS = [
         "the decision still reads the flag",
         "zx279133-netdev.c",
         lambda text: text.replace(
-            "hw_csum = zx279133_tx_hw_csum &&", "hw_csum = true &&"),
+            "hw_csum = !pon_tx && zx279133_tx_hw_csum &&",
+            "hw_csum = !pon_tx && true &&"),
     ),
     (
         "no other file in the driver declares the feature",

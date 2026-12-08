@@ -946,8 +946,8 @@ jobs:
           [ -f "$DRVCFG" ] || {
             echo "::error::$DRVCFG is gone - the clone's layout changed"; exit 1; }
           for sym in ZTE_ZX279133_ETH ZTE_ZX279133_LAN_CONDUIT ZTE_ZX279133_SWITCH \
-                     ZTE_ZX279133_FNOFFLOAD I2C I2C_CHARDEV I2C_ZX279133 \
-                     ZX279133_BOSA HWMON PHY_ZX279133_PON_SERDES; do
+                     ZTE_ZX279133_FNOFFLOAD ZTE_ZX279133_PON_HW I2C I2C_CHARDEV \
+                     I2C_ZX279133 ZX279133_BOSA HWMON PHY_ZX279133_PON_SERDES; do
             if grep -q "^CONFIG_${sym}=" "$DRVCFG"; then
               sed -i "s|^CONFIG_${sym}=.*|CONFIG_${sym}=y|" "$DRVCFG"
             elif grep -q "^# CONFIG_${sym} is not set\$" "$DRVCFG"; then
@@ -1570,7 +1570,7 @@ jobs:
             exit 1; }
           echo "kernel config: $KC"
           for s in ZTE_ZX279133_ETH ZTE_ZX279133_LAN_CONDUIT ZTE_ZX279133_SWITCH \
-                   ZTE_ZX279133_FNOFFLOAD; do
+                   ZTE_ZX279133_FNOFFLOAD ZTE_ZX279133_PON_HW; do
             grep -qx "CONFIG_$s=y" "$KC" || {
               echo "::error::CONFIG_$s is not built into the kernel" >&2
               { grep -E "^CONFIG_${s}=|^# CONFIG_${s} is not set" "$KC" \
