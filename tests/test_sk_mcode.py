@@ -53,6 +53,7 @@ ACCEPTS = 'the microcode is one the driver accepts'
 OWNS = "the microcode is this board's own"
 ONU_FIRST = 'the microcode first-free PC is 5166'
 ONU_HOOK = 'the ONU RX-hash hook at PC 4196 holds 0x0290822a00068007'
+ONU_ISO_BYPASS = 'the ONU ACL164 isolate-bypass site at PC 857 holds 0x010801ad0a0c0520'
 ONU_STUB = 'the ONU RX-hash stub range PC 6000..6039 lies in free idle-fill space'
 
 
@@ -134,8 +135,22 @@ def main(argv=None):
         check(ACCEPTS in reds,
               'it is the crc32 check that turns red',
               'red checks: %s' % (reds or 'none'))
-        check(ONU_HOOK not in reds and ONU_STUB not in reds and ONU_FIRST not in reds,
-              'unrelated byte change keeps ONU hook/stub/first checks green',
+        check(ONU_HOOK not in reds and ONU_ISO_BYPASS not in reds
+              and ONU_STUB not in reds and ONU_FIRST not in reds,
+              'unrelated byte change keeps ONU hook/bypass/stub/first checks green',
+              'red checks: %s' % (reds or 'none'))
+
+        # Mutate PC 857 instruction word (offset 16 + 857 * 8): the ONU ACL164
+        # isolate-bypass site check must turn red.
+        iso_bad = work / 'iso-pc857-mutated.bin'
+        mut = bytearray(BLOB_73.read_bytes())
+        mut[gate.ONU_ISO_BYPASS_OFFSET] ^= 0x01
+        iso_bad.write_bytes(bytes(mut))
+        rc, output = run_checker(args.tree, iso_bad)
+        reds = red_checks(output)
+        check(rc != 0, 'a microcode with PC 857 mutated is refused', output)
+        check(ONU_ISO_BYPASS in reds,
+              'it is the PC 857 ONU ACL164 isolate-bypass check that turns red',
               'red checks: %s' % (reds or 'none'))
 
         # Mutate PC 4196 instruction word (offset 16 + 4196 * 8): the ONU

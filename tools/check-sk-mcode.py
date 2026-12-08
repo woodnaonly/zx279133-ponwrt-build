@@ -85,6 +85,10 @@ ONU_STUB_START = 6000
 ONU_STUB_LEN = 40
 ONU_IDLE_FILL = 0x0018000000000040
 ONU_RESERVED_TAIL = 80
+ONU_ISO_BYPASS_PC = 857
+ONU_ISO_BYPASS_OFFSET = 16 + ONU_ISO_BYPASS_PC * 8
+ONU_ISO_BYPASS_EXPECTED = 0x010801ad0a0c0520
+ONU_ISO_BYPASS_PATCHED = 0x010801ad04f98520
 
 
 def crc32_le(data):
@@ -134,7 +138,10 @@ def onu_hash_header_constants(tree):
     found = {}
     for name in ('ZX279133_RX_HASH_ONU_HOOK',
                  'ZX279133_RX_HASH_ONU_START',
-                 'ZX279133_RX_HASH_ONU_EXPECTED'):
+                 'ZX279133_RX_HASH_ONU_EXPECTED',
+                 'ZX279133_ACL164_ISO_BYPASS_PC',
+                 'ZX279133_ACL164_ISO_BYPASS_EXPECTED',
+                 'ZX279133_ACL164_ISO_BYPASS_PATCHED'):
         m = re.search(
             r'#define\s+%s\s+(0x[0-9a-fA-F]+|\d+)(?:ULL|UL|U|LL|L)?\b' % name,
             text)
@@ -207,6 +214,13 @@ def main(argv=None):
                   % (ONU_HOOK_PC, ONU_HOOK_EXPECTED),
                   'got 0x%016x at offset %d' % (hook_word, ONU_HOOK_OFFSET))
 
+            iso_word = int.from_bytes(
+                data[ONU_ISO_BYPASS_OFFSET:ONU_ISO_BYPASS_OFFSET + 8], 'big')
+            check(iso_word == ONU_ISO_BYPASS_EXPECTED,
+                  'the ONU ACL164 isolate-bypass site at PC %d holds 0x%016x'
+                  % (ONU_ISO_BYPASS_PC, ONU_ISO_BYPASS_EXPECTED),
+                  'got 0x%016x at offset %d' % (iso_word, ONU_ISO_BYPASS_OFFSET))
+
             in_free = (
                 first <= ONU_STUB_START
                 and ONU_STUB_START + ONU_STUB_LEN <= inst - ONU_RESERVED_TAIL
@@ -231,6 +245,14 @@ def main(argv=None):
               'the tree ONU RX-hash header matches PC %d / stub %d / 0x%016x'
               % (ONU_HOOK_PC, ONU_STUB_START, ONU_HOOK_EXPECTED),
               str(onu_hdr))
+
+        if 'ZX279133_ACL164_ISO_BYPASS_PC' in onu_hdr:
+            check(onu_hdr.get('ZX279133_ACL164_ISO_BYPASS_PC') == ONU_ISO_BYPASS_PC
+                  and onu_hdr.get('ZX279133_ACL164_ISO_BYPASS_EXPECTED') == ONU_ISO_BYPASS_EXPECTED
+                  and onu_hdr.get('ZX279133_ACL164_ISO_BYPASS_PATCHED') == ONU_ISO_BYPASS_PATCHED,
+                  'the tree ONU ACL164 isolate-bypass header matches PC %d / 0x%016x -> 0x%016x'
+                  % (ONU_ISO_BYPASS_PC, ONU_ISO_BYPASS_EXPECTED, ONU_ISO_BYPASS_PATCHED),
+                  str(onu_hdr))
 
     if failures:
         print('%d check(s) failed' % len(failures))

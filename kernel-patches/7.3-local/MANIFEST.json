@@ -241,6 +241,24 @@
       "what": "Add ZX279133-only cold-boot USB3 (usb3@15010000) wrapper and PHY bringup: export ZX279133_TOP_RESET_USB (7), declare usb_top@15000000 and usb3_phy@1500c000 syscons with resets/zte,usb-top/zte,usb3-phy on usb3@15010000, and check USB-TOP warm state before usb_add_hcd() in xhci-plat.c (zero writes when warm, OEM cold-boot reset/PHY/wrapper/trim/AXI bringup when gated; ported from fxfall/ZWRT #104 1c5bb77f).",
       "sha256": "59ec59f366383e4ac508c08ed7e75ea4a5b8a3566489b99b0a349892dbb00690",
       "bytes": 8121
+    },
+    {
+      "file": "490-sk-acl164-snat-fix-and-nat66.patch",
+      "sha256": "5c43dc42a1a2d3e8d7a8724264ade83d4d35318f32b34a32cdcedf024514e76d",
+      "bytes": 4383,
+      "what": "Remove redundant entry->snat port-rewrite overwrite in zx279133_acl164_flow_replace() and enable ONU ACL #164 NAT66 (IPv6 SNAT/DNAT address rewrite via FLOW_ACT_MANGLE_HDR_TYPE_IP6 offsets 8..36, translated IPv6 reply_flows keying, and ERAM #112/#113/#114 wiring)."
+    },
+    {
+      "file": "500-sk-onu-acl164-bypass-l2-isolate.patch",
+      "sha256": "25ba80f36e942dba75f12cb06bc99a07609365d454a264cb7bc5c86a3a221000",
+      "bytes": 18063,
+      "what": "Add guarded cold-load PPU patch on mcode_133.bin PC 857 (br 5144 -> br 2547, gated by acl164_bypass_isolate=1 and exact opcode match) so ACL #164 L3 hits bypass L2 ERAM 0x1b port isolation while preserving L2 forwarding isolation, break dual-detached port -EAGAIN deadlock via port ordering without weakening C-01b, and sync lan-cpu0/DSA unicast MACs into SPA ONU MAC slots 2..7."
+    },
+    {
+      "file": "510-sk-acl164-vlan-routing.patch",
+      "sha256": "9e0e0d66a30d8d7a0246dcc57084fecc276e0e101441b559f4276f6d1b32e43f",
+      "bytes": 24552,
+      "what": "Enable 802.1Q IPv4/IPv6 VLAN L3 routing on ONU ACL #164: expand SE multi-hash slot 0 to 4 sub-tables (0x8800..0x8803 / 0x8600..0x8603 separating tag_cnt=0 untagged from tag_cnt=2 + 12-bit outer_vid), fix spec.vlan_outer_en to 0xb8 (TPID|PCP|DEI|VID per PC 2477-2481), add refcounted ERAM #111 deduplication, and key entry->key/reply_key by ingress/egress VID."
     }
   ]
 }

@@ -1,0 +1,607 @@
+From: SK-D840N <sk-d840n@local>
+Subject: [PATCH] net: zx279133: enable 802.1Q IPv4/IPv6 VLAN routing on ONU ACL #164
+
+Enable single-tag 802.1Q VLAN L3 routing (LAN2LAN and LAN2WAN, IPv4 and
+IPv6) on the SK-D840N ONU ACL #164 engine (mcode_133.bin CRC32 0xc839b946):
+
+- Expand ACL #164 SE multi-hash slot 0 from 2 to 4 sub-tables within
+  SDT 0xa4's dedicated 16-slot block (0x8800..0x8803 / 0x8600..0x8603):
+  sub-tables 0/1 match untagged IPv4/IPv6 (vlan_tag_cnt=0, outer_vid
+  unmasked so untagged flows never depend on h3+52); sub-tables 2/3 match
+  single-tag 802.1Q IPv4/IPv6 (vlan_tag_cnt=2 per mcode_133.bin
+  PC 2400-2403/2346-2349 plus 12-bit outer_vid mask 0x0fff00ff).
+- Fix spec.vlan_outer_en from 1 to ZX279133_ACL164_VLAN_EN_OUTER_ALL
+  (0xb8: TPID|PCP|DEI|VID per mcode_133.bin PC 2477-2481) so MOD_OUTER
+  (VLAN replace and collapsed POP+PUSH) actually updates outer tag fields.
+- Add refcounted deduplication for ERAM #111 (vlan_slots) mirroring C-03.
+- Bypass SR1010 VID-key gates in zx279133_flow_parse() when ACL #164 is
+  active, accept ETH_P_IPV6 inner VLAN ethertype, and include ingress/egress
+  VID in entry->key / entry->reply_key for both IPv4 and IPv6.
+
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-acl164.c b/drivers/net/ethernet/zte/zx279133-acl164.c
+index 4b0ba95..cd68d9e 100644
+--- a/drivers/net/ethernet/zte/zx279133-acl164.c
++++ b/drivers/net/ethernet/zte/zx279133-acl164.c
+@@ -133,6 +133,20 @@ struct zx279133_acl164_v6mac_slot {
+ 	u32 refcount;
+ };
+ 
++struct zx279133_acl164_vlan_key {
++	u16 outer_tpid;
++	u16 outer_tci;
++	u16 inner_tpid;
++	u16 inner_tci;
++	u8 outer_en;
++	u8 inner_en;
++};
++
++struct zx279133_acl164_vlan_slot {
++	struct zx279133_acl164_vlan_key key;
++	u32 refcount;
++};
++
+ struct zx279133_acl164_state {
+ 	struct zx279133_eth *eth;
+ 	struct mutex lock;
+@@ -157,6 +171,7 @@ struct zx279133_acl164_state {
+ 	DECLARE_BITMAP(stat49_used, ZX279133_ACL164_STAT49_DEPTH);
+ 	DECLARE_BITMAP(age_used, ZX279133_ACL164_AGE_DEPTH);
+ 
++	struct zx279133_acl164_vlan_slot vlan_slots[ZX279133_ACL164_VLAN_DEPTH];
+ 	struct zx279133_acl164_src_slot src_slots[ZX279133_ACL164_SRC_DEPTH];
+ 	struct zx279133_acl164_nh_slot nh_slots[ZX279133_ACL164_NH_DEPTH];
+ 	struct zx279133_acl164_v6mac_slot v6mac_slots[ZX279133_ACL164_V6MAC_DEPTH];
+@@ -741,6 +756,13 @@ static void zx279133_acl164_subkey_build(const struct zx279133_acl164_rule_spec
+ 	put_unaligned_le16(ntohs(spec->dport), &sub_key[8]);
+ 	put_unaligned_le16(ntohs(spec->sport), &sub_key[10]);
+ 	sub_key[12] = spec->ip_proto;
++	if (spec->vlan_tagged) {
++		put_unaligned_le16(spec->ingress_vid & 0x0fffU, &sub_key[14]);
++		sub_key[18] |= ZX279133_ACL164_VLAN_TAG_CNT_SINGLE;
++		*hash_tbl_id = spec->ipv6 ?
++			       ZX279133_ACL164_SUBTBL_V6_VLAN_TBL_ID :
++			       ZX279133_ACL164_SUBTBL_V4_VLAN_TBL_ID;
++	}
+ }
+ 
+ static void zx279133_acl164_entry_build(const struct zx279133_acl164_rule *rule,
+@@ -858,6 +880,18 @@ zx279133_acl164_v6mac_key_equal(const struct zx279133_acl164_v6mac_key *a,
+ 	       ether_addr_equal(a->dmac, b->dmac);
+ }
+ 
++static bool
++zx279133_acl164_vlan_key_equal(const struct zx279133_acl164_vlan_key *a,
++			       const struct zx279133_acl164_vlan_key *b)
++{
++	return a->outer_tpid == b->outer_tpid &&
++	       a->outer_tci == b->outer_tci &&
++	       a->inner_tpid == b->inner_tpid &&
++	       a->inner_tci == b->inner_tci &&
++	       a->outer_en == b->outer_en &&
++	       a->inner_en == b->inner_en;
++}
++
+ static int zx279133_acl164_src_get(struct zx279133_acl164_state *st,
+ 				   const struct zx279133_acl164_rule_spec *spec,
+ 				   u16 *out)
+@@ -1112,31 +1146,83 @@ static void zx279133_acl164_v6mac_put(struct zx279133_acl164_state *st, u16 idx,
+ 	clear_bit(idx, st->v6mac_used);
+ }
+ 
+-static int zx279133_acl164_write_vlan_stat(struct zx279133_eth *eth,
+-					   const struct zx279133_acl164_rule *rule)
++static int zx279133_acl164_vlan_get(struct zx279133_acl164_state *st,
++				    const struct zx279133_acl164_rule_spec *spec,
++				    u16 *out)
+ {
+-	const struct zx279133_acl164_rule_spec *spec = &rule->spec;
++	struct zx279133_acl164_vlan_key key = {
++		.outer_tpid = spec->vlan_outer_tpid,
++		.outer_tci = spec->vlan_outer_tci,
++		.inner_tpid = spec->vlan_inner_tpid,
++		.inner_tci = spec->vlan_inner_tci,
++		.outer_en = spec->vlan_outer_en,
++		.inner_en = spec->vlan_inner_en,
++	};
+ 	u32 data[4];
++	unsigned long bit;
++	u16 idx;
+ 	int ret;
+ 
+-	if (rule->vlan_idx) {
+-		data[0] = ((u32)spec->vlan_inner_tpid << 16) | spec->vlan_inner_tci;
+-		data[1] = ((u32)spec->vlan_outer_tpid << 16) | spec->vlan_outer_tci;
+-		data[2] = 0;
+-		data[3] = ((u32)spec->vlan_outer_en << 24) |
+-			  ((u32)spec->vlan_inner_en << 16);
+-		ret = zx279133_acl164_eram_write128(eth, ZX279133_ACL164_SDT_VLAN,
+-						    rule->vlan_idx, data);
+-		if (ret)
+-			return ret;
++	bit = 1;
++	for_each_set_bit_from(bit, st->vlan_used, ZX279133_ACL164_VLAN_DEPTH) {
++		if (!st->vlan_slots[bit].refcount)
++			continue;
++		if (!zx279133_acl164_vlan_key_equal(&st->vlan_slots[bit].key, &key))
++			continue;
++		if (st->vlan_slots[bit].refcount == U32_MAX)
++			return -EOVERFLOW;
++		st->vlan_slots[bit].refcount++;
++		*out = (u16)bit;
++		return 0;
+ 	}
+ 
+-	if (rule->stat_idx) {
+-		ret = zx279133_acl164_stat49_clear(eth, rule->stat_idx);
+-		if (ret)
+-			return ret;
++	ret = zx279133_acl164_idx_alloc(st->vlan_used, ZX279133_ACL164_VLAN_DEPTH,
++					&idx);
++	if (ret)
++		return ret;
++
++	data[0] = ((u32)key.inner_tpid << 16) | key.inner_tci;
++	data[1] = ((u32)key.outer_tpid << 16) | key.outer_tci;
++	data[2] = 0;
++	data[3] = ((u32)key.outer_en << 24) | ((u32)key.inner_en << 16);
++
++	ret = zx279133_acl164_eram_write128(st->eth, ZX279133_ACL164_SDT_VLAN,
++					    idx, data);
++	if (ret) {
++		clear_bit(idx, st->vlan_used);
++		return ret;
+ 	}
+ 
++	st->vlan_slots[idx].key = key;
++	st->vlan_slots[idx].refcount = 1;
++	*out = idx;
++	return 0;
++}
++
++static void zx279133_acl164_vlan_put(struct zx279133_acl164_state *st, u16 idx,
++				     bool clear_hw)
++{
++	static const u32 zeros[4] = {};
++
++	if (!idx || WARN_ON_ONCE(idx >= ZX279133_ACL164_VLAN_DEPTH))
++		return;
++	if (WARN_ON_ONCE(!st->vlan_slots[idx].refcount))
++		return;
++	if (--st->vlan_slots[idx].refcount)
++		return;
++	if (clear_hw)
++		zx279133_acl164_eram_write128(st->eth, ZX279133_ACL164_SDT_VLAN,
++					      idx, zeros);
++	memset(&st->vlan_slots[idx], 0, sizeof(st->vlan_slots[idx]));
++	clear_bit(idx, st->vlan_used);
++}
++
++static int zx279133_acl164_write_vlan_stat(struct zx279133_eth *eth,
++					   const struct zx279133_acl164_rule *rule)
++{
++	if (rule->stat_idx)
++		return zx279133_acl164_stat49_clear(eth, rule->stat_idx);
++
+ 	return 0;
+ }
+ 
+@@ -1144,14 +1230,8 @@ static void zx279133_acl164_release_rule_res(struct zx279133_acl164_state *st,
+ 					     struct zx279133_acl164_rule *rule,
+ 					     bool clear_hw_aux)
+ {
+-	static const u32 zeros[4] = {};
+-
+ 	if (rule->vlan_idx) {
+-		if (clear_hw_aux)
+-			zx279133_acl164_eram_write128(st->eth,
+-						      ZX279133_ACL164_SDT_VLAN,
+-						      rule->vlan_idx, zeros);
+-		clear_bit(rule->vlan_idx, st->vlan_used);
++		zx279133_acl164_vlan_put(st, rule->vlan_idx, clear_hw_aux);
+ 		rule->vlan_idx = 0;
+ 	}
+ 	if (rule->src_idx) {
+@@ -1217,6 +1297,8 @@ static int zx279133_acl164_rule_add_locked(struct zx279133_acl164_state *st,
+ 	if (spec->ipv6 && spec->rewrite_dmac &&
+ 	    !spec->rewrite_smac && !spec->snat_ip)
+ 		return -EINVAL;
++	if (spec->vlan_tagged && (!spec->ingress_vid || spec->ingress_vid >= 4095))
++		return -EINVAL;
+ 
+ 	rule = kzalloc(sizeof(*rule), GFP_KERNEL);
+ 	if (!rule)
+@@ -1262,9 +1344,7 @@ static int zx279133_acl164_rule_add_locked(struct zx279133_acl164_state *st,
+ 			goto err_res;
+ 	}
+ 	if (need_vlan) {
+-		ret = zx279133_acl164_idx_alloc(st->vlan_used,
+-						ZX279133_ACL164_VLAN_DEPTH,
+-						&rule->vlan_idx);
++		ret = zx279133_acl164_vlan_get(st, spec, &rule->vlan_idx);
+ 		if (ret)
+ 			goto err_res;
+ 	}
+@@ -1608,26 +1688,43 @@ zx279133_acl164_ensure_state(struct zx279133_eth *eth)
+ static int zx279133_acl164_program_parser(struct zx279133_eth *eth)
+ {
+ 	/*
+-	 * Verified SE multi-hash parser sub-tables for ONU #164 (slot 0):
++	 * Verified SE multi-hash parser sub-tables for ONU #164 (slot 0, 16-slot block):
+ 	 * HGU_KEY (32B) sits at K[16..47] (key_location=2, key_size=8 => 32B).
+ 	 *   config[0] = K[16..19] = k_sip (v4) / k_sip32 (v6)
+ 	 *   config[1] = K[20..23] = k_dip (v4) / k_dip32 (v6)
+ 	 *   config[2] = K[24..27] = k_l4_dport + k_l4_sport
+-	 *   config[3] = K[28]     = k_ip_protocol
+-	 *   config[4] = K[34] bit 6 (0x00400000) for IPv4, bit 5 (0x00200000) for IPv6
++	 *   config[3] = K[28]     = k_ip_protocol, K[30..31][11:0] = outer_vid (0x0fff0000)
++	 *   config[4] = K[34] bit 6 (0x00400000) IPv4, bit 5 (0x00200000) IPv6,
++	 *               bits 2:0 (0x00070000) vlan_tag_cnt (0=untagged, 2=1-tag)
++	 *
++	 * Untagged sub-tables (0/1) mask vlan_tag_cnt=0 without masking outer_vid
++	 * so untagged flows never depend on h3+52 contents; 1-tag sub-tables (2/3)
++	 * mask both vlan_tag_cnt=2 and 12-bit outer_vid.
+ 	 */
+ 	static const u32 cfg_v4[13] = {
+ 		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x000000ffU,
+-		0x00400000U, 0, 0, 0, 0, 0, 0, 0,
++		0x00470000U, 0, 0, 0, 0, 0, 0, 0,
+ 		ZX279133_ACL164_SUBTBL_V4_CFG12,
+ 	};
+ 	static const u32 cfg_v6[13] = {
+ 		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x000000ffU,
+-		0x00200000U, 0, 0, 0, 0, 0, 0, 0,
++		0x00270000U, 0, 0, 0, 0, 0, 0, 0,
+ 		ZX279133_ACL164_SUBTBL_V6_CFG12,
+ 	};
++	static const u32 cfg_v4_vlan[13] = {
++		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x0fff00ffU,
++		0x00470000U, 0, 0, 0, 0, 0, 0, 0,
++		ZX279133_ACL164_SUBTBL_V4_VLAN_CFG12,
++	};
++	static const u32 cfg_v6_vlan[13] = {
++		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x0fff00ffU,
++		0x00270000U, 0, 0, 0, 0, 0, 0, 0,
++		ZX279133_ACL164_SUBTBL_V6_VLAN_CFG12,
++	};
+ 	u32 idx_v4 = ZX279133_ACL164_SUBTBL_V4_IDX;
+ 	u32 idx_v6 = ZX279133_ACL164_SUBTBL_V6_IDX;
++	u32 idx_v4_vlan = ZX279133_ACL164_SUBTBL_V4_VLAN_IDX;
++	u32 idx_v6_vlan = ZX279133_ACL164_SUBTBL_V6_VLAN_IDX;
+ 	u32 zero = 0;
+ 	int ret;
+ 
+@@ -1650,15 +1747,39 @@ static int zx279133_acl164_program_parser(struct zx279133_eth *eth)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = zx279133_se_parser_write_raw(eth,
++					   ZX279133_ACL164_SUBTBL_V4_VLAN_CFG_CMD,
++					   cfg_v4_vlan, ARRAY_SIZE(cfg_v4_vlan));
++	if (ret)
++		return ret;
++
++	ret = zx279133_se_parser_write_raw(eth,
++					   ZX279133_ACL164_SUBTBL_V6_VLAN_CFG_CMD,
++					   cfg_v6_vlan, ARRAY_SIZE(cfg_v6_vlan));
++	if (ret)
++		return ret;
++
+ 	ret = zx279133_se_parser_write_raw(eth,
+ 					   ZX279133_ACL164_SUBTBL_V4_IDX_CMD,
+ 					   &idx_v4, 1);
+ 	if (ret)
+ 		return ret;
+ 
++	ret = zx279133_se_parser_write_raw(eth,
++					   ZX279133_ACL164_SUBTBL_V6_IDX_CMD,
++					   &idx_v6, 1);
++	if (ret)
++		return ret;
++
++	ret = zx279133_se_parser_write_raw(eth,
++					   ZX279133_ACL164_SUBTBL_V4_VLAN_IDX_CMD,
++					   &idx_v4_vlan, 1);
++	if (ret)
++		return ret;
++
+ 	return zx279133_se_parser_write_raw(eth,
+-					    ZX279133_ACL164_SUBTBL_V6_IDX_CMD,
+-					    &idx_v6, 1);
++					    ZX279133_ACL164_SUBTBL_V6_VLAN_IDX_CMD,
++					    &idx_v6_vlan, 1);
+ }
+ 
+ static void zx279133_acl164_clear_shadows_locked(struct zx279133_acl164_state *st)
+@@ -1671,6 +1792,7 @@ static void zx279133_acl164_clear_shadows_locked(struct zx279133_acl164_state *s
+ 	bitmap_zero(st->v6mac_used, ZX279133_ACL164_V6MAC_DEPTH);
+ 	bitmap_zero(st->stat49_used, ZX279133_ACL164_STAT49_DEPTH);
+ 	bitmap_zero(st->age_used, ZX279133_ACL164_AGE_DEPTH);
++	memset(st->vlan_slots, 0, sizeof(st->vlan_slots));
+ 	memset(st->src_slots, 0, sizeof(st->src_slots));
+ 	memset(st->nh_slots, 0, sizeof(st->nh_slots));
+ 	memset(st->v6mac_slots, 0, sizeof(st->v6mac_slots));
+@@ -1827,12 +1949,16 @@ static int zx279133_acl164_show(struct seq_file *s, void *unused)
+ 	seq_printf(s, "onu_active: %d initialized: %d ppu_crc32: 0x%08x\n",
+ 		   zx279133_acl164_eth_active(eth), st->initialized,
+ 		   READ_ONCE(eth->ppu_firmware_crc32));
+-	seq_printf(s, "parser: 0x8800=0x%08x(v4,mask4=0x00400000) 0x8801=0x%08x(v6,mask4=0x00200000)\n",
++	seq_printf(s, "parser: 0x8800=0x%08x(v4,m4=0x00470000) 0x8801=0x%08x(v6,m4=0x00270000) 0x8802=0x%08x(v4v,m3=0x0fff00ff) 0x8803=0x%08x(v6v,m3=0x0fff00ff)\n",
+ 		   ZX279133_ACL164_SUBTBL_V4_CFG12,
+-		   ZX279133_ACL164_SUBTBL_V6_CFG12);
+-	seq_printf(s, "parser_idx: 0x8600=0x%08x 0x8601=0x%08x\n",
++		   ZX279133_ACL164_SUBTBL_V6_CFG12,
++		   ZX279133_ACL164_SUBTBL_V4_VLAN_CFG12,
++		   ZX279133_ACL164_SUBTBL_V6_VLAN_CFG12);
++	seq_printf(s, "parser_idx: 0x8600=0x%08x 0x8601=0x%08x 0x8602=0x%08x 0x8603=0x%08x\n",
+ 		   ZX279133_ACL164_SUBTBL_V4_IDX,
+-		   ZX279133_ACL164_SUBTBL_V6_IDX);
++		   ZX279133_ACL164_SUBTBL_V6_IDX,
++		   ZX279133_ACL164_SUBTBL_V4_VLAN_IDX,
++		   ZX279133_ACL164_SUBTBL_V6_VLAN_IDX);
+ 	seq_printf(s, "eram_base: #111=%u #112=%u #113=%u #114=%u stat: #48=0x%x #49=0x%x\n",
+ 		   zx279133_eram_base_of(ZX279133_ACL164_SDT_VLAN),
+ 		   zx279133_eram_base_of(ZX279133_ACL164_SDT_SRC),
+@@ -1876,6 +2002,8 @@ static int zx279133_acl164_show(struct seq_file *s, void *unused)
+ 				   &rule->spec.dip4, ntohs(rule->spec.dport),
+ 				   rule->spec.out_port);
+ 		}
++		if (rule->spec.vlan_tagged)
++			seq_printf(s, " ivid=%u", rule->spec.ingress_vid);
+ 		if (rule->in_ddr)
+ 			seq_printf(s, " ddr=%u", rule->ddr_bucket);
+ 		else
+diff --git a/drivers/net/ethernet/zte/zx279133-acl164.h b/drivers/net/ethernet/zte/zx279133-acl164.h
+index 64c4aa7..a4b3904 100644
+--- a/drivers/net/ethernet/zte/zx279133-acl164.h
++++ b/drivers/net/ethernet/zte/zx279133-acl164.h
+@@ -35,21 +35,31 @@ struct zte_nppt;
+ #define ZX279133_ACL164_NH_DEPTH		512U
+ #define ZX279133_ACL164_V6MAC_DEPTH		512U
+ 
+-/* SE parser commands & metadata for #164 (multi-hash slot 0) */
++/* SE parser commands & metadata for #164 (multi-hash slot 0, 16-slot block 0..15) */
+ #define ZX279133_ACL164_SUBTBL_V4_CFG_CMD	0x8800U
+ #define ZX279133_ACL164_SUBTBL_V6_CFG_CMD	0x8801U
++#define ZX279133_ACL164_SUBTBL_V4_VLAN_CFG_CMD	0x8802U
++#define ZX279133_ACL164_SUBTBL_V6_VLAN_CFG_CMD	0x8803U
+ #define ZX279133_ACL164_SUBTBL_V4_IDX_CMD	0x8600U
+ #define ZX279133_ACL164_SUBTBL_V6_IDX_CMD	0x8601U
++#define ZX279133_ACL164_SUBTBL_V4_VLAN_IDX_CMD	0x8602U
++#define ZX279133_ACL164_SUBTBL_V6_VLAN_IDX_CMD	0x8603U
+ #define ZX279133_ACL164_SR1010_STALE_IDX_CMD	0x8630U
+ 
+ #define ZX279133_ACL164_SUBTBL_V4_TBL_ID	0U
+ #define ZX279133_ACL164_SUBTBL_V6_TBL_ID	1U
+-/* age_en=1, as_en=0, hash_id=1(DDR), hash_tbl_id=0/1, width=3(512b), key_size=8(32B), key_loc=2(K[16..47]) */
++#define ZX279133_ACL164_SUBTBL_V4_VLAN_TBL_ID	2U
++#define ZX279133_ACL164_SUBTBL_V6_VLAN_TBL_ID	3U
++/* age_en=1, as_en=0, hash_id=1(DDR), hash_tbl_id=0..3, width=3(512b), key_size=8(32B), key_loc=2(K[16..47]) */
+ #define ZX279133_ACL164_SUBTBL_V4_CFG12		0x010041c2U
+ #define ZX279133_ACL164_SUBTBL_V6_CFG12		0x010043c2U
+-/* multi_num=2, cfg_tbl_idx=0; multi_num=1, cfg_tbl_idx=1 */
+-#define ZX279133_ACL164_SUBTBL_V4_IDX		0x00010000U
+-#define ZX279133_ACL164_SUBTBL_V6_IDX		0x00008200U
++#define ZX279133_ACL164_SUBTBL_V4_VLAN_CFG12	0x010045c2U
++#define ZX279133_ACL164_SUBTBL_V6_VLAN_CFG12	0x010047c2U
++/* 4 consecutive sub-tables: multi_num=4..1, cfg_tbl_idx=0..3 */
++#define ZX279133_ACL164_SUBTBL_V4_IDX		0x00020000U
++#define ZX279133_ACL164_SUBTBL_V6_IDX		0x00018200U
++#define ZX279133_ACL164_SUBTBL_V4_VLAN_IDX	0x00010400U
++#define ZX279133_ACL164_SUBTBL_V6_VLAN_IDX	0x00008600U
+ 
+ /* #164 r_vlan_action codes */
+ #define ZX279133_ACL164_VLAN_NONE		0U
+@@ -61,6 +71,12 @@ struct zte_nppt;
+ #define ZX279133_ACL164_VLAN_MOD_OUTER		7U
+ #define ZX279133_ACL164_VLAN_MOD_INNER		8U
+ 
++/* mcode_133.bin PC 2477-2481 (MOD_OUTER): r0.31=TPID, r0.29=PCP, r0.28=DEI, r0.27=VID */
++#define ZX279133_ACL164_VLAN_EN_OUTER_ALL	0xb8U
++/* mcode_133.bin r15[26:24]: 0=untagged, 2=single 802.1Q tag, 3=QinQ */
++#define ZX279133_ACL164_VLAN_TAG_CNT_NONE	0U
++#define ZX279133_ACL164_VLAN_TAG_CNT_SINGLE	2U
++
+ struct zx279133_acl164_rule_spec {
+ 	bool ipv6;
+ 	u8 ip_proto;
+@@ -70,6 +86,8 @@ struct zx279133_acl164_rule_spec {
+ 	struct in6_addr dip6;
+ 	__be16 sport;
+ 	__be16 dport;
++	bool vlan_tagged;
++	u16 ingress_vid;
+ 
+ 	u8 out_port;
+ 	u16 out_que;
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index f02b571..eb37515 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -551,6 +551,7 @@ static void zx279133_fast_reply_key_build(u8 *key,
+ 		reply.src_v6 = xlate->dst_v6;
+ 		reply.dst_v6 = xlate->src_v6;
+ 		zx279133_fast_key_build_v6(key, &reply, ip_proto);
++		zx279133_fast_key_vid(key, vid);
+ 	} else {
+ 		zx279133_fast_key_build(key, &reply.tuple, ip_proto);
+ 		zx279133_fast_key_vid(key, vid);
+@@ -898,6 +899,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 	struct net_device *idev;
+ 	struct net_device *odev = NULL;
+ 	bool vlan_inner_ipv4 = false;
++	bool vlan_inner_ipv6 = false;
+ 	bool acl164_on = zx279133_acl164_active(offload->np);
+ 	u16 igemport;
+ 	int i, ret;
+@@ -928,19 +930,23 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 					  vlan.mask->vlan_id);
+ 		if (ret)
+ 			return ret;
+-		if (!zx279133_vlan_enabled(offload->np) || !data->vlan.vid ||
++		if ((!acl164_on && !zx279133_vlan_enabled(offload->np)) ||
++		    !data->vlan.vid ||
+ 		    vlan.mask->vlan_priority || vlan.mask->vlan_dei ||
+ 		    vlan.mask->vlan_tpid != htons(0xffff) ||
+ 		    vlan.key->vlan_tpid != htons(ETH_P_8021Q) ||
+ 		    (vlan.mask->vlan_eth_type &&
+ 		     (vlan.mask->vlan_eth_type != htons(0xffff) ||
+-		      vlan.key->vlan_eth_type != htons(ETH_P_IP)))) {
++		      (vlan.key->vlan_eth_type != htons(ETH_P_IP) &&
++		       !(acl164_on && vlan.key->vlan_eth_type == htons(ETH_P_IPV6)))))) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+-				"NPPT VLAN offload requires active VID keys, exact nonzero VID, IPv4 and no PCP/DEI match");
++				"NPPT VLAN offload requires active VID keys, exact nonzero VID, IPv4/IPv6 and no PCP/DEI match");
+ 			return -EOPNOTSUPP;
+ 		}
+ 		vlan_inner_ipv4 = vlan.mask->vlan_eth_type == htons(0xffff) &&
+ 				  vlan.key->vlan_eth_type == htons(ETH_P_IP);
++		vlan_inner_ipv6 = vlan.mask->vlan_eth_type == htons(0xffff) &&
++				  vlan.key->vlan_eth_type == htons(ETH_P_IPV6);
+ 	}
+ 	if (rule->match.dissector->used_keys & ~supported_keys) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported NPPT match key");
+@@ -1016,8 +1022,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 
+ 	flow_rule_match_basic(rule, &basic);
+ 	if ((basic.key->n_proto != htons(*ipv6 ? ETH_P_IPV6 : ETH_P_IP) &&
+-	     !(data->vlan.tagged && vlan_inner_ipv4 && !*ipv6 &&
+-	       basic.key->n_proto == htons(ETH_P_8021Q))) ||
++	     !(data->vlan.tagged &&
++	       basic.key->n_proto == htons(ETH_P_8021Q) &&
++	       ((vlan_inner_ipv4 && !*ipv6) ||
++		(acl164_on && vlan_inner_ipv6 && *ipv6)))) ||
+ 	    basic.mask->n_proto != htons(0xffff) ||
+ 	    basic.mask->ip_proto != 0xff ||
+ 	    (basic.key->ip_proto != IPPROTO_TCP &&
+@@ -1087,14 +1095,14 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 				return ret;
+ 			break;
+ 		case FLOW_ACTION_VLAN_POP:
+-			if (!zx279133_vlan_enabled(offload->np))
++			if (!acl164_on && !zx279133_vlan_enabled(offload->np))
+ 				return -EOPNOTSUPP;
+ 			ret = zx279133_vlan_edit(&data->vlan, ZX_VLAN_POP, 0, 0);
+ 			if (ret)
+ 				return ret;
+ 			break;
+ 		case FLOW_ACTION_VLAN_MANGLE:
+-			if (!zx279133_vlan_enabled(offload->np) ||
++			if ((!acl164_on && !zx279133_vlan_enabled(offload->np)) ||
+ 			    act->vlan.vid >= VLAN_VID_MASK || act->vlan.prio > 7)
+ 				return -EOPNOTSUPP;
+ 			ret = zx279133_vlan_edit(&data->vlan, ZX_VLAN_REPLACE,
+@@ -1170,27 +1178,38 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		return -EOPNOTSUPP;
+ 	}
+ 	/*
+-	 * In ONU ACL #164 mode, let upstream PPPoE flows reach
+-	 * zx279133_acl164_flow_replace() so their refused reply-key tombstone
+-	 * is recorded before returning -EOPNOTSUPP (even for PPPoE-over-VLAN).
++	 * ONU ACL #164 natively matches outer 802.1Q VID + vlan_tag_cnt on
++	 * both IPv4 and IPv6 and supports LAN2LAN / LAN2WAN POP1/PUSH1/MOD_OUTER
++	 * without SR1010's VID-key microcode calibration. Only reject VID 0
++	 * priority-tag egress push on ACL #164; PPPoE-over-VLAN still proceeds
++	 * to zx279133_acl164_flow_replace() so its tombstone is recorded.
+ 	 */
+-	if (data->vlan.tagged && !(acl164_on && *pppoe_sid) &&
+-	    (*ipv6 || *pppoe_sid || *ingress == *egress ||
+-	     (*ingress == ZX279133_FLOW_PORT_WAN &&
+-	      !zx279133_wan_vlan_enabled(offload->np)))) {
+-		NL_SET_ERR_MSG_MOD(f->common.extack,
+-			"NPPT VLAN ingress requires IPv4 LAN/WAN routing and the direction's VID key");
+-		return -EOPNOTSUPP;
+-	}
+-	if (data->vlan_push && !(acl164_on && *pppoe_sid) &&
+-	    (!zte_nppt_is_wan(offload->np, odev) ||
+-	     *ingress != ZX279133_FLOW_PORT_LAN || *pppoe_sid) &&
+-	    !(zx279133_vlan_enabled(offload->np) && !*ipv6 && !*pppoe_sid &&
+-	      *ingress == ZX279133_FLOW_PORT_WAN && *egress == ZX279133_FLOW_PORT_LAN &&
+-	      (data->vlan_tci & VLAN_VID_MASK))) {
+-		NL_SET_ERR_MSG_MOD(f->common.extack,
+-				   "NPPT VLAN push requires plain LAN-to-physical-WAN routing");
+-		return -EOPNOTSUPP;
++	if (acl164_on) {
++		if (data->vlan_push && !*pppoe_sid &&
++		    !(data->vlan_tci & VLAN_VID_MASK)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "ONU ACL164 VLAN egress push requires nonzero VID");
++			return -EOPNOTSUPP;
++		}
++	} else {
++		if (data->vlan.tagged &&
++		    (*ipv6 || *pppoe_sid || *ingress == *egress ||
++		     (*ingress == ZX279133_FLOW_PORT_WAN &&
++		      !zx279133_wan_vlan_enabled(offload->np)))) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"NPPT VLAN ingress requires IPv4 LAN/WAN routing and the direction's VID key");
++			return -EOPNOTSUPP;
++		}
++		if (data->vlan_push &&
++		    (!zte_nppt_is_wan(offload->np, odev) ||
++		     *ingress != ZX279133_FLOW_PORT_LAN || *pppoe_sid) &&
++		    !(zx279133_vlan_enabled(offload->np) && !*ipv6 && !*pppoe_sid &&
++		      *ingress == ZX279133_FLOW_PORT_WAN && *egress == ZX279133_FLOW_PORT_LAN &&
++		      (data->vlan_tci & VLAN_VID_MASK))) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "NPPT VLAN push requires plain LAN-to-physical-WAN routing");
++			return -EOPNOTSUPP;
++		}
+ 	}
+ 
+ 	flow_action_for_each(i, act, &rule->action) {
+@@ -1565,6 +1584,8 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 		zx279133_fast_key_build_v6(entry->key, data, ip_proto);
+ 	else
+ 		zx279133_fast_key_build(entry->key, &data->tuple, ip_proto);
++	if (data->vlan.tagged)
++		zx279133_fast_key_vid(entry->key, data->vlan.vid);
+ 
+ 	entry->acl164 = true;
+ 	entry->snat = !ipv6 && xlate->src_addr != data->tuple.src_addr;
+@@ -1602,7 +1623,8 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 			    egress == ZX279133_FLOW_PORT_LAN;
+ 	if (entry->upstream || entry->lan_routed)
+ 		zx279133_fast_reply_key_build(entry->reply_key, data, xlate,
+-					      ip_proto, ipv6, 0);
++					      ip_proto, ipv6,
++					      zx279133_vlan_egress_vid(data));
+ 
+ 	mutex_lock(&offload->lock);
+ 	zx279133_refused_tombstones_gc_locked(offload);
+@@ -1719,6 +1741,8 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 	spec.use_stat = true;
+ 	spec.sport = data->tuple.src_port;
+ 	spec.dport = data->tuple.dst_port;
++	spec.vlan_tagged = data->vlan.tagged;
++	spec.ingress_vid = data->vlan.tagged ? data->vlan.vid : 0;
+ 	if (ipv6) {
+ 		spec.sip6 = data->src_v6;
+ 		spec.dip6 = data->dst_v6;
+@@ -1759,12 +1783,12 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 		spec.vlan_action = ZX279133_ACL164_VLAN_MOD_OUTER;
+ 		spec.vlan_outer_tpid = ETH_P_8021Q;
+ 		spec.vlan_outer_tci = data->vlan.tci;
+-		spec.vlan_outer_en = 1;
++		spec.vlan_outer_en = ZX279133_ACL164_VLAN_EN_OUTER_ALL;
+ 	} else if (data->vlan_push) {
+ 		spec.vlan_action = ZX279133_ACL164_VLAN_PUSH1;
+ 		spec.vlan_outer_tpid = ETH_P_8021Q;
+ 		spec.vlan_outer_tci = data->vlan_tci;
+-		spec.vlan_outer_en = 1;
++		spec.vlan_outer_en = ZX279133_ACL164_VLAN_EN_OUTER_ALL;
+ 	} else if (data->vlan.edit == ZX_VLAN_POP) {
+ 		spec.vlan_action = ZX279133_ACL164_VLAN_POP1;
+ 	}
+@@ -1773,9 +1797,8 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 		spec.dscp = data->traffic_class;
+ 	}
+ 
+-	entry->wan_vlan = ingress == ZX279133_FLOW_PORT_WAN ?
+-		data->vlan.tagged : egress == ZX279133_FLOW_PORT_WAN &&
+-		zx279133_vlan_egress_vid(data);
++	/* STAT #49 counts wire bytes at PC 782 before egress VLAN editing. */
++	entry->wan_vlan = data->vlan.tagged;
+ 	entry->has_stat = true;
+ 	entry->lastused = jiffies;
+ 

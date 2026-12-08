@@ -1,0 +1,440 @@
+From: SK-D840N <sk-d840n@local>
+Subject: [PATCH] net: zx279133: bypass L2 isolation on ACL #164 hits and unlock dual-detached L3
+
+Unlock routed ACL #164 offload across detached 9132 electrical ports on
+SK-D840N (mcode_133.bin CRC32 0xc839b946):
+
+- Add a guarded single-instruction cold-load PPU patch in
+  zx279133_ppu_mcode_prepare() (gated by acl164_bypass_isolate=1,
+  ZX279133_MCODE_BOARD_CRC, and exact PC 857 instruction match
+  0x010801ad0a0c0520) redirecting PC 857 from br 5144 to br 2547
+  (0x010801ad04f98520). ACL #164 L3 hits already wrote out_port into
+  h3+22..23 at PC 853..856 and now skip the L2 ERAM 0x1b port isolation
+  drop (PC 5149..5155 / STAT #48[0x196]) while L2 forwarding isolation
+  (PC 4561/4581/4676 -> 5144) remains intact.
+- Break the mutual -EAGAIN peer-wait deadlock in
+  zx279133_acl164_flow_replace() for dual-detached electrical ports via
+  deterministic port ordering (igemport < gemport, or key <= reply_key on
+  same-port detached hairpin/VLAN), while keeping C-01b PPPoE peer
+  validation intact on the reverse direction and all WAN/WAN2->LAN paths.
+- Sync custom unicast MACs from lan-cpu0 (propagated by DSA from detached
+  user ports and bridges) into SPA ONU MAC slots 2..7 via ndo_set_rx_mode
+  so hardware sets r8.9=1 (my-MAC) for L3 routing and TTL decrement.
+
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-lan-conduit.c b/drivers/net/ethernet/zte/zx279133-lan-conduit.c
+index ad0c0dc..48d7b85 100644
+--- a/drivers/net/ethernet/zte/zx279133-lan-conduit.c
++++ b/drivers/net/ethernet/zte/zx279133-lan-conduit.c
+@@ -76,6 +76,25 @@ static int zx279133_lan_conduit_setup_tc(struct net_device *ndev,
+ 						   type_data);
+ }
+ 
++static void zx279133_lan_conduit_set_rx_mode(struct net_device *ndev)
++{
++	struct zx279133_lan_conduit_priv *priv = netdev_priv(ndev);
++
++	zx279133_lan_service_netdev_set_rx_mode(priv->service, ndev);
++}
++
++static int zx279133_lan_conduit_set_mac_address(struct net_device *ndev,
++						void *p)
++{
++	struct zx279133_lan_conduit_priv *priv = netdev_priv(ndev);
++	int ret;
++
++	ret = eth_mac_addr(ndev, p);
++	if (!ret)
++		zx279133_lan_service_netdev_set_rx_mode(priv->service, ndev);
++	return ret;
++}
++
+ static const struct net_device_ops zx279133_lan_conduit_netdev_ops = {
+ 	.ndo_open = zx279133_lan_conduit_open,
+ 	.ndo_stop = zx279133_lan_conduit_stop,
+@@ -84,7 +103,8 @@ static const struct net_device_ops zx279133_lan_conduit_netdev_ops = {
+ 	.ndo_get_stats64 = zx279133_lan_conduit_get_stats64,
+ 	.ndo_change_mtu = zx279133_lan_conduit_change_mtu,
+ 	.ndo_setup_tc = zx279133_lan_conduit_setup_tc,
+-	.ndo_set_mac_address = eth_mac_addr,
++	.ndo_set_rx_mode = zx279133_lan_conduit_set_rx_mode,
++	.ndo_set_mac_address = zx279133_lan_conduit_set_mac_address,
+ 	.ndo_validate_addr = eth_validate_addr,
+ };
+ 
+diff --git a/drivers/net/ethernet/zte/zx279133-lan.h b/drivers/net/ethernet/zte/zx279133-lan.h
+index 677c3b1..fd5a296 100644
+--- a/drivers/net/ethernet/zte/zx279133-lan.h
++++ b/drivers/net/ethernet/zte/zx279133-lan.h
+@@ -68,6 +68,8 @@ struct zx279133_lan_service_ops {
+ 	int (*netdev_setup_tc)(struct zx279133_lan_service *service,
+ 			       struct net_device *ndev,
+ 			       enum tc_setup_type type, void *type_data);
++	void (*netdev_set_rx_mode)(struct zx279133_lan_service *service,
++				   struct net_device *ndev);
+ 	int (*port_wan_set)(struct zx279133_lan_service *service, u16 vid,
+ 			    bool wan);
+ 	int (*port_isolate_set)(struct zx279133_lan_service *service, u16 vid,
+@@ -272,6 +274,14 @@ zx279133_lan_service_netdev_setup_tc(struct zx279133_lan_service *service,
+ 	return service->ops->netdev_setup_tc(service, ndev, type, type_data);
+ }
+ 
++static inline void
++zx279133_lan_service_netdev_set_rx_mode(struct zx279133_lan_service *service,
++					struct net_device *ndev)
++{
++	if (service->ops->netdev_set_rx_mode)
++		service->ops->netdev_set_rx_mode(service, ndev);
++}
++
+ static inline void
+ zx279133_fill_netdev_stats64(struct net_device *ndev,
+ 			     const struct zx279133_netdev_stats *sw_stats,
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+index 9cde7ca..d96941c 100644
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -2297,6 +2297,8 @@ zx279133_lan_netdev_teardown(struct zx279133_lan_service *service,
+ 	if (eth->lan_ndev == ndev) {
+ 		zx279133_qos_forget_dev(eth, ndev);
+ 		eth->lan_ndev = NULL;
++		if (eth->hardware_prepared)
++			zx279133_program_spa_uc_macs(eth);
+ 	}
+ 	mutex_unlock(&eth->datapath_lock);
+ }
+@@ -2339,6 +2341,7 @@ zx279133_lan_netdev_open(struct zx279133_lan_service *service,
+ 		goto out_unlock;
+ 	}
+ 
++	zx279133_program_spa_uc_macs(eth);
+ 	netif_carrier_on(ndev);
+ 	spin_lock_bh(&eth->tx_lock);
+ 	if (zx279133_tx_available_locked(eth))
+@@ -2697,6 +2700,14 @@ static int zx279133_lan_get_rxfh_fields(struct zx279133_lan_service *service,
+ 					      fields);
+ }
+ 
++static void zx279133_lan_netdev_set_rx_mode(struct zx279133_lan_service *service,
++					    struct net_device *ndev)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++
++	queue_work(system_dfl_wq, &eth->rx_mode_work);
++}
++
+ static int zx279133_lan_port_wan_set(struct zx279133_lan_service *service,
+ 				     u16 vid, bool wan)
+ {
+@@ -2748,6 +2759,7 @@ const struct zx279133_lan_service_ops zx279133_lan_service_ops = {
+ 	.netdev_get_stats64 = zx279133_lan_netdev_get_stats64,
+ 	.netdev_change_mtu = zx279133_lan_netdev_change_mtu,
+ 	.netdev_setup_tc = zx279133_lan_netdev_setup_tc,
++	.netdev_set_rx_mode = zx279133_lan_netdev_set_rx_mode,
+ 	.port_wan_set = zx279133_lan_port_wan_set,
+ 	.port_isolate_set = zx279133_lan_port_isolate_set,
+ 	.port_br_isolate_set = zx279133_lan_port_br_isolate_set,
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index c97a672..cb8c3da 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -43,6 +43,9 @@ MODULE_PARM_DESC(rx_hash, "Enable guarded RX flow hashing for the calibrated PPU
+ static bool rx_hash_ipv6 = true;
+ module_param(rx_hash_ipv6, bool, 0444);
+ MODULE_PARM_DESC(rx_hash_ipv6, "Enable IPv6 tuple hashing with the calibrated RX hash programs");
++static bool acl164_bypass_isolate = true;
++module_param(acl164_bypass_isolate, bool, 0444);
++MODULE_PARM_DESC(acl164_bypass_isolate, "Bypass L2 ERAM 0x1b isolation on ONU ACL #164 L3 hits (PC 857 -> 2547); cold load only");
+ 
+ /* np.ko 0x7b5b8: PPS word 0x248b8 + 0x10 * field + 2 * ME.
+  * fpga_read_reg(..., 1) selects PPS and scales word addresses by four.
+@@ -768,34 +771,79 @@ void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth, const u8 *addr)
+ 	}
+ }
+ 
++static void zx279133_spa_uc_mac_append(u8 addrs[][ETH_ALEN],
++				       unsigned int max_addrs,
++				       unsigned int *count,
++				       const u8 base0[ETH_ALEN],
++				       const u8 base1[ETH_ALEN],
++				       const u8 addr[ETH_ALEN],
++				       struct net_device *ndev,
++				       bool *warned)
++{
++	unsigned int i;
++
++	if (!is_valid_ether_addr(addr))
++		return;
++	if (ether_addr_equal(addr, base0) || ether_addr_equal(addr, base1))
++		return;
++	for (i = 0; i < *count; i++) {
++		if (ether_addr_equal(addrs[i], addr))
++			return;
++	}
++	if (*count == max_addrs) {
++		if (!*warned) {
++			netdev_warn(ndev,
++				    "more than %u unicast addresses, only %u forwarded in hardware\n",
++				    max_addrs, max_addrs);
++			*warned = true;
++		}
++		return;
++	}
++	ether_addr_copy(addrs[(*count)++], addr);
++}
++
+ /*
+- * The WAN ingress program forwards a frame in hardware only when its
+- * destination is one of the ONU MAC slots; anything else goes to the CPU.
+- * Slots 0 and 1 hold the WAN address. A macvlan on the WAN, such as one
+- * PPPoE session of several each with its own MAC, puts its address on the
+- * unicast list of the WAN device: give those the remaining slots, so that
+- * their offloaded flows are forwarded downstream too. Caller holds
+- * datapath_lock, with the hardware prepared.
++ * The WAN and ONU ingress programs forward a frame in hardware (and set r8.9
++ * for L3 routing / TTL decrement) only when its destination is one of the SPA
++ * ONU MAC slots; anything else goes to the CPU. Slots 0 and 1 hold the WAN
++ * address and WAN+1. Populate slots 2..7 from both eth0's unicast list (WAN
++ * macvlans) and lan-cpu0's MAC/unicast list (custom MACs on detached DSA user
++ * ports and bridges synced down by DSA). Caller holds datapath_lock, with the
++ * hardware prepared.
+  */
+ void zx279133_program_spa_uc_macs(struct zx279133_eth *eth)
+ {
+ 	u8 addrs[ZX279133_SPA_ONU_MAC_SLOTS - ZX279133_WANID_CPU_MAC_COUNT][ETH_ALEN];
++	u8 base0[ETH_ALEN], base1[ETH_ALEN];
+ 	struct net_device *ndev = eth->ndev;
++	struct net_device *lan_ndev = eth->lan_ndev;
+ 	struct netdev_hw_addr *ha;
++	bool warned = false;
+ 	unsigned int i, n = 0;
+ 
++	ether_addr_copy(base0, ndev->dev_addr);
++	ether_addr_copy(base1, ndev->dev_addr);
++	eth_addr_inc(base1);
++
+ 	netif_addr_lock_bh(ndev);
+-	netdev_for_each_uc_addr(ha, ndev) {
+-		if (n == ARRAY_SIZE(addrs)) {
+-			netdev_warn(ndev,
+-				    "%u unicast addresses, only %zu forwarded in hardware\n",
+-				    netdev_uc_count(ndev), ARRAY_SIZE(addrs));
+-			break;
+-		}
+-		ether_addr_copy(addrs[n++], ha->addr);
+-	}
++	netdev_for_each_uc_addr(ha, ndev)
++		zx279133_spa_uc_mac_append(addrs, ARRAY_SIZE(addrs), &n,
++					   base0, base1, ha->addr, ndev,
++					   &warned);
+ 	netif_addr_unlock_bh(ndev);
+ 
++	if (lan_ndev) {
++		netif_addr_lock_bh(lan_ndev);
++		zx279133_spa_uc_mac_append(addrs, ARRAY_SIZE(addrs), &n,
++					   base0, base1, lan_ndev->dev_addr,
++					   lan_ndev, &warned);
++		netdev_for_each_uc_addr(ha, lan_ndev)
++			zx279133_spa_uc_mac_append(addrs, ARRAY_SIZE(addrs), &n,
++						   base0, base1, ha->addr,
++						   lan_ndev, &warned);
++		netif_addr_unlock_bh(lan_ndev);
++	}
++
+ 	for (i = 0; i < ARRAY_SIZE(addrs); i++)
+ 		zx279133_spa_onu_mac_write(eth, ZX279133_WANID_CPU_MAC_COUNT + i,
+ 					   i < n ? addrs[i] : NULL);
+@@ -3125,7 +3173,7 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ 	u32 first, inst_num, tag, value, entry, pkt_type, i;
+ 	u32 agclk, fw_crc, version_major = 0, version_minor = 0;
+ 	bool version_valid = false;
+-	bool hash, onu_hash;
++	bool hash, onu_hash, onu_iso_bypass;
+ 	int ret;
+ 
+ 	WRITE_ONCE(eth->ppu_firmware_crc32, 0);
+@@ -3157,6 +3205,11 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ 		   get_unaligned_be64(fw->data + 16 +
+ 				      ZX279133_RX_HASH_ONU_HOOK * 8) ==
+ 		   ZX279133_RX_HASH_ONU_EXPECTED;
++	onu_iso_bypass = acl164_bypass_isolate && fw->size == 103456 &&
++			 fw_crc == ZX279133_MCODE_BOARD_CRC &&
++			 get_unaligned_be64(fw->data + 16 +
++					    ZX279133_ACL164_ISO_BYPASS_PC * 8) ==
++			 ZX279133_ACL164_ISO_BYPASS_EXPECTED;
+ 	if (rx_hash && !hash && !onu_hash)
+ 		dev_info(eth->dev,
+ 			 "the RX-hash hook belongs to another PPU firmware; the native RX queues stay\n");
+@@ -3258,6 +3311,19 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ 		if (ret)
+ 			goto out_gate;
+ 	}
++	if (onu_iso_bypass) {
++		u64 block[4];
++		u32 base = ZX279133_ACL164_ISO_BYPASS_PC & ~3U;
++
++		for (i = 0; i < 4; i++)
++			block[i] = get_unaligned_be64(fw->data + 16 +
++						      (base + i) * 8);
++		block[ZX279133_ACL164_ISO_BYPASS_PC & 3U] =
++			ZX279133_ACL164_ISO_BYPASS_PATCHED;
++		ret = zx279133_ppu_hash_write(eth, base, block);
++		if (ret)
++			goto out_gate;
++	}
+ 	p = fw->data + 8 * inst_num + 16;
+ 	end = fw->data + fw->size;
+ 	pkt_type = 0;
+@@ -3357,6 +3423,10 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ 			 "guarded ONU IPv4/IPv6 RX hash installed (queues 1/5), generation=%u\n",
+ 			 eth->rx_hash_loads);
+ 	}
++	if (onu_iso_bypass)
++		dev_info(eth->dev,
++			 "guarded ONU ACL164 L2-isolate bypass installed (PC %u -> 2547)\n",
++			 ZX279133_ACL164_ISO_BYPASS_PC);
+ 
+ out_gate:
+ 	writel(agclk, eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index bc77e2f..f02b571 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -881,9 +881,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		    struct zx279133_flow_data *data,
+ 		    struct zx279133_flow_tuple *xlate,
+ 		    enum zx279133_flow_port *ingress,
+-		    enum zx279133_flow_port *egress, u16 *gemport,
+-		    u8 *ip_proto, u16 *pppoe_sid, bool *ipv6, bool *ppp_dev,
+-		    bool *ingress_bridge_port)
++		    enum zx279133_flow_port *egress, u16 *igemport_out,
++		    u16 *gemport, u8 *ip_proto, u16 *pppoe_sid, bool *ipv6,
++		    bool *ppp_dev, bool *ingress_bridge_port,
++		    bool *egress_bridge_port)
+ {
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+ 	struct flow_match_ipv4_addrs addrs;
+@@ -911,6 +912,8 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 
+ 	*ppp_dev = false;
+ 	*ingress_bridge_port = false;
++	*egress_bridge_port = false;
++	*igemport_out = 0;
+ 
+ 	/* Normalize exact VID policy first; do not equate SDT0 with a VID key. */
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN)) {
+@@ -994,6 +997,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported ingress device");
+ 		return -EOPNOTSUPP;
+ 	}
++	*igemport_out = igemport;
+ 
+ 	flow_rule_match_control(rule, &control);
+ 	if (flow_rule_has_control_flags(control.mask->flags, f->common.extack))
+@@ -1146,6 +1150,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 	rcu_read_lock();
+ 	if (zx279133_dev_has_ppp_rcu(odev, zx279133_vlan_egress_vid(data)))
+ 		*ppp_dev = true;
++	*egress_bridge_port = odev && netif_is_bridge_port(odev);
+ 	rcu_read_unlock();
+ 
+ 	/*
+@@ -1516,9 +1521,10 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 					const struct zx279133_flow_tuple *xlate,
+ 					enum zx279133_flow_port ingress,
+ 					enum zx279133_flow_port egress,
+-					u16 gemport, u8 ip_proto,
++					u16 igemport, u16 gemport, u8 ip_proto,
+ 					u16 pppoe_sid, bool ipv6, bool ppp_dev,
+-					bool ingress_bridge_port)
++					bool ingress_bridge_port,
++					bool egress_bridge_port)
+ {
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+ 	struct zx279133_acl164_rule_spec spec = {};
+@@ -1656,7 +1662,21 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+-	if (entry->lan_routed && ingress_bridge_port) {
++	/*
++	 * Allow a bridge-ingress LAN-routed half or, when both panel ports are
++	 * detached from any bridge, the lower-port direction (igemport < gemport,
++	 * or key <= reply_key on same-port detached hairpin/VLAN) to install first
++	 * and seed reply_flows. This breaks the mutual -EAGAIN deadlock on
++	 * dual-detached L3 LAN2LAN while keeping C-01b peer PPPoE validation
++	 * intact on the reverse direction and all WAN/WAN2->LAN flows.
++	 */
++	if (entry->lan_routed &&
++	    (ingress_bridge_port ||
++	     (!egress_bridge_port &&
++	      (igemport < gemport ||
++	       (igemport == gemport &&
++		memcmp(entry->key, entry->reply_key,
++		       sizeof(entry->key)) <= 0))))) {
+ 		peer = rhashtable_lookup_fast(&offload->reply_flows, entry->key,
+ 					      zx279133_flow_reply_ht_params);
+ 		if (peer && (peer->pppoe || peer->refused)) {
+@@ -1826,8 +1846,9 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	u32 ikey[ZX279133_FAST_IKEY_SIZE / sizeof(u32)];
+ 	u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
+ 	bool ipv6, pppoe, full, snat, ppp_dev, ingress_bridge_port;
++	bool egress_bridge_port;
+ 	unsigned int table_words;
+-	u16 gemport, pppoe_sid = 0;
++	u16 igemport, gemport, pppoe_sid = 0;
+ 	u8 ip_proto;
+ 	int ret;
+ 
+@@ -1838,9 +1859,9 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 		return ret;
+ 	}
+ 	ret = zx279133_flow_parse(offload, bind_dev, f, &data, &xlate,
+-				  &ingress, &egress, &gemport, &ip_proto,
+-				  &pppoe_sid, &ipv6, &ppp_dev,
+-				  &ingress_bridge_port);
++				  &ingress, &egress, &igemport, &gemport,
++				  &ip_proto, &pppoe_sid, &ipv6, &ppp_dev,
++				  &ingress_bridge_port, &egress_bridge_port);
+ 	if (ret) {
+ 		int remove_ret = 0;
+ 
+@@ -1862,9 +1883,10 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	if (zx279133_acl164_active(offload->np))
+ 		return zx279133_acl164_flow_replace(offload, block, f, &data,
+ 						    &xlate, ingress, egress,
+-						    gemport, ip_proto,
++						    igemport, gemport, ip_proto,
+ 						    pppoe_sid, ipv6, ppp_dev,
+-						    ingress_bridge_port);
++						    ingress_bridge_port,
++						    egress_bridge_port);
+ 
+ 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+ 	if (!entry) {
+diff --git a/drivers/net/ethernet/zte/zx279133-rx-hash-onu.h b/drivers/net/ethernet/zte/zx279133-rx-hash-onu.h
+index f6659e0..9f1513e 100644
+--- a/drivers/net/ethernet/zte/zx279133-rx-hash-onu.h
++++ b/drivers/net/ethernet/zte/zx279133-rx-hash-onu.h
+@@ -29,6 +29,21 @@
+ #define ZX279133_RX_HASH_ONU_START	6000
+ #define ZX279133_RX_HASH_ONU_EXPECTED	0x0290822a00068007ULL /* b.eq r5[15:8], 0x0, L4212 */
+ 
++/*
++ * Guarded single-instruction L2-isolation bypass for ONU ACL #164 hits on
++ * mcode_133.bin (CRC32 0xc839b946):
++ *
++ * After ACL #164 rewrites a routed packet, PC 853..856 already write out_port
++ * (r5[29:24]) and L2 offset into h3+22..23, then PC 857 jumps to PC 5144 where
++ * PC 5149..5155 check r10.27 and ERAM 0x1b port isolation (dropping routed
++ * traffic to/from detached ports with STAT #48[0x196]). Redirecting PC 857 to
++ * PC 2547 bypasses L2 isolation for ACL #164 L3 hits while keeping L2
++ * forwarding isolation (PC 4561/4581/4676 -> PC 5144) intact.
++ */
++#define ZX279133_ACL164_ISO_BYPASS_PC		857U
++#define ZX279133_ACL164_ISO_BYPASS_EXPECTED	0x010801ad0a0c0520ULL /* br 5144 */
++#define ZX279133_ACL164_ISO_BYPASS_PATCHED	0x010801ad04f98520ULL /* br 2547 */
++
+ static const u64 zx279133_rx_hash_onu_inst[40] = {
+ 	0x0290bc468002a001ULL, /* 6000: b.eq r8[27:26], 0x0, L6037 */
+ 	0x0290bc45c002a001ULL, /* 6001: b.eq r8[24:23], 0x0, L6037 */

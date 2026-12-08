@@ -27,6 +27,8 @@ TREE_FILES = [
     f"{ZTE_ETH}/zx279133-offload-api.c",
     f"{ZTE_ETH}/zx279133-np.c",
     f"{ZTE_ETH}/zx279133-acl164.c",
+    f"{ZTE_ETH}/zx279133-acl164.h",
+    f"{ZTE_ETH}/zx279133-rx-hash-onu.h",
     f"{ZTE_ETH}/zx279133-lan.h",
     f"{ZTE_ETH}/zx279133-switch.c",
     f"{ZTE_ETH}/zx279133-idm.c",
@@ -260,6 +262,8 @@ def check_tree(tree: Path, report: Report):
     offload_api = load(f"{ZTE_ETH}/zx279133-offload-api.c")
     np_c = load(f"{ZTE_ETH}/zx279133-np.c")
     acl164 = load(f"{ZTE_ETH}/zx279133-acl164.c")
+    acl164_h = load(f"{ZTE_ETH}/zx279133-acl164.h")
+    onu_hash_h = load(f"{ZTE_ETH}/zx279133-rx-hash-onu.h")
     lan_h = load(f"{ZTE_ETH}/zx279133-lan.h")
     switch_c = load(f"{ZTE_ETH}/zx279133-switch.c")
     idm_c = load(f"{ZTE_ETH}/zx279133-idm.c")
@@ -272,6 +276,8 @@ def check_tree(tree: Path, report: Report):
 
     offload_code = strip_c_comments(offload)
     acl164_code = strip_c_comments(acl164)
+    acl164_h_code = strip_c_comments(acl164_h)
+    onu_hash_h_code = strip_c_comments(onu_hash_h)
     lan_h_code = strip_c_comments(lan_h)
     idm_code = strip_c_comments(idm_c)
     netdev_code = strip_c_comments(netdev_c)
@@ -541,13 +547,22 @@ def check_tree(tree: Path, report: Report):
         "zx279133_hosts_fdb_event must call zx279133_acl164_has_mac()",
     )
 
-    # C-16: ACL164 flow replace sets spec.vlan_outer_en = 1
-    vlan_en_count = (len(re.findall(r"spec\.vlan_outer_en\s*=\s*1\s*;", replace_fn))
-                     if replace_fn is not None else 0)
+    # C-16: ACL164 flow replace sets spec.vlan_outer_en = 0xb8 (TPID|PCP|DEI|VID)
+    vlan_en_macro_ok = re.search(
+        r"#\s*define\s+ZX279133_ACL164_VLAN_EN_OUTER_ALL\s+0xb8U?\b",
+        acl164_h_code,
+    ) is not None
+    vlan_en_count = (
+        len(re.findall(
+            r"spec\.vlan_outer_en\s*=\s*(?:ZX279133_ACL164_VLAN_EN_OUTER_ALL|0xb8U?)\s*;",
+            replace_fn,
+        ))
+        if replace_fn is not None else 0
+    )
     report.require(
-        replace_fn is not None and vlan_en_count >= 2,
-        "C-16: ACL #164 VLAN replace/push sets spec.vlan_outer_en = 1",
-        f"expected >=2 spec.vlan_outer_en = 1 assignments in zx279133_acl164_flow_replace, found {vlan_en_count}",
+        replace_fn is not None and vlan_en_macro_ok and vlan_en_count >= 2,
+        "C-16: ACL #164 VLAN replace/push sets spec.vlan_outer_en = 0xb8",
+        f"macro_ok={vlan_en_macro_ok} count={vlan_en_count}",
     )
 
     # C-17: FLOW_CLS_STATS_AGGREGATE rejected in ONU mode
@@ -623,6 +638,80 @@ def check_tree(tree: Path, report: Report):
         "zx279133_lan_control_begin must lock datapath_lock and verify eth->hardware_prepared",
     )
 
+    # C-21: ACL164 entry->snat must not be overwritten with spec.snat_port
+    c21_ok = (
+        replace_fn is not None
+        and re.search(r"entry->snat\s*=\s*!\s*ipv6\s*&&\s*xlate->src_addr\s*!=\s*data->tuple\.src_addr\s*;",
+                      replace_fn) is not None
+        and re.search(r"entry->snat\s*=[^;]*spec\.snat_port", replace_fn) is None
+    )
+    report.require(
+        c21_ok,
+        "C-21: ACL #164 preserves IPv4-address-only entry->snat without port-rewrite overwrite",
+        "zx279133_acl164_flow_replace must not overwrite entry->snat with spec.snat_port",
+    )
+
+    # C-22: ACL164 NAT66 parses IPv6 address mangles and reply key uses translated IPv6
+    parse_fn = extract_function(offload, "zx279133_flow_parse")
+    reply_key_fn = extract_function(offload, "zx279133_fast_reply_key_build")
+    c22_ok = (
+        parse_fn is not None
+        and "zx279133_flow_mangle_ipv6(" in parse_fn
+        and reply_key_fn is not None
+        and "reply.src_v6 = xlate->dst_v6;" in reply_key_fn
+        and "reply.dst_v6 = xlate->src_v6;" in reply_key_fn
+        and replace_fn is not None
+        and "spec.new_sip6 = xlate->src_v6;" in replace_fn
+        and "spec.new_dip6 = xlate->dst_v6;" in replace_fn
+    )
+    report.require(
+        c22_ok,
+        "C-22: ACL #164 NAT66 parses IPv6 mangles and builds translated IPv6 reply keys",
+        "NAT66 requires zx279133_flow_mangle_ipv6, translated reply_key IPv6, and new_sip6/new_dip6",
+    )
+
+    # C-23: Guarded ONU PC 857 L2-isolation bypass patch checks CRC and expected opcode
+    mcode_fn = extract_function(np_c, "zx279133_ppu_mcode_prepare")
+    c23_hdr_ok = (
+        re.search(r"#\s*define\s+ZX279133_ACL164_ISO_BYPASS_PC\s+857U?\b", onu_hash_h_code) is not None
+        and re.search(r"#\s*define\s+ZX279133_ACL164_ISO_BYPASS_EXPECTED\s+0x010801ad0a0c0520ULL\b", onu_hash_h_code) is not None
+        and re.search(r"#\s*define\s+ZX279133_ACL164_ISO_BYPASS_PATCHED\s+0x010801ad04f98520ULL\b", onu_hash_h_code) is not None
+    )
+    c23_fn_ok = (
+        mcode_fn is not None
+        and "ZX279133_ACL164_ISO_BYPASS_PC" in mcode_fn
+        and "ZX279133_ACL164_ISO_BYPASS_EXPECTED" in mcode_fn
+        and "ZX279133_ACL164_ISO_BYPASS_PATCHED" in mcode_fn
+        and "ZX279133_MCODE_BOARD_CRC" in mcode_fn
+    )
+    report.require(
+        c23_hdr_ok and c23_fn_ok,
+        "C-23: ONU PC 857 L2-isolation bypass patch validates board CRC and expected opcode",
+        f"hdr={c23_hdr_ok} fn={c23_fn_ok}",
+    )
+
+    # C-24: ERAM #111 refcounted deduplication and 4-subtable VLAN SE parser masks
+    parser_fn = extract_function(acl164, "zx279133_acl164_program_parser")
+    c24_dedup_ok = (
+        "vlan_slots[" in acl164_code
+        and re.search(r"vlan_slots\[[^\]]+\]\.refcount\+\+", acl164_code) is not None
+        and re.search(r"--\w*->?vlan_slots\[[^\]]+\]\.refcount", acl164_code) is not None
+        and "zx279133_acl164_vlan_key_equal" in acl164_code
+    )
+    c24_parser_ok = (
+        parser_fn is not None
+        and "0x00470000U" in parser_fn
+        and "0x00270000U" in parser_fn
+        and "0x0fff00ffU" in parser_fn
+        and "ZX279133_ACL164_SUBTBL_V4_VLAN_CFG_CMD" in parser_fn
+        and "ZX279133_ACL164_SUBTBL_V6_VLAN_CFG_CMD" in parser_fn
+    )
+    report.require(
+        c24_dedup_ok and c24_parser_ok,
+        "C-24: ACL #164 ERAM #111 uses refcounted dedup and 4-subtable VLAN SE masks",
+        f"dedup={c24_dedup_ok} parser={c24_parser_ok}",
+    )
+
 
 def check_repo(repo: Path, report: Report):
     overlay_dts = repo / OVERLAY_ROOT / BOARD_DTS
@@ -670,7 +759,7 @@ def main(argv=None) -> int:
     if args.repo is not None:
         check_repo(args.repo, report)
 
-    write_summary(report, "ZX279133 NPU hardening invariants (C-01..C-20)",
+    write_summary(report, "ZX279133 NPU hardening invariants (C-01..C-24)",
                   tree_fingerprint(tree, TREE_FILES))
 
     if report.failures:

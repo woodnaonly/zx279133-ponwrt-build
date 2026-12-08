@@ -1,0 +1,115 @@
+From: SK-D840N <sk-d840n@local>
+Subject: [PATCH] net: zx279133: fix ACL #164 entry->snat overwrite and enable NAT66 offload
+
+Fix two ONU ACL #164 flow offload gaps on SK-D840N:
+
+- Remove the redundant entry->snat = spec.snat_ip || spec.snat_port
+  assignment in zx279133_acl164_flow_replace() that overwrote the IPv4
+  source-IP SNAT flag set for inetaddr eviction (preventing false
+  eviction of port-only-translated IPv4 flows on unrelated interface events).
+- Enable NAT66 (IPv6 SNAT/DNAT address rewrite) when ONU ACL #164 is
+  active: mcode_133.bin PC 877-965 and ERAM #112/#113/#114 already
+  implement 128-bit IPv6 address rewrite and incremental L4 checksum
+  updates. Parse FLOW_ACT_MANGLE_HDR_TYPE_IP6 offsets 8..36 into xlate,
+  use translated IPv6 addresses in zx279133_fast_reply_key_build(), and
+  populate spec.snat_ip/dnat_ip and new_sip6/new_dip6 in ACL #164.
+
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index aa50ad3..bc77e2f 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -107,6 +107,8 @@ struct zx279133_flow_tuple {
+ 	__be32 dst_addr;
+ 	__be16 src_port;
+ 	__be16 dst_port;
++	struct in6_addr src_v6;
++	struct in6_addr dst_v6;
+ };
+ 
+ struct zx279133_flow_data {
+@@ -546,8 +548,8 @@ static void zx279133_fast_reply_key_build(u8 *key,
+ 	reply.tuple.src_port = xlate->dst_port;
+ 	reply.tuple.dst_port = xlate->src_port;
+ 	if (ipv6) {
+-		reply.src_v6 = data->dst_v6;
+-		reply.dst_v6 = data->src_v6;
++		reply.src_v6 = xlate->dst_v6;
++		reply.dst_v6 = xlate->src_v6;
+ 		zx279133_fast_key_build_v6(key, &reply, ip_proto);
+ 	} else {
+ 		zx279133_fast_key_build(key, &reply.tuple, ip_proto);
+@@ -768,6 +770,28 @@ static int zx279133_flow_mangle_ipv4(const struct flow_action_entry *act,
+ 	return 0;
+ }
+ 
++static int zx279133_flow_mangle_ipv6(const struct flow_action_entry *act,
++				     struct zx279133_flow_tuple *tuple)
++{
++	u32 off = act->mangle.offset;
++
++	if (act->mangle.mask || (off & 3))
++		return -EOPNOTSUPP;
++	if (off >= offsetof(struct ipv6hdr, saddr) &&
++	    off < offsetof(struct ipv6hdr, saddr) + sizeof(tuple->src_v6)) {
++		memcpy(&tuple->src_v6.s6_addr32[(off - offsetof(struct ipv6hdr, saddr)) / 4],
++		       &act->mangle.val, sizeof(__be32));
++		return 0;
++	}
++	if (off >= offsetof(struct ipv6hdr, daddr) &&
++	    off < offsetof(struct ipv6hdr, daddr) + sizeof(tuple->dst_v6)) {
++		memcpy(&tuple->dst_v6.s6_addr32[(off - offsetof(struct ipv6hdr, daddr)) / 4],
++		       &act->mangle.val, sizeof(__be32));
++		return 0;
++	}
++	return -EOPNOTSUPP;
++}
++
+ static int
+ zx279133_flow_mangle_class(const struct flow_action_entry *act,
+ 			   struct zx279133_flow_data *data, bool ipv6,
+@@ -1030,6 +1054,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 	data->tuple.src_port = ports.key->src;
+ 	data->tuple.dst_port = ports.key->dst;
+ 	*xlate = data->tuple;
++	if (*ipv6) {
++		xlate->src_v6 = data->src_v6;
++		xlate->dst_v6 = data->dst_v6;
++	}
+ 
+ 	flow_action_for_each(i, act, &rule->action) {
+ 		switch (act->id) {
+@@ -1180,6 +1208,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 			if (*ipv6 && act->mangle.offset >= 8 &&
+ 			    act->mangle.offset <= 36 &&
+ 			    !(act->mangle.offset & 3)) {
++				if (acl164_on) {
++					ret = zx279133_flow_mangle_ipv6(act, xlate);
++					break;
++				}
+ 				NL_SET_ERR_MSG_MOD(f->common.extack,
+ 					"NPPT NAT66 address rewrite needs an extended response backend");
+ 				return -EOPNOTSUPP;
+@@ -1670,6 +1702,14 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 	if (ipv6) {
+ 		spec.sip6 = data->src_v6;
+ 		spec.dip6 = data->dst_v6;
++		if (memcmp(&xlate->src_v6, &data->src_v6, sizeof(data->src_v6))) {
++			spec.snat_ip = true;
++			spec.new_sip6 = xlate->src_v6;
++		}
++		if (memcmp(&xlate->dst_v6, &data->dst_v6, sizeof(data->dst_v6))) {
++			spec.dnat_ip = true;
++			spec.new_dip6 = xlate->dst_v6;
++		}
+ 	} else {
+ 		spec.sip4 = data->tuple.src_addr;
+ 		spec.dip4 = data->tuple.dst_addr;
+@@ -1713,7 +1753,6 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 		spec.dscp = data->traffic_class;
+ 	}
+ 
+-	entry->snat = spec.snat_ip || spec.snat_port;
+ 	entry->wan_vlan = ingress == ZX279133_FLOW_PORT_WAN ?
+ 		data->vlan.tagged : egress == ZX279133_FLOW_PORT_WAN &&
+ 		zx279133_vlan_egress_vid(data);
