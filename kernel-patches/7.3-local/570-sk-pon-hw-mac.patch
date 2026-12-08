@@ -1,0 +1,47 @@
+Subject: [PATCH] 570-sk-pon-hw-mac: wire CONFIG_ZTE_ZX279133_PON_HW and retire legacy software PON stub objects
+
+Add Kconfig entry CONFIG_ZTE_ZX279133_PON_HW (default ZTE_ZX279133_ETH so it
+builds built-in =y alongside the NPU driver for check-sk-dtb-compat.py),
+remove the retired legacy software PON stub objects (zx279133-pon.o,
+zx279133-omci.o, zxpon.o) from npu-y, and add the Makefile rule for
+zx279133-pon-hw.o (source provided in kernel-overlays-73).
+
+diff --git a/drivers/net/ethernet/zte/Kconfig b/drivers/net/ethernet/zte/Kconfig
+index f73f157..fe87996 100644
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -98,4 +98,16 @@ config ZTE_ZX279133_SWITCH
+ 	  RTL8372N uses, because the transport VIDs are the same ones this
+ 	  board's 9132 ports already carry as their PVID.
+ 
++config ZTE_ZX279133_PON_HW
++	tristate "ZTE ZX279133 native optical PON MAC hardware driver"
++	depends on ZTE_ZX279133_ETH
++	depends on OF && HAS_IOMEM
++	select CRC32
++	default ZTE_ZX279133_ETH
++	help
++	  Enable the standalone ZX279133 0x17000000 optical PON MAC driver
++	  supporting GPON, XG-PON1, XGS-PON, 1G-EPON, and 10G-EPON (asymmetric
++	  and symmetric), exposing the /dev/zte-pon ABI v2 character device
++	  with eye-safe default TX gating and debugfs loopback diagnostics.
++
+ endif # NET_VENDOR_ZTE
+diff --git a/drivers/net/ethernet/zte/Makefile b/drivers/net/ethernet/zte/Makefile
+index 920aade..9b38386 100644
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -14,7 +14,6 @@ npu-y := zx279133-main.o zx279133-tm.o zx279133-np.o zx279133-idm.o \
+ 
+ npu-y += zx279133-host.o zx279133-native.o zx279133-meter.o zx279133-qos.o \
+ 	 zx279133-acl164.o
+-npu-y += zx279133-pon.o zx279133-omci.o zxpon.o
+ npu-$(CONFIG_ZTE_ZX279133_NATIVE_DEBUG) += zx279133-native-debug.o
+ 
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
+@@ -23,3 +22,5 @@ obj-$(CONFIG_ZTE_ZX279133_SWITCH) += zx279133-switch.o
+ 
+ obj-$(CONFIG_ZTE_ZX279133_FNOFFLOAD) += fnoffload.o
+ fnoffload-y := zx279133-offload.o
++
++obj-$(CONFIG_ZTE_ZX279133_PON_HW) += zx279133-pon-hw.o

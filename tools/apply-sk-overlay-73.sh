@@ -96,9 +96,13 @@ grep -q 'ZX279133_RTL8372N_USER_PORT_MAX[[:space:]]*8' \
 # The Uni SerDes PHY is not in this list: it is part of the board layer
 # now, and the check for it is the one below that says it is in the tree.
 for leftover in \
-	drivers/net/ethernet/zte/zx279133-rgmii.c ; do
+	drivers/net/ethernet/zte/zx279133-rgmii.c \
+	drivers/net/ethernet/zte/zx279133-pon.c \
+	drivers/net/ethernet/zte/zx279133-omci.c \
+	drivers/net/ethernet/zte/zxpon.c \
+	drivers/net/ethernet/zte/zxpon.h ; do
 	[ ! -e "$tree/$leftover" ] || {
-		echo "the 6.18 driver file $leftover reached the 7.3 tree" >&2; exit 1; }
+		echo "the 6.18/legacy driver file $leftover reached the 7.3 tree" >&2; exit 1; }
 done
 for kept in \
 	drivers/net/ethernet/zte/zx279133.h \
@@ -110,11 +114,10 @@ for kept in \
 	drivers/net/ethernet/zte/zx279133-switch.c \
 	drivers/net/ethernet/zte/zx279133-lan1-led.h \
 	drivers/net/ethernet/zte/zx279133-9132.h \
-	drivers/net/ethernet/zte/zx279133-pon.c \
-	drivers/net/ethernet/zte/zx279133-omci.c \
 	drivers/net/ethernet/zte/zx279133-omci-wire.h \
-	drivers/net/ethernet/zte/zxpon.c \
-	drivers/net/ethernet/zte/zxpon.h \
+	drivers/net/ethernet/zte/zx279133-pon-hw.c \
+	include/linux/zx279133-pon-hw.h \
+	include/uapi/linux/zte_pon.h \
 	drivers/phy/zte/phy-zx279133-uni-serdes.c ; do
 	[ -f "$tree/$kept" ] || {
 		echo "the 7.3 driver file $kept is missing from the tree" >&2; exit 1; }

@@ -219,7 +219,52 @@ def run_tests(ucode):
             "local_total": 950,
         }
         assert call("luci.skd840n-pon")["acceleration"] == off_active
-        print("PASS: real ucode RPCs, all-protocol PON/BOSA/SerDes/OAM fields, offload_status/ACL164/RX-hash, POSIX-ERE check, missing nodes, PID reuse/zombie/stale state, null values, temperature, no credentials")
+
+        # Unified hardware PON driver (/sys/kernel/debug/zx279133-pon-hw/status)
+        # fallback when legacy /sys/class/net/eth0/pon_* and zxpond marker are absent.
+        for legacy_path in (
+            "/sys/class/net/eth0/pon_mode",
+            "/sys/class/net/eth0/pon_caps",
+            "/sys/class/net/eth0/pon_serdes",
+            "/sys/class/net/eth0/pon_bosa",
+            "/sys/class/net/eth0/oam_transport",
+            "/sys/class/net/eth0/omci_transport",
+            "/sys/class/net/eth0/pon_state",
+            "/var/run/zxpond-status.json",
+        ):
+            p = fixture / legacy_path.lstrip("/")
+            if p.exists():
+                p.unlink()
+        write(
+            "/sys/kernel/debug/zx279133-pon-hw/status",
+            "driver=zx279133-pon-hw\n"
+            "abi_version=2\n"
+            "active=1\n"
+            "initialized=1\n"
+            "mode=7 (xgpon)\n"
+            "init_errno=0\n"
+            "bosa_present=1 bosa_chip=UX3361 bosa_tx_disabled=1 bosa_rx_los=1\n"
+            "pll_locked=1 rx_los=1 cdr_locked=1 ds_synced=0 serdes_diff_words=0\n"
+            "serdes_pll_reg=0x00000001 serdes_rx_reg=0x00000003\n"
+            "onu_state=O1 onu_id=0 eqd=0 state_seq=2\n"
+            "ploam_rx=0 ploam_tx=0 omci_rx=7 omci_tx=7 epon_oam_rx=1 epon_oam_tx=1 idm_omci_cb=8\n"
+            "service_ready=0 flow_count=0 tx_pon_control=0x080003ff vlan_rewrite=0\n"
+            "sn=SECRET_SN_DO_NOT_LEAK loid=SECRET_LOID_DO_NOT_LEAK\n",
+        )
+        hw_res = call("luci.skd840n-pon")
+        assert hw_res["capabilities"]["pon_transport"] is True
+        assert hw_res["pon"]["software_state"] == "O1"
+        assert hw_res["pon"]["active_mode"] == "xgpon"
+        assert hw_res["pon"]["family"] == "itu"
+        assert hw_res["pon"]["optical"]["chip"] == "UX3361"
+        assert hw_res["pon"]["optical"]["tx_disabled"] is True
+        assert hw_res["serdes"]["profile"] == "xgpon"
+        assert hw_res["serdes"]["pll_lock"] is True and hw_res["serdes"]["cdr_lock"] is True
+        assert hw_res["serdes"]["diff_words"] == 0
+        assert hw_res["transport"]["implemented"] is True and hw_res["transport"]["submitted"] == 7
+        assert hw_res["oam"]["transport"]["submitted"] == 1
+        assert "SECRET" not in json.dumps(hw_res)
+        print("PASS: real ucode RPCs, all-protocol PON/BOSA/SerDes/OAM fields, zx279133-pon-hw debugfs fallback, offload_status/ACL164/RX-hash, POSIX-ERE check, missing nodes, PID reuse/zombie/stale state, null values, temperature, no credentials")
 
 
 if __name__ == "__main__":

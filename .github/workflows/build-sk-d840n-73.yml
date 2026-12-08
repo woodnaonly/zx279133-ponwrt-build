@@ -1024,12 +1024,11 @@ jobs:
             --file drivers/net/ethernet/zte/zx279133-np.c \
             --file drivers/net/ethernet/zte/zx279133-offload-api.c \
             --file drivers/net/ethernet/zte/zx279133-offload.c \
-            --file drivers/net/ethernet/zte/zx279133-omci.c \
-            --file drivers/net/ethernet/zte/zx279133-pon.c \
+            --file drivers/net/ethernet/zte/zx279133-pon-hw.c \
             --file drivers/net/ethernet/zte/zx279133-qos.c \
             --file drivers/net/ethernet/zte/zx279133-rtl8372n.c \
             --file drivers/net/ethernet/zte/zx279133-switch.c \
-            --file drivers/net/ethernet/zte/zxpon.c \
+            --file drivers/net/ethernet/zte/zx279133-tm.c \
             --file drivers/net/mdio/mdio-zx279133.c \
             --file drivers/net/phy/phy_device.c \
             --file drivers/phy/zte/phy-zx279133-pon-serdes.c \

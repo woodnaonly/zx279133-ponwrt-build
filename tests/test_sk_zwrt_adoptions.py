@@ -601,18 +601,20 @@ def test_new_zwrt_adoptions_round4() -> None:
 def test_new_zwrt_adoptions_round5() -> None:
     sh = find_sh()
 
-    # 1. Kernel zx279133-pon.c synchronizes oam netdev MAC on NETDEV_CHANGEADDR
-    pon_c = (
+    # 1. Retired legacy zx279133-pon.c (oam dummy netdev) is gone; unified
+    #    zx279133-pon-hw.c reads the WAN MAC directly from eth0 (ndev->dev_addr).
+    assert not (
         REPO / "kernel-overlays-73/drivers/net/ethernet/zte/zx279133-pon.c"
+    ).exists(), "retired legacy zx279133-pon.c must not exist"
+    pon_hw_c = (
+        REPO / "kernel-overlays-73/drivers/net/ethernet/zte/zx279133-pon-hw.c"
     ).read_text(encoding="utf-8")
     for tok in (
-        "event == NETDEV_CHANGEADDR",
-        "dev_hold(oam);",
-        "oam->reg_state == NETREG_REGISTERED",
-        "eth_hw_addr_inherit(oam, dev);",
-        "dev_put(oam);",
+        "zx279133_pon_ops_ndev()",
+        "is_valid_ether_addr(ndev->dev_addr)",
+        "zx279133_pon_epon_write_mac(pon, 0, ndev->dev_addr)",
     ):
-        assert tok in pon_c, f"missing {tok} in zx279133-pon.c"
+        assert tok in pon_hw_c, f"missing {tok} in zx279133-pon-hw.c"
 
     # 2. zxpond.init syntax, network reload trigger, and sandboxed legacy MAC migration
     init_path = REPO / "overlays/package/utils/zxpond/files/zxpond.init"

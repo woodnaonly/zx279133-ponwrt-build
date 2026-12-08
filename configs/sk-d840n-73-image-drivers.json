@@ -24,23 +24,23 @@
       ]
     },
     {
-      "label": "slice 4: the PON netdev",
-      "needle": "zxpon",
-      "why": "the PON netdev the PON stack registers",
+      "label": "slice 4: the hardware PON driver",
+      "needle": "zte-pon",
+      "why": "the unified hardware PON driver (/dev/zte-pon) built into the kernel",
       "sources": [
-        { "root": "tree", "path": "drivers/net/ethernet/zte/zx279133-pon.c" },
-        { "root": "board", "path": "drivers/net/ethernet/zte/zx279133-pon.c" },
-        { "root": "repo", "path": "kernel-overlays-73/drivers/net/ethernet/zte/zx279133-pon.c" }
+        { "root": "tree", "path": "drivers/net/ethernet/zte/zx279133-pon-hw.c" },
+        { "root": "board", "path": "drivers/net/ethernet/zte/zx279133-pon-hw.c" },
+        { "root": "repo", "path": "kernel-overlays-73/drivers/net/ethernet/zte/zx279133-pon-hw.c" }
       ]
     },
     {
-      "label": "slice 4: the OMCI transport counter",
-      "needle": "omci_transport",
-      "why": "the sysfs attribute the PON stack exposes - the bench reads it to see that OMCI frames go out and come back",
+      "label": "slice 4: the hardware PON debugfs status",
+      "needle": "zx279133-pon-hw",
+      "why": "the hardware PON platform driver and debugfs control plane exposed on the board",
       "sources": [
-        { "root": "tree", "path": "drivers/net/ethernet/zte/zx279133-pon.c" },
-        { "root": "board", "path": "drivers/net/ethernet/zte/zx279133-pon.c" },
-        { "root": "repo", "path": "kernel-overlays-73/drivers/net/ethernet/zte/zx279133-pon.c" }
+        { "root": "tree", "path": "drivers/net/ethernet/zte/zx279133-pon-hw.c" },
+        { "root": "board", "path": "drivers/net/ethernet/zte/zx279133-pon-hw.c" },
+        { "root": "repo", "path": "kernel-overlays-73/drivers/net/ethernet/zte/zx279133-pon-hw.c" }
       ]
     },
     {

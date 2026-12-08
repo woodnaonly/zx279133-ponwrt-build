@@ -375,6 +375,13 @@ int main(int argc, char **argv)
 	openlog("zxpond", LOG_PID | (isatty(STDERR_FILENO) ? LOG_PERROR : 0),
 		LOG_DAEMON);
 
+	if (access("/dev/zte-pon", F_OK) == 0) {
+		syslog(LOG_NOTICE,
+		       "hardware PON device /dev/zte-pon active; yielding to zte-pond");
+		closelog();
+		return 0;
+	}
+
 	result = zx_config_load(&config, "/etc/config");
 	valid = !result;
 	enabled = config.enabled;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check that the ported PON / OMCI stack fits the Linux 7.3 tree.
+"""Check that the unified hardware PON stack fits the Linux 7.3 tree.
 
 None of the driver can be compiled on the machine that pushes this
 repository: there is no aarch64 cross toolchain there, and the build only
@@ -10,26 +10,30 @@ actually use.
 
 What is checked:
 
-  * The five files the stack brings are in the tree, and they are the ones
-    this repository carries.
-  * The protocol core is closed: every function zxpon.h declares is defined
-    in zxpon.c, and every function zxpon.c defines is declared in zxpon.h.
-    The same file is compiled into the userspace daemon, so a name that
-    exists on one side only is a link error there, not here.
-  * Every kernel function the stack calls is reachable: the header that
-    defines it has to be in the file's own include closure.  A header that
-    defines a name is not enough - the file has to include it, directly or
-    through another header, or the compiler cannot see the name.
-  * The kernel-side contract holds: the tree's zx279133.h declares the
-    seven functions the two kernel files define, and the tree's eth
-    structure carries the fields they use.
-  * The four hooks are wired: the attach and the stop in main.c, the
-    carrier kick in mac.c, and the management queue's prepare in idm.c.
-  * The build wiring is there: the three objects are in the NPU module.
-  * The dependencies the new code creates are met: the LED class and the
-    LED triggers have to be on, because the driver registers a trigger and
-    publishes the loss-of-signal state through it, and the board device
-    tree has to name the trigger and the optical signal detect line.
+  * The unified hardware PON files are in the tree and match the copies
+    carried in kernel-overlays-73/, while the 4 retired legacy software PON
+    stub files (zx279133-pon.c, zxpon.c, zxpon.h, zx279133-omci.c) are gone.
+  * The UAPI v2 header (include/uapi/linux/zte_pon.h) and kernel bridge header
+    (include/linux/zx279133-pon-hw.h) define the full /dev/zte-pon ABI and
+    datapath/offload callback contract.
+  * Every kernel function zx279133-pon-hw.c calls is reachable through its
+    own include closure.
+  * The kernel-side contract holds: zx279133.h declares the unified Queue 0
+    OMCI/OAM and WAN-mode helpers (and no retired legacy stubs), and
+    struct zx279133_eth carries the fields they use.
+  * Conflict #1 & #2 closures hold:
+    - zx279133-main.c drives BOTH eth0 carrier and the zx279133-pon green LED
+      trigger from zx279133_pon_hw_cb_set_o5_state(), registers zx279133-los,
+      reads opsd-gpios, and has zero calls to retired legacy attach/stop/kick.
+    - phy-zx279133-pon-serdes.c guards zx279133_pon_serdes_set_pon_mode()
+      with zx279133_pon_serdes_hw_owned returning -EBUSY.
+    - zx279133-pon-hw.c enforces laser eye-safety (zte,defer-tx-until-configured,
+      txp-gpios GPIOD_OUT_LOW, BOSA SOFT_TX_DIS), CAP_NET_ADMIN, and mode 0600.
+  * The build wiring builds zx279133-pon-hw.o under CONFIG_ZTE_ZX279133_PON_HW
+    and omits the retired legacy stub objects.
+  * The board device tree & SoC dtsi declare opsd-gpios, zx279133-los,
+    zx279133-pon, pon-hw@17000000, txp-gpios, and zte,defer-tx-until-configured,
+    and the kernel config fragments enable LEDS_CLASS and LEDS_TRIGGERS.
 
 Usage:
   check-sk-pon-api.py --tree TREE [--repo REPO]
@@ -43,106 +47,76 @@ from pathlib import Path
 
 ZTE = "drivers/net/ethernet/zte"
 
-# The files the 7.3 line's driver tree brings into the kernel.
+# The files the unified hardware PON stack brings into the kernel tree.
 STACK_FILES = [
-    "zxpon.h",
-    "zxpon.c",
-    "zx279133-omci-wire.h",
-    "zx279133-omci.c",
-    "zx279133-pon.c",
+    f"{ZTE}/zx279133-pon-hw.c",
+    f"{ZTE}/zx279133-omci-wire.h",
+    "include/linux/zx279133-pon-hw.h",
+    "include/uapi/linux/zte_pon.h",
 ]
 
-# The functions the two kernel files define and the tree has to declare.
+# Retired legacy software PON stub files that must NOT be present.
+RETIRED_FILES = [
+    f"{ZTE}/zx279133-pon.c",
+    f"{ZTE}/zxpon.c",
+    f"{ZTE}/zxpon.h",
+    f"{ZTE}/zx279133-omci.c",
+]
+
+# The functions the unified NPU/PON integration declares in zx279133.h.
 KERNEL_FUNCTIONS = [
-    "zx279133_pon_note_rxsd",
-    "zx279133_pon_carrier_kick",
-    "zx279133_pon_attach",
-    "zx279133_pon_stop",
     "zx279133_omci_reclaim",
     "zx279133_omci_prepare",
-    "zx279133_omci_send",
+    "zx279133_idm_omci_xmit_ppu",
+    "zx279133_idm_epon_oam_xmit",
+    "zx279133_pon_sync_wan_mode",
+    "zx279133_tm_epon_usch_quiesce",
 ]
 
-# The fields the two kernel files use in struct zx279133_eth.
+# Retired legacy prototypes that must no longer appear in zx279133.h.
+RETIRED_FUNCTIONS = [
+    "zx279133_pon_attach",
+    "zx279133_pon_stop",
+    "zx279133_pon_carrier_kick",
+    "zx279133_pon_note_rxsd",
+]
+
+# The fields the unified PON/LED integration uses in struct zx279133_eth.
 ETH_FIELDS = [
-    "omci_buffer",
-    "omci_dma",
+    "omci_ring_buf",
+    "omci_ring_dma",
     "omci_done",
     "omci_producer",
-    "omci_pending",
-    "omci_submitted",
-    "omci_completed",
-    "omci_error",
+    "pon_hw_ops",
+    "pon_hw_present",
+    "pon_o5_ready",
     "pon_led_work",
     "opsd_gpio",
     "los_trigger",
+    "pon_led",
 ]
 
-# The kernel names each file calls, and the header that has to define them.
-# The second element is the header the call has to be reachable through.
+# Kernel symbols zx279133-pon-hw.c calls that must be reachable via its include closure.
 KERNEL_APIS = {
-    "zxpon.c": [
-        ("memcpy", "linux/string.h"),
-        ("memset", "linux/string.h"),
-        ("uint8_t", "linux/types.h"),
-        ("uint16_t", "linux/types.h"),
-        ("uint32_t", "linux/types.h"),
-    ],
-    "zx279133-omci.c": [
+    f"{ZTE}/zx279133-pon-hw.c": [
         ("readl", "linux/io.h"),
         ("writel", "linux/io.h"),
-        ("lower_32_bits", "linux/wordpart.h"),
-        ("upper_32_bits", "linux/wordpart.h"),
-        ("cpu_to_le32", "linux/types.h"),
-        ("dmam_alloc_coherent", "linux/dma-mapping.h"),
-        ("readl_poll_timeout", "linux/iopoll.h"),
-        ("dma_rmb", "linux/compiler.h"),
-        ("wmb", "linux/compiler.h"),
-        ("memcpy", "linux/string.h"),
-        ("memset", "linux/string.h"),
-        ("mutex_lock", "linux/mutex.h"),
-        ("mutex_unlock", "linux/mutex.h"),
-    ],
-    "zx279133-pon.c": [
-        ("netif_carrier_on", "linux/netdevice.h"),
-        ("netif_carrier_off", "linux/netdevice.h"),
-        ("netif_carrier_ok", "linux/netdevice.h"),
-        ("netif_start_queue", "linux/netdevice.h"),
-        ("netif_stop_queue", "linux/netdevice.h"),
-        ("alloc_netdev", "linux/netdevice.h"),
-        ("register_netdev", "linux/netdevice.h"),
-        ("unregister_netdev", "linux/netdevice.h"),
-        ("free_netdev", "linux/netdevice.h"),
-        ("netdev_priv", "linux/netdevice.h"),
-        ("to_net_dev", "linux/netdevice.h"),
-        ("register_netdevice_notifier", "linux/notifier.h"),
-        ("unregister_netdevice_notifier", "linux/notifier.h"),
-        ("netdev_notifier_info_to_dev", "linux/notifier.h"),
-        ("device_create_file", "linux/sysfs.h"),
-        ("device_remove_file", "linux/sysfs.h"),
-        ("sysfs_emit", "linux/sysfs.h"),
-        ("led_trigger_register_simple", "linux/leds.h"),
-        ("led_trigger_unregister_simple", "linux/leds.h"),
-        ("led_trigger_event", "linux/leds.h"),
-        ("genl_register_family", "net/genetlink.h"),
-        ("genl_unregister_family", "net/genetlink.h"),
-        ("genlmsg_new", "net/genetlink.h"),
-        ("genlmsg_put_reply", "net/genetlink.h"),
-        ("genlmsg_cancel", "net/genetlink.h"),
-        ("genlmsg_end", "net/genetlink.h"),
-        ("genlmsg_reply", "net/genetlink.h"),
-        ("nla_put_string", "net/netlink.h"),
-        ("nla_data", "net/netlink.h"),
-        ("nla_policy", "net/netlink.h"),
-        ("dev_kfree_skb", "linux/skbuff.h"),
-        ("dev_warn", "linux/device.h"),
-        ("schedule_delayed_work", "linux/workqueue.h"),
+        ("devm_gpiod_get_optional", "linux/gpio/consumer.h"),
+        ("gpiod_set_value_cansleep", "linux/gpio/consumer.h"),
+        ("gpiod_get_value_cansleep", "linux/gpio/consumer.h"),
+        ("misc_register", "linux/miscdevice.h"),
+        ("misc_deregister", "linux/miscdevice.h"),
+        ("capable", "linux/capability.h"),
+        ("CAP_NET_ADMIN", "uapi/linux/capability.h"),
+        ("debugfs_create_dir", "linux/debugfs.h"),
+        ("of_property_read_bool", "linux/of.h"),
+        ("zx279133_pon_serdes_claim_hw", "linux/phy/phy-zx279133-pon.h"),
+        ("zx279133_bosa_set_tx_enable", "linux/zx279133-bosa.h"),
+        ("zx279133_bosa_get_diag", "linux/zx279133-bosa.h"),
+        ("spin_lock_irqsave", "linux/spinlock.h"),
+        ("spin_unlock_irqrestore", "linux/spinlock.h"),
         ("cancel_delayed_work_sync", "linux/workqueue.h"),
         ("msecs_to_jiffies", "linux/jiffies.h"),
-        ("mutex_lock", "linux/mutex.h"),
-        ("mutex_unlock", "linux/mutex.h"),
-        ("THIS_MODULE", "linux/module.h"),
-        ("ARPHRD_NONE", "linux/if_arp.h"),
     ],
 }
 
@@ -154,13 +128,15 @@ CONTROL_WORDS = {
     "sizeof", "typeof", "default", "break", "continue",
 }
 
-# Words that can start a declaration.
+# Words that can start a declaration (including kernel return qualifiers).
 TYPE_WORDS = {
     "int", "void", "char", "long", "short", "unsigned", "signed", "struct",
     "union", "enum", "const", "static", "extern", "inline", "bool", "size_t",
     "ssize_t", "u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64", "__u8",
     "__u16", "__u32", "__u64", "__s32", "__le16", "__le32", "__le64",
     "__be16", "__be32", "__be64", "__sum16", "__sum32", "__wsum",
+    "__must_check", "__init", "__exit", "__maybe_unused", "__always_inline",
+    "__cold",
 }
 
 
@@ -181,7 +157,7 @@ def is_declaration(line, name, previous=""):
         above = previous.strip().rstrip(";{,").strip()
         if above:
             last = above.split()[-1]
-            if last.rstrip("*") in TYPE_WORDS or last.endswith("*"):
+            if last.strip("*") in TYPE_WORDS or last.endswith("*"):
                 return True
     if not stripped.endswith((";", "{", ",")):
         return False
@@ -194,7 +170,7 @@ def is_declaration(line, name, previous=""):
     last = prefix.split()[-1]
     if last in CONTROL_WORDS:
         return False
-    return last.rstrip("*") in TYPE_WORDS or last.endswith("*")
+    return last.strip("*") in TYPE_WORDS or last.endswith("*")
 
 
 # What a header has to look like for a name to count as defined by it.
@@ -372,60 +348,76 @@ def main():
     report = Report()
     zte = tree / ZTE
 
-    print(f"the PON / OMCI stack in {tree}")
+    print(f"the unified hardware PON stack in {tree}")
 
     print("the files the stack brings")
-    for name in STACK_FILES:
-        report.require((zte / name).is_file(),
-                       f"{ZTE}/{name} is in the tree")
+    for rel in STACK_FILES:
+        report.require((tree / rel).is_file(), f"{rel} is in the tree")
+    for rel in RETIRED_FILES:
+        report.require(not (tree / rel).exists(),
+                       f"retired legacy stub {rel} is absent from the tree")
 
-    if not all((zte / name).is_file() for name in STACK_FILES):
+    if not all((tree / rel).is_file() for rel in STACK_FILES):
         return finish(report)
 
     if args.repo:
         repo = Path(args.repo)
-        overlay = repo / "kernel-overlays-73" / ZTE
-        for name in STACK_FILES:
-            carried = overlay / name
+        overlay = repo / "kernel-overlays-73"
+        for rel in STACK_FILES:
+            carried = overlay / rel
             if not carried.is_file():
-                report.require(False, f"the 7.3 driver tree carries {name}")
+                report.require(False, f"the 7.3 driver tree carries {rel}")
                 continue
-            in_tree = (zte / name).read_bytes()
+            in_tree = (tree / rel).read_bytes()
             carried_bytes = carried.read_bytes()
             report.require(
                 hashlib.sha256(in_tree).hexdigest() ==
                 hashlib.sha256(carried_bytes).hexdigest(),
-                f"the tree's {name} is the one the repository carries")
+                f"the tree's {rel} is the one the repository carries")
+        for rel in RETIRED_FILES:
+            report.require(not (overlay / rel).exists(),
+                           f"retired legacy stub {rel} is absent from kernel-overlays-73")
 
-    print("the protocol core is closed")
-    header = strip_comments(read(zte / "zxpon.h"))
-    source = strip_comments(read(zte / "zxpon.c"))
-    declared = set(re.findall(r"^\s*(?:void|int|uint\d+_t|const char \*)\s*"
-                               r"(zxpon_\w+)\s*\(", header, re.M))
-    defined = set(re.findall(r"^\s*(?:void|int|uint\d+_t|const char \*)\s*"
-                              r"(zxpon_\w+)\s*\(", source, re.M))
-    # zxpon_state_name returns a pointer; catch it separately.
-    defined |= set(re.findall(r"^\s*const char\s*\*\s*(zxpon_\w+)\s*\(",
-                              source, re.M))
-    missing_definitions = sorted(declared - defined)
-    missing_declarations = sorted(defined - declared)
-    report.require(not missing_definitions,
-                   "every function zxpon.h declares is defined in zxpon.c"
-                   + (f" (missing: {missing_definitions})"
-                      if missing_definitions else ""))
-    report.require(not missing_declarations,
-                   "every function zxpon.c defines is declared in zxpon.h"
-                   + (f" (missing: {missing_declarations})"
-                      if missing_declarations else ""))
+    print("the UAPI v2 and hardware bridge headers")
+    uapi_h = strip_comments(read(tree / "include/uapi/linux/zte_pon.h"))
+    for token in (
+        "ZTE_PON_ABI_VERSION",
+        'ZTE_PON_DEV_PATH',
+        '"/dev/zte-pon"',
+        "ZTE_PON_MODE_EPON",
+        "ZTE_PON_MODE_10GEPON_ASYM",
+        "ZTE_PON_MODE_10GEPON_SYM",
+        "ZTE_PON_MODE_GPON",
+        "ZTE_PON_MODE_XGPON",
+        "ZTE_PON_MODE_XGSPON",
+        "ZTE_PON_IOC_GET_INFO",
+        "ZTE_PON_IOC_SET_CONFIG",
+        "ZTE_PON_IOC_SET_DATAPATH",
+        "ZTE_PON_IOC_GET_EPON_INFO",
+    ):
+        report.require(token in uapi_h,
+                       f"include/uapi/linux/zte_pon.h defines {token}")
+    hw_h = strip_comments(read(tree / "include/linux/zx279133-pon-hw.h"))
+    for token in (
+        "struct zx279133_pon_hw_ops",
+        "zx279133_pon_hw_register_ops",
+        "zx279133_pon_hw_unregister_ops",
+        "zx279133_pon_hw_is_active",
+        "zx279133_pon_hw_select_tx_ctrl",
+        "zx279133_pon_hw_rx_omci",
+        "zx279133_pon_hw_flow_gem",
+    ):
+        report.require(token in hw_h,
+                       f"include/linux/zx279133-pon-hw.h declares {token}")
 
     print("the kernel names the stack calls")
-    for name, apis in KERNEL_APIS.items():
-        closure = Closure(tree).build(zte / name)
+    for rel, apis in KERNEL_APIS.items():
+        closure = Closure(tree).build(tree / rel)
         wanted = [symbol for symbol, _ in apis]
         found = closure.index(wanted)
         absent = [symbol for symbol in wanted if symbol not in found]
         report.require(not absent,
-                       f"{name} sees every kernel name it calls"
+                       f"{rel} sees every kernel name it calls"
                        + (f" (missing: {absent})" if absent else ""))
 
     print("the kernel-side contract")
@@ -434,6 +426,10 @@ def main():
         report.require(re.search(r"\b%s\s*\(" % re.escape(function),
                                  eth_header) is not None,
                        f"zx279133.h declares {function}")
+    for retired in RETIRED_FUNCTIONS:
+        report.require(re.search(r"\b%s\s*\(" % re.escape(retired),
+                                 eth_header) is None,
+                       f"zx279133.h no longer declares retired {retired}")
     struct_match = re.search(r"struct zx279133_eth \{(.*?)\n\};", eth_header, re.S)
     struct_body = struct_match.group(1) if struct_match else ""
     for field in ETH_FIELDS:
@@ -441,34 +437,71 @@ def main():
                                  struct_body) is not None,
                        f"struct zx279133_eth carries {field}")
 
-    print("the four hooks")
+    print("the unified hooks, Conflict #1/#2 closures, and laser eye-safety")
     main_c = strip_comments(read(zte / "zx279133-main.c"))
-    mac_c = strip_comments(read(zte / "zx279133-mac.c"))
     idm_c = strip_comments(read(zte / "zx279133-idm.c"))
-    report.require(re.search(r"zx279133_pon_attach\s*\(\s*ndev\s*\)",
-                             main_c) is not None,
-                   "main.c attaches the PON stack to the WAN netdev")
-    report.require(re.search(r"zx279133_pon_stop\s*\(\s*\)",
-                             main_c) is not None,
-                   "main.c stops the PON stack on teardown")
+    pon_hw_c = strip_comments(read(zte / "zx279133-pon-hw.c"))
     report.require(re.search(r"devm_gpiod_get_optional\s*\(\s*dev\s*,\s*"
                              r"\"opsd\"", main_c) is not None,
                    "main.c reads the optical signal detect GPIO")
     report.require(re.search(r"led_trigger_register_simple\s*\(\s*"
                              r"\"zx279133-los\"", main_c) is not None,
                    "main.c registers the loss-of-signal LED trigger")
-    report.require(re.search(r"zx279133_pon_carrier_kick\s*\(",
-                             mac_c) is not None,
-                   "mac.c kicks the carrier when the link comes up")
-    report.require(re.search(r"zx279133_omci_prepare\s*\(",
-                             idm_c) is not None,
-                   "idm.c claims the management queue's slot")
+    report.require(re.search(r"led_trigger_register_simple\s*\(\s*"
+                             r"\"zx279133-pon\"", main_c) is not None,
+                   "main.c registers the green PON LED trigger")
+    report.require("zx279133_pon_hw_register_ops" in main_c
+                   and "zx279133_pon_hw_unregister_ops" in main_c,
+                   "main.c registers and unregisters zx279133_pon_hw_ops")
+    o5_match = re.search(
+        r"zx279133_pon_hw_cb_set_o5_state\s*\([^)]*\)\s*\{.*?\n\}",
+        main_c, re.S)
+    o5_body = o5_match.group(0) if o5_match else ""
+    report.require(
+        "led_trigger_event(eth->pon_led" in o5_body
+        and "netif_carrier_on(eth->ndev)" in o5_body
+        and "netif_carrier_off(eth->ndev)" in o5_body,
+        "Conflict #1: zx279133_pon_hw_cb_set_o5_state drives both green LED and eth0 carrier")
+    for retired in ("zx279133_pon_attach", "zx279133_pon_stop", "zx279133_pon_carrier_kick"):
+        report.require(retired not in main_c,
+                       f"main.c has no call to retired {retired}")
+    report.require(re.search(r"zx279133_omci_prepare\s*\(", idm_c) is not None,
+                   "idm.c prepares the Queue 0 management ring")
+    report.require("zx279133_pon_hw_rx_omci" in idm_c,
+                   "idm.c dispatches BIT(15) management RX frames to zx279133_pon_hw_rx_omci")
+    report.require(
+        '"zte,defer-tx-until-configured"' in pon_hw_c
+        and 'devm_gpiod_get_optional(dev, "txp", GPIOD_OUT_LOW)' in pon_hw_c
+        and "zx279133_bosa_set_tx_enable(false)" in pon_hw_c,
+        "zx279133-pon-hw.c enforces laser eye-safety defaults (defer-tx, txp LOW, BOSA TX off)")
+    report.require(
+        "pon->miscdev.mode = 0600;" in pon_hw_c
+        and "capable(CAP_NET_ADMIN)" in pon_hw_c,
+        "zx279133-pon-hw.c restricts /dev/zte-pon to mode 0600 and CAP_NET_ADMIN")
+    report.require("zx279133_pon_serdes_claim_hw(true)" in pon_hw_c,
+                   "zx279133-pon-hw.c claims PON SerDes hardware ownership")
+
+    serdes_c_path = tree / "drivers/phy/zte/phy-zx279133-pon-serdes.c"
+    if serdes_c_path.is_file():
+        serdes_c = strip_comments(read(serdes_c_path))
+        set_mode_match = re.search(
+            r"zx279133_pon_serdes_set_pon_mode\s*\([^)]*\)\s*\{.*?\n\}",
+            serdes_c, re.S)
+        set_mode_body = set_mode_match.group(0) if set_mode_match else ""
+        report.require(
+            "zx279133_pon_serdes_hw_owned" in set_mode_body
+            and "return -EBUSY;" in set_mode_body,
+            "Conflict #2: zx279133_pon_serdes_set_pon_mode returns -EBUSY when hw_owned")
+    else:
+        report.note("phy-zx279133-pon-serdes.c is not in this tree")
 
     print("the build wiring")
     makefile = read(zte / "Makefile")
-    for obj in ("zx279133-pon.o", "zx279133-omci.o", "zxpon.o"):
-        report.require(obj in makefile,
-                       f"the NPU module builds {obj}")
+    report.require("zx279133-pon-hw.o" in makefile,
+                   "the zte Makefile builds zx279133-pon-hw.o")
+    for retired_obj in ("zx279133-pon.o", "zx279133-omci.o", "zxpon.o"):
+        report.require(retired_obj not in makefile,
+                       f"the zte Makefile no longer builds retired {retired_obj}")
 
     print("the dependencies the new code creates")
     dts = tree / "arch" / "arm64" / "boot" / "dts" / "zte" / "zx279133-sk-d840n.dts"
@@ -479,8 +512,21 @@ def main():
                        "the board device tree names the optical signal detect")
         report.require('linux,default-trigger = "zx279133-los"' in board,
                        "the board device tree uses the loss-of-signal trigger")
+        report.require('linux,default-trigger = "zx279133-pon"' in board,
+                       "the board device tree uses the green PON trigger")
     else:
         report.note("the board device tree is not in this tree")
+
+    dtsi = tree / "arch" / "arm64" / "boot" / "dts" / "zte" / "zx279133.dtsi"
+    if dtsi.is_file():
+        soc = read(dtsi)
+        report.require("pon-hw@17000000" in soc
+                       and 'compatible = "zte,zx279133-pon-hw"' in soc
+                       and "txp-gpios" in soc
+                       and "zte,defer-tx-until-configured" in soc,
+                       "the SoC dtsi declares eye-safe pon-hw@17000000 with txp-gpios")
+    else:
+        report.note("the SoC dtsi is not in this tree")
 
     if args.repo:
         repo = Path(args.repo)

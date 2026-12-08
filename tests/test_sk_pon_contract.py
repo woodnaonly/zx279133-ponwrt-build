@@ -153,13 +153,23 @@ fw4_rev = re.search(r"^PKG_SOURCE_VERSION:=([0-9a-f]{40})$", fw4_mk, re.M).group
 ucode_check = (ROOT / "scripts/check-sk-d840n-ucode.sh").read_text(encoding="utf-8")
 assert "bash run_tests.sh" in ucode_check and fw4_rev in ucode_check
 kernel = ROOT / "kernel-overlays-73/drivers/net/ethernet/zte"
-assert "ZXPON_CMD_OMCI_TX" in (kernel / "zx279133-pon.c").read_text(encoding="utf-8")
-assert "GENL_ADMIN_PERM" in (kernel / "zx279133-pon.c").read_text(encoding="utf-8")
-sender = (kernel / "zx279133-omci.c").read_text(encoding="utf-8")
-assert "readl_poll_timeout" in sender and "skb_put_padto" not in sender
-for define in ("ZXPON_CMD_OMCI_TX", "ZXPON_A_OMCI_FRAME", "ZXPON_A_MAX", "ZXPON_CMD_MAX"):
-    values = [re.search(r"#define\s+" + define + r"\s+(\d+)", p.read_text(encoding="utf-8"))[1]
-              for p in (kernel / "zxpon.h", ROOT / "overlays/package/utils/zxpond/src/zxpon.h")]
-    assert values[0] == values[1], define
+for retired in ("zx279133-pon.c", "zxpon.c", "zxpon.h", "zx279133-omci.c"):
+    assert not (kernel / retired).exists(), f"retired legacy PON stub must not exist: {retired}"
+pon_hw = (kernel / "zx279133-pon-hw.c").read_text(encoding="utf-8")
+assert '"zte-pon"' in pon_hw and "pon->miscdev.mode = 0600;" in pon_hw
+assert "capable(CAP_NET_ADMIN)" in pon_hw
+assert '"zte,defer-tx-until-configured"' in pon_hw
+assert 'devm_gpiod_get_optional(dev, "txp", GPIOD_OUT_LOW)' in pon_hw
+assert "zx279133_bosa_set_tx_enable(false)" in pon_hw
+assert "zx279133_pon_serdes_claim_hw(true)" in pon_hw
+uapi_h = (ROOT / "kernel-overlays-73/include/uapi/linux/zte_pon.h").read_text(encoding="utf-8")
+for sym in ("ZTE_PON_ABI_VERSION", '"/dev/zte-pon"', "ZTE_PON_IOC_GET_INFO",
+            "ZTE_PON_IOC_SET_CONFIG", "ZTE_PON_IOC_SET_DATAPATH", "ZTE_PON_IOC_GET_EPON_INFO"):
+    assert sym in uapi_h, sym
+hw_h = (ROOT / "kernel-overlays-73/include/linux/zx279133-pon-hw.h").read_text(encoding="utf-8")
+for sym in ("zx279133_pon_hw_register_ops", "zx279133_pon_hw_rx_omci", "zx279133_pon_hw_flow_gem"):
+    assert sym in hw_h, sym
+assert "[ -c /dev/zte-pon ] && return 0" in (ROOT / "overlays/package/utils/zxpond/files/zxpond.init").read_text(encoding="utf-8")
+assert 'access("/dev/zte-pon", F_OK) == 0' in (ROOT / "overlays/package/utils/zxpond/src/zxpond.c").read_text(encoding="utf-8")
 assert "version 2 of the GNU General Public License" in (ROOT / "overlays/package/libs/libzxpon-omci/omci/LICENSE").read_text(encoding="utf-8")
-print("PASS: 8 menu targets, bounded RPC/ACL (one named program, no wildcard), no donor runtime paths, UTF-8, source pins and build selections")
+print("PASS: 8 menu targets, bounded RPC/ACL (one named program, no wildcard), no donor runtime paths, unified pon-hw eye-safety/CAP_NET_ADMIN/zxpond yield, UTF-8, source pins and build selections")

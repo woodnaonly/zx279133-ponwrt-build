@@ -13,47 +13,108 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "kernel-patches/7.3-local/MANIFEST.json"
 P330 = ROOT / "kernel-patches/7.3-local/330-sk-pon-serdes-all-modes.patch"
 P340 = ROOT / "kernel-patches/7.3-local/340-sk-zx279133-bosa-optical.patch"
-K_ZXPON_H = ROOT / "kernel-overlays-73/drivers/net/ethernet/zte/zxpon.h"
-U_ZXPON_H = ROOT / "overlays/package/utils/zxpond/src/zxpon.h"
-K_PON_C = ROOT / "kernel-overlays-73/drivers/net/ethernet/zte/zx279133-pon.c"
+P560 = ROOT / "kernel-patches/7.3-local/560-sk-pon-pinctrl-dts-bosa-serdes.patch"
+P570 = ROOT / "kernel-patches/7.3-local/570-sk-pon-hw-mac.patch"
+P580 = ROOT / "kernel-patches/7.3-local/580-sk-pon-datapath-offload.patch"
+K_ZTE = ROOT / "kernel-overlays-73/drivers/net/ethernet/zte"
+K_PON_HW_C = K_ZTE / "zx279133-pon-hw.c"
+K_PON_HW_H = ROOT / "kernel-overlays-73/include/linux/zx279133-pon-hw.h"
+K_ZTE_PON_H = ROOT / "kernel-overlays-73/include/uapi/linux/zte_pon.h"
 DTS = ROOT / "kernel-overlays-73/arch/arm64/boot/dts/zte/zx279133-sk-d840n.dts"
 CFG = ROOT / "scripts/configure-sk-d840n.sh"
 OAM_H = ROOT / "overlays/package/libs/libzxpon-omci/zxpon-omci.h"
 
 
 def check_repo():
-    # 1. Kernel & userspace zxpon.h ABI defines must match identically
-    defines = [
-        "ZXPON_A_OMCI_FRAME", "ZXPON_A_MODE", "ZXPON_A_ACTIVE_MODE",
-        "ZXPON_A_CHIP_CAPS", "ZXPON_A_BOSA_CAPS", "ZXPON_A_OAM_FRAME",
-        "ZXPON_A_OMCI_EXT_FRAME", "ZXPON_A_GPON_PWD", "ZXPON_A_ONU_MAC",
-        "ZXPON_A_MAX", "ZXPON_CMD_OMCI_TX", "ZXPON_CMD_SET_MODE",
-        "ZXPON_CMD_GET_CAPS", "ZXPON_CMD_OAM_TX", "ZXPON_CMD_MAX",
-    ]
-    k_txt = K_ZXPON_H.read_text(encoding="utf-8")
-    u_txt = U_ZXPON_H.read_text(encoding="utf-8")
-    for name in defines:
-        km = re.search(r"#define\s+" + name + r"\s+(\d+)", k_txt)
-        um = re.search(r"#define\s+" + name + r"\s+(\d+)", u_txt)
-        assert km and um and km.group(1) == um.group(1), (name, km, um)
+    # 1. Legacy software PON stub files are retired; unified UAPI v2 + kernel header intact
+    for retired in ("zx279133-pon.c", "zxpon.c", "zxpon.h", "zx279133-omci.c"):
+        assert not (K_ZTE / retired).exists(), f"retired legacy PON stub still present: {retired}"
 
-    for mode in (
-        "ZXPON_MODE_AUTO", "ZXPON_MODE_GPON", "ZXPON_MODE_XGPON",
-        "ZXPON_MODE_XGSPON", "ZXPON_MODE_EPON", "ZXPON_MODE_10GEPON_ASYM",
-        "ZXPON_MODE_10GEPON_SYM",
+    uapi_txt = K_ZTE_PON_H.read_text(encoding="utf-8")
+    for tok in (
+        "#define ZTE_PON_ABI_VERSION",
+        'ZTE_PON_DEV_PATH',
+        '"/dev/zte-pon"',
+        "ZTE_PON_MODE_EPON",
+        "ZTE_PON_MODE_10GEPON_ASYM",
+        "ZTE_PON_MODE_10GEPON_SYM",
+        "ZTE_PON_MODE_GPON",
+        "ZTE_PON_MODE_XGPON",
+        "ZTE_PON_MODE_XGSPON",
+        "ZTE_PON_IOC_GET_INFO",
+        "ZTE_PON_IOC_SET_CONFIG",
+        "ZTE_PON_IOC_SET_MSK",
+        "ZTE_PON_IOC_SET_DATAPATH",
+        "ZTE_PON_IOC_SET_AUTH_STATE",
+        "ZTE_PON_IOC_GET_OMCI_CAP",
+        "ZTE_PON_IOC_GET_DIAG_SNAP",
+        "ZTE_PON_IOC_GET_L2BR",
+        "ZTE_PON_IOC_SET_EPON_CHURNING",
+        "ZTE_PON_IOC_SET_EPON_CTRL",
+        "ZTE_PON_IOC_GET_EPON_INFO",
     ):
-        assert mode in k_txt and mode in u_txt, mode
+        assert tok in uapi_txt, f"missing {tok} in include/uapi/linux/zte_pon.h"
 
-    # 2. Kernel zx279133-pon.c wires SET_MODE, GET_CAPS, OAM_TX, oam netdev & sysfs
-    pon_c = K_PON_C.read_text(encoding="utf-8")
+    hw_h_txt = K_PON_HW_H.read_text(encoding="utf-8")
+    for tok in (
+        "struct zx279133_pon_hw_ops",
+        "zx279133_pon_hw_register_ops",
+        "zx279133_pon_hw_unregister_ops",
+        "zx279133_pon_hw_is_active",
+        "zx279133_pon_hw_select_tx_ctrl",
+        "zx279133_pon_hw_rx_omci",
+        "zx279133_pon_hw_flow_gem",
+    ):
+        assert tok in hw_h_txt, f"missing {tok} in include/linux/zx279133-pon-hw.h"
+
+    # 2. Unified hardware PON driver (zx279133-pon-hw.c) + patches 560/570/580 contracts
+    pon_hw_c = K_PON_HW_C.read_text(encoding="utf-8")
     for sym in (
-        "ZXPON_CMD_SET_MODE", "ZXPON_CMD_GET_CAPS", "ZXPON_CMD_OAM_TX",
-        "zx279133_pon_serdes_set_pon_mode", "zx279133_bosa_get_caps",
-        "zx279133_bosa_get_diag", "dev_attr_pon_mode", "dev_attr_pon_caps",
-        "dev_attr_pon_serdes", "dev_attr_pon_bosa", "dev_attr_oam_transport",
-        'alloc_netdev(0, "oam"',
+        '"zte,zx279133-pon-hw"',
+        '"zte,defer-tx-until-configured"',
+        'devm_gpiod_get_optional(dev, "txp", GPIOD_OUT_LOW)',
+        "zx279133_pon_serdes_claim_hw(true)",
+        "zx279133_bosa_set_tx_enable(false)",
+        "zx279133_bosa_get_diag",
+        "pon->miscdev.mode = 0600;",
+        "capable(CAP_NET_ADMIN)",
+        "zx279133_pon_ops_set_o5_state",
     ):
-        assert sym in pon_c, f"missing {sym} in zx279133-pon.c"
+        assert sym in pon_hw_c, f"missing {sym} in zx279133-pon-hw.c"
+
+    p560 = P560.read_text(encoding="utf-8")
+    for tok in (
+        "pon-hw@17000000",
+        'compatible = "zte,zx279133-pon-hw";',
+        "txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;",
+        "zte,defer-tx-until-configured;",
+        "zx279133_pon_serdes_hw_owned",
+        "if (READ_ONCE(zx279133_pon_serdes_hw_owned))",
+        "return -EBUSY;",
+    ):
+        assert tok in p560, f"missing {tok} in 560-sk-pon-pinctrl-dts-bosa-serdes.patch"
+
+    p570 = P570.read_text(encoding="utf-8")
+    for tok in (
+        "config ZTE_ZX279133_PON_HW",
+        "-npu-y += zx279133-pon.o zx279133-omci.o zxpon.o",
+        "+obj-$(CONFIG_ZTE_ZX279133_PON_HW) += zx279133-pon-hw.o",
+    ):
+        assert tok in p570, f"missing {tok} in 570-sk-pon-hw-mac.patch"
+
+    p580 = P580.read_text(encoding="utf-8")
+    for tok in (
+        'led_trigger_register_simple("zx279133-pon", &eth->pon_led)',
+        "zx279133_pon_hw_cb_set_o5_state",
+        "netif_carrier_on(eth->ndev)",
+        "netif_carrier_off(eth->ndev)",
+        "dev_attr_pon_serdes",
+        "dev_attr_pon_bosa",
+        "zx279133_pon_hw_register_ops",
+        "zx279133_pon_hw_rx_omci",
+        "zx279133_pon_hw_flow_gem",
+    ):
+        assert tok in p580, f"missing {tok} in 580-sk-pon-datapath-offload.patch"
 
     # 3. Rust OAM FFI header exports full IEEE/CTC OAM ABI
     oam_h = OAM_H.read_text(encoding="utf-8")
@@ -96,24 +157,28 @@ def check_repo():
     ):
         assert tok in p340, f"missing {tok} in 340-sk-zx279133-bosa-optical.patch"
 
-    # 6. MANIFEST.json matches exact byte size & SHA256 for 330 and 340
+    # 6. MANIFEST.json matches exact byte size & SHA256 for 330, 340, 560, 570, 580
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     by_name = {e["file"]: e for e in manifest["patches"]}
-    for path in (P330, P340):
+    for path in (P330, P340, P560, P570, P580):
         ent = by_name.get(path.name)
         assert ent is not None, f"{path.name} missing from MANIFEST.json"
         raw = path.read_bytes()
         assert ent["bytes"] == len(raw), (path.name, ent["bytes"], len(raw))
         assert ent["sha256"] == hashlib.sha256(raw).hexdigest(), path.name
 
-    # 7. DTS enables &i2c0 with bosa@51 and configure script pins I2C/BOSA/HWMON
+    # 7. DTS enables &i2c0 with bosa@51, opsd-gpios, and PON/LOS LED triggers;
+    #    configure script pins I2C/BOSA/HWMON/PHY_ZX279133_PON_SERDES
     dts = DTS.read_text(encoding="utf-8")
     assert "&i2c0 {" in dts and 'compatible = "zte,zx279133-bosa";' in dts and "reg = <0x51>;" in dts
+    assert "opsd-gpios = <&gpio2 1 GPIO_ACTIVE_HIGH>;" in dts
+    assert 'linux,default-trigger = "zx279133-pon";' in dts
+    assert 'linux,default-trigger = "zx279133-los";' in dts
     cfg = CFG.read_text(encoding="utf-8")
     for sym in ("I2C", "I2C_CHARDEV", "I2C_ZX279133", "ZX279133_BOSA", "HWMON", "PHY_ZX279133_PON_SERDES"):
         assert f"pin_y {sym}" in cfg, f"missing pin_y {sym} in configure-sk-d840n.sh"
 
-    print("PASS: all-protocol PON contracts (6 SerDes profiles, genl v2 ABI sync, OAM FFI, I2C0/BOSA eye-safety, MANIFEST, DTS)")
+    print("PASS: all-protocol unified PON contracts (6 SerDes profiles + -EBUSY guard, /dev/zte-pon ABI v2, pon-hw eye-safety, OAM FFI, I2C0/BOSA, MANIFEST 330/340/560/570/580, DTS)")
 
 
 def check_dtb(dtb_path: Path):
@@ -155,7 +220,14 @@ def check_dtb(dtb_path: Path):
     bosa_path = i2c_path + "/bosa@51"
     assert bosa_path in nodes, "bosa@51 missing under i2c@14f03000"
     assert nodes[bosa_path].get("compatible") == b"zte,zx279133-bosa\0", nodes[bosa_path]
-    print(f"PASS: DTB verified ({i2c_path} okay + {bosa_path} zte,zx279133-bosa)")
+    pon_hw_nodes = [k for k in nodes if k.endswith("/pon-hw@17000000")]
+    assert pon_hw_nodes, "pon-hw@17000000 missing from compiled DTB"
+    pon_hw_path = pon_hw_nodes[0]
+    assert nodes[pon_hw_path].get("status") == b"okay\0", nodes[pon_hw_path]
+    assert nodes[pon_hw_path].get("compatible") == b"zte,zx279133-pon-hw\0", nodes[pon_hw_path]
+    assert "txp-gpios" in nodes[pon_hw_path], "txp-gpios missing on pon-hw@17000000"
+    assert "zte,defer-tx-until-configured" in nodes[pon_hw_path], "zte,defer-tx-until-configured missing on pon-hw@17000000"
+    print(f"PASS: DTB verified ({i2c_path} okay + {bosa_path} zte,zx279133-bosa + {pon_hw_path} zte,zx279133-pon-hw eye-safe)")
 
 
 if __name__ == "__main__":

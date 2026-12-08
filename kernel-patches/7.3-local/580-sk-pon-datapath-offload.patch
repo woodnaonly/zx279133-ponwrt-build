@@ -1,0 +1,1493 @@
+Subject: [PATCH] 580-sk-pon-datapath-offload: unify optical PON lifecycle, IDM OMCI/OAM, USCH/UOPC, and ACL #164 offload
+
+Connect the SK-D840N ZX279133 NPU/IDM/TM/offload driver exclusively to the
+unified 0x17000000 optical PON MAC driver (zx279133-pon-hw), retiring all
+legacy software PON stub calls while preserving 9132 DSA LAN (lan1..4),
+mcode_133.bin SPA 0x40, C-10, C-12b, C-19, and all existing CI invariants:
+  1. Unified PON lifecycle & LED/carrier ownership (zx279133-main.c,
+     zx279133-mac.c, zx279133-netdev.c, zx279133.h): remove legacy
+     zx279133_pon_attach/stop/carrier_kick/note_rxsd hooks, register the
+     zx279133-pon green LED trigger alongside zx279133-los, drive both
+     netif_carrier_on/off(eth->ndev) and led_trigger_event(eth->pon_led, ...)
+     directly from zx279133_pon_hw_cb_set_o5_state(), keep eth0 carrier OFF
+     until o5_ready when pon-hw is present (skipping fixed-link phylink),
+     and expose read-only pon_serdes and pon_bosa sysfs attrs on eth0.
+  2. eth0 PON TX (zx279133-netdev.c): when zx279133_pon_hw_is_active(),
+     route WAN TX to port 0 (PON0), bypass HW TX csum (skb_checksum_help),
+     populate metadata[4] via zx279133_pon_hw_select_tx_ctrl(), and apply
+     optional zx279133_pon_hw_tx_vlan_fixup(); keep lan-cpu0 + 9132 DSA
+     untouched.
+  3. IDM RX & Queue 0 OMCI / Q8 EPON OAM TX (zx279133-idm.c): intercept
+     word1 & BIT(15) at SK +0x80 frame offset -> zx279133_pon_hw_rx_omci()
+     and recycle through reuse_buffer / __zx279133_idm_rx_post_page()
+     (preserving the single zx279133_idm_rx_sync_for_device callsite); move
+     Queue 0 zx279133_omci_prepare()/zx279133_omci_reclaim() directly into
+     zx279133-idm.c so zx279133-omci.c is no longer needed; preserve
+     mcode_133.bin native metadata[4] = 0x1e070000 | omcc_gem_id and Q8
+     EPON OAM transmit (zx279133_idm_epon_oam_xmit).
+  4. USCH/UOPC WAN-mode sync (zx279133-tm.c): port zx279133_uopc_apply_wan_mode()
+     and zx279133_native_usch_sync_tcont0() (GPON 17 T-CONT vs EPON 8 LLID,
+     10G US pre_gap 0x00100010 vs 0x00110011, SPA static LLID + RED jumbo/FEC),
+     preserving C-12b (no SSCH port 1..5 writes in ONU mode).
+  5. ACL #164 optical PON offload (zx279133-offload-api.c, zx279133-offload.c):
+     return out_port = 0 for eth0 when acl164_active && pon_hw_is_active,
+     query zx279133_pon_hw_flow_gem() to pack spec.out_que into r[5][31:23],
+     return -EAGAIN pre-O5 and -EOPNOTSUPP on SW-only VLAN rewrite/multi-GEM.
+
+diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
+index 233e0dd..2769b4d 100644
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -10,6 +10,7 @@
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
+ #include <linux/interrupt.h>
++#include <linux/lockdep.h>
+ #include <linux/prefetch.h>
+ #include <linux/slab.h>
+ #include <linux/tcp.h>
+@@ -679,6 +680,30 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 			goto reuse_buffer;
+ 		}
+ 		if (word1 & BIT(15)) {
++			if (zx279133_pon_hw_is_active() && len >= 14 &&
++			    len <= ZX279133_IDM_RX_FRAME_LIMIT) {
++				if (buffer.xsk) {
++					struct xdp_buff *xdp = buffer.xdp;
++
++					xsk_buff_set_size(xdp,
++							  zx279133_idm_rx_frame_offset + len);
++					xsk_buff_dma_sync_for_cpu(xdp);
++					zx279133_pon_hw_rx_omci(
++						xdp->data + zx279133_idm_rx_frame_offset,
++						len, word1);
++					zx279133_idm_rx_sync_xsk_for_device(eth, xdp);
++				} else {
++					page_pool_dma_sync_for_cpu(
++						zx279133_rx_page_pool(page),
++						page, 0, len);
++					zx279133_pon_hw_rx_omci(
++						page_address(page) +
++						ZX279133_IDM_RX_PAYLOAD_OFFSET +
++						zx279133_idm_rx_frame_offset,
++						len, word1);
++				}
++				goto reuse_buffer;
++			}
+ 			u64_stats_inc(&stats->rx_descriptor_flag_drops);
+ 			zx279133_stats_rx_dropped(eth, ndev);
+ 			goto reuse_buffer;
+@@ -973,6 +998,8 @@ deliver_skb:
+ 			if (lan_dsa_active && lan_source && eth->lan_ndev) {
+ 				rx_ndev = eth->lan_ndev;
+ 				zx279133_idm_rx_prepare_dsa(skb, word1);
++			} else if (rx_ndev == ndev && zx279133_pon_hw_is_active()) {
++				zx279133_pon_hw_rx_fixup(skb);
+ 			}
+ 			/* The terminal PPU program marks only parsed transport tuples.
+ 			 * XDP may have changed that tuple before XDP_PASS delivery.
+@@ -1517,6 +1544,44 @@ void zx279133_idm_tx_reclaim_work(struct work_struct *work)
+ 				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
+ }
+ 
++/* Caller holds eth->tx_lock (spin_lock_bh). */
++void zx279133_omci_reclaim(struct zx279133_eth *eth)
++{
++	u16 done, in_flight;
++
++	lockdep_assert_held(&eth->tx_lock);
++	if (!eth->omci_pending)
++		return;
++	done = readl(eth->base + ZX279133_IDM_BASE +
++		     zx279133_idm_tx_done_reg(0)) & 0xffff;
++	if (done != eth->omci_done) {
++		dma_rmb();
++		eth->omci_done = done;
++	}
++	in_flight = (eth->omci_producer - eth->omci_done) &
++		    (ZX279133_IDM_TX_DEPTH - 1);
++	if (!in_flight)
++		eth->omci_pending = false;
++}
++
++int zx279133_omci_prepare(struct zx279133_eth *eth)
++{
++	int ret = 0;
++
++	spin_lock_bh(&eth->tx_lock);
++	zx279133_omci_reclaim(eth);
++	if (eth->omci_pending) {
++		ret = -EBUSY;
++		goto out_unlock;
++	}
++	eth->omci_done = readl(eth->base + ZX279133_IDM_BASE +
++			       zx279133_idm_tx_done_reg(0)) & 0xffff;
++	eth->omci_producer = eth->omci_done & (ZX279133_IDM_TX_DEPTH - 1);
++out_unlock:
++	spin_unlock_bh(&eth->tx_lock);
++	return ret;
++}
++
+ bool zx279133_idm_tx_drain(struct zx279133_eth *eth)
+ {
+ 	unsigned long timeout = jiffies + msecs_to_jiffies(100);
+@@ -1684,6 +1749,22 @@ int zx279133_idm_tx_prepare(struct zx279133_eth *eth)
+ 	if (ret)
+ 		return ret;
+ 
++	if (!eth->omci_ring_buf) {
++		void *buf;
++		dma_addr_t dma;
++
++		buf = dmam_alloc_coherent(eth->dev,
++					  ZX279133_OMCI_TX_SLOTS *
++					  ZX279133_OMCI_TX_BUF_SIZE,
++					  &dma, GFP_KERNEL);
++		if (!buf)
++			return -ENOMEM;
++		if (upper_32_bits(dma))
++			return -ERANGE;
++		eth->omci_ring_buf = buf;
++		eth->omci_ring_dma = dma;
++	}
++
+ 	memset(eth->tx_descs, 0, size);
+ 
+ 	eth->idm_tx_base_saved = readl(eth->base + ZX279133_IDM_BASE +
+@@ -1788,9 +1869,179 @@ void zx279133_idm_tx_release(struct zx279133_eth *eth, bool hardware_alive)
+ 		zx279133_idm_tx_release_queue(eth, i);
+ 	eth->omci_pending = false;
+ 	eth->omci_done = 0;
++	eth->omci_producer = 0;
+ 	spin_unlock_bh(&eth->tx_lock);
+ 
+ 	if (hardware_alive)
+ 		zx279133_idm_tx_deactivate(eth);
+ 	eth->tx_prepared = false;
+ }
++
++/*
++ * Multi-slot IDM Queue 0 OMCI transmit for the standalone optical PON MAC
++ * driver. Preserves mcode_133.bin native metadata[4] = 0x1e070000 | omcc_gem_id
++ * (selector << 25 | 7 << 16 | gem_id) without modifying SPA memory 0x40.
++ */
++int zx279133_idm_omci_xmit_ppu(struct zx279133_eth *eth, const void *data,
++			       size_t len, u16 omcc_gem_id, bool add_ppu_hdr)
++{
++	void __iomem *idm;
++	struct zx279133_idm_desc *desc;
++	dma_addr_t slot_dma;
++	size_t total_len, wire_len;
++	u8 *slot_buf;
++	u16 done, in_flight, slot_idx;
++	u32 meta4;
++
++	if (!eth || !data || len < 14 || len > 1984 || omcc_gem_id >= 0xfffeU)
++		return -EINVAL;
++
++	total_len = add_ppu_hdr ? (len + 16) : len;
++	if (total_len > ZX279133_OMCI_TX_BUF_SIZE)
++		return -EMSGSIZE;
++
++	idm = eth->base + ZX279133_IDM_BASE;
++	spin_lock_bh(&eth->tx_lock);
++	if (!eth->tx_prepared || READ_ONCE(eth->tx_stopping) ||
++	    !eth->omci_ring_buf) {
++		eth->omci_ring_drops++;
++		spin_unlock_bh(&eth->tx_lock);
++		return -ENETDOWN;
++	}
++
++	zx279133_omci_reclaim(eth);
++	done = readl(idm + zx279133_idm_tx_done_reg(0)) & 0xffff;
++	eth->omci_done = done;
++	in_flight = (eth->omci_producer - done) & (ZX279133_IDM_TX_DEPTH - 1);
++	if (in_flight >= ZX279133_OMCI_TX_SLOTS) {
++		eth->omci_ring_drops++;
++		spin_unlock_bh(&eth->tx_lock);
++		return -EBUSY;
++	}
++
++	slot_idx = eth->omci_producer & (ZX279133_OMCI_TX_SLOTS - 1);
++	slot_buf = eth->omci_ring_buf +
++		   (size_t)slot_idx * ZX279133_OMCI_TX_BUF_SIZE;
++	slot_dma = eth->omci_ring_dma +
++		   (dma_addr_t)slot_idx * ZX279133_OMCI_TX_BUF_SIZE;
++
++	wire_len = max_t(size_t, total_len, 15);
++	if (add_ppu_hdr) {
++		memset(slot_buf, 0, 16);
++		slot_buf[0] = 0x80;
++		slot_buf[1] = 0x81;
++		slot_buf[2] = (u8)(omcc_gem_id >> 8);
++		slot_buf[3] = (u8)(omcc_gem_id & 0xff);
++		memcpy(slot_buf + 16, data, len);
++	} else {
++		memcpy(slot_buf, data, len);
++	}
++	if (wire_len > total_len)
++		memset(slot_buf + total_len, 0, wire_len - total_len);
++
++	/*
++	 * Board ONU microcode (mcode_133.bin) requires selector bits
++	 * (0x0f << 25 = 0x1e000000) in metadata[4] for bare Queue 0 OMCI;
++	 * mcode_intel.bin requires bits [31:25] = 0 unless add_ppu_hdr is set.
++	 */
++	meta4 = (7U << 16) | (omcc_gem_id & 0xffffU);
++	if (add_ppu_hdr || zx279133_is_board_onu_mcode(eth))
++		meta4 |= ((u32)zx279133_tx_selector << 25);
++
++	desc = &eth->tx_descs[eth->omci_producer];
++	memset(desc, 0, sizeof(*desc));
++	desc->address = cpu_to_le32(lower_32_bits(slot_dma));
++	desc->length_flags = cpu_to_le32(((u32)wire_len << 1) |
++					 (add_ppu_hdr ? BIT(15) :
++					  ((u32)zx279133_tx_selector << 24)));
++	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL |
++					(add_ppu_hdr ? 0U : BIT(0)));
++	desc->metadata[4] = cpu_to_le32(meta4);
++
++	eth->omci_producer = (eth->omci_producer + 1) &
++			     (ZX279133_IDM_TX_DEPTH - 1);
++	eth->omci_pending = true;
++	eth->omci_ring_packets++;
++
++	wmb();
++	writel(1U << ZX279133_IDM_TX_DOORBELL_COUNT_SHIFT,
++	       idm + zx279133_idm_tx_doorbell_reg(0));
++	spin_unlock_bh(&eth->tx_lock);
++	return 0;
++}
++
++/*
++ * Transmit an IEEE 802.3ah / CTC Slow-Protocol EPON OAM (0x8809) frame on
++ * IDM Queue 0 targeting dedicated USCH OAM queue Q8 (bypasses data Q0..Q7).
++ */
++int zx279133_idm_epon_oam_xmit(struct zx279133_eth *eth, const void *data,
++			       size_t len, u16 llid)
++{
++	void __iomem *idm;
++	struct zx279133_idm_desc *desc;
++	dma_addr_t slot_dma;
++	size_t padded_len, wire_len;
++	u8 *slot_buf;
++	u16 done, in_flight, slot_idx;
++	u32 meta4;
++
++	if (!eth || !data || len < ETH_HLEN || len > 1518)
++		return -EINVAL;
++
++	padded_len = max_t(size_t, len, 64);
++	wire_len = padded_len + 4;
++	if (wire_len > ZX279133_OMCI_TX_BUF_SIZE)
++		return -EMSGSIZE;
++
++	idm = eth->base + ZX279133_IDM_BASE;
++	spin_lock_bh(&eth->tx_lock);
++	if (!eth->tx_prepared || READ_ONCE(eth->tx_stopping) ||
++	    !eth->omci_ring_buf) {
++		eth->omci_ring_drops++;
++		spin_unlock_bh(&eth->tx_lock);
++		return -ENETDOWN;
++	}
++
++	zx279133_omci_reclaim(eth);
++	done = readl(idm + zx279133_idm_tx_done_reg(0)) & 0xffff;
++	eth->omci_done = done;
++	in_flight = (eth->omci_producer - done) & (ZX279133_IDM_TX_DEPTH - 1);
++	if (in_flight >= ZX279133_OMCI_TX_SLOTS) {
++		eth->omci_ring_drops++;
++		spin_unlock_bh(&eth->tx_lock);
++		return -EBUSY;
++	}
++
++	slot_idx = eth->omci_producer & (ZX279133_OMCI_TX_SLOTS - 1);
++	slot_buf = eth->omci_ring_buf +
++		   (size_t)slot_idx * ZX279133_OMCI_TX_BUF_SIZE;
++	slot_dma = eth->omci_ring_dma +
++		   (dma_addr_t)slot_idx * ZX279133_OMCI_TX_BUF_SIZE;
++
++	memcpy(slot_buf, data, len);
++	if (wire_len > len)
++		memset(slot_buf + len, 0, wire_len - len);
++
++	meta4 = ((((u32)(llid & 7U) << 4) | 8U) << 16) | (llid & 0xffU);
++	if (zx279133_is_board_onu_mcode(eth))
++		meta4 |= ((u32)zx279133_tx_selector << 25);
++
++	desc = &eth->tx_descs[eth->omci_producer];
++	memset(desc, 0, sizeof(*desc));
++	desc->address = cpu_to_le32(lower_32_bits(slot_dma));
++	desc->length_flags = cpu_to_le32(((u32)wire_len << 1) |
++					 ((u32)zx279133_tx_selector << 24));
++	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL | BIT(0));
++	desc->metadata[4] = cpu_to_le32(meta4);
++
++	eth->omci_producer = (eth->omci_producer + 1) &
++			     (ZX279133_IDM_TX_DEPTH - 1);
++	eth->omci_pending = true;
++	eth->omci_ring_packets++;
++
++	wmb();
++	writel(1U << ZX279133_IDM_TX_DOORBELL_COUNT_SHIFT,
++	       idm + zx279133_idm_tx_doorbell_reg(0));
++	spin_unlock_bh(&eth->tx_lock);
++	return 0;
++}
+diff --git a/drivers/net/ethernet/zte/zx279133-mac.c b/drivers/net/ethernet/zte/zx279133-mac.c
+index 39d362e..b373539 100644
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -640,7 +640,6 @@ static void zx279133_mac_link_up(struct phylink_config *config,
+ 
+ out_unlock:
+ 	mutex_unlock(&eth->xmac_lock);
+-	zx279133_pon_carrier_kick(eth->ndev);
+ }
+ 
+ static void zx279133_mac_disable_tx_lpi(struct phylink_config *config)
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index 453e4bc..eb9b088 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -28,6 +28,7 @@
+ #include <linux/of_reserved_mem.h>
+ #include <linux/pcs/pcs-xpcs.h>
+ #include <linux/phy/phy.h>
++#include <linux/phy/phy-zx279133-pon.h>
+ #include <linux/phylink.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+@@ -37,6 +38,7 @@
+ #include <linux/sizes.h>
+ #include <linux/unaligned.h>
+ #include <linux/workqueue.h>
++#include <linux/zx279133-bosa.h>
+ 
+ #include <net/page_pool/helpers.h>
+ 
+@@ -276,11 +278,60 @@ static void zx279133_idm_works_cancel(void *data)
+ 	cancel_delayed_work_sync(&eth->rx_refill_work);
+ }
+ 
++static ssize_t pon_serdes_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct zx279133_eth *eth = netdev_priv(to_net_dev(dev));
++	struct zx279133_pon_serdes_status st;
++	int ret;
++
++	memset(&st, 0, sizeof(st));
++	if (!eth || !eth->serdes)
++		return sysfs_emit(buf,
++				  "profile=none mode=0 pll_lock=0 cdr_lock=0 rx_los=1 pll_reg=0x00000000 rx_reg=0x00000000 diff=0\n");
++
++	ret = zx279133_pon_serdes_get_status(eth->serdes, &st);
++	if (ret)
++		return sysfs_emit(buf,
++				  "profile=unavailable mode=0 pll_lock=0 cdr_lock=0 rx_los=1 pll_reg=0x00000000 rx_reg=0x00000000 diff=0\n");
++
++	return sysfs_emit(buf,
++			  "profile=%s mode=%u pll_lock=%u cdr_lock=%u rx_los=%u pll_reg=0x%08x rx_reg=0x%08x diff=%u\n",
++			  st.profile_name ? st.profile_name : "unknown",
++			  st.mode, st.pll_locked, st.cdr_locked, st.rx_los,
++			  st.pll_status, st.rx_status, st.diff_words);
++}
++static DEVICE_ATTR_RO(pon_serdes);
++
++static ssize_t pon_bosa_show(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	struct zx279133_bosa_diag diag;
++	int ret;
++
++	memset(&diag, 0, sizeof(diag));
++	ret = zx279133_bosa_get_diag(&diag);
++	if (ret || !diag.present)
++		return sysfs_emit(buf,
++				  "present=0 chip=none pn=none id=0x00 caps=0x00 temp_mc=0 vcc_mv=0 bias_ua=0 tx_01uw=0 rx_01uw=0 tx_disable=1 rx_los=1\n");
++
++	return sysfs_emit(buf,
++			  "present=1 chip=%s pn=%s id=0x%02x caps=0x%02x temp_mc=%d vcc_mv=%u bias_ua=%u tx_01uw=%u rx_01uw=%u tx_disable=%u rx_los=%u\n",
++			  diag.chip_name[0] ? diag.chip_name : "unknown",
++			  diag.part_number[0] ? diag.part_number : "unknown",
++			  diag.chip_id, diag.supported_modes,
++			  diag.temp_mc, diag.vcc_mv, diag.bias_ua,
++			  diag.tx_power_01uw, diag.rx_power_01uw,
++			  diag.tx_disabled, diag.rx_los);
++}
++static DEVICE_ATTR_RO(pon_bosa);
++
+ static void zx279133_pon_led_cancel(void *data)
+ {
+ 	struct zx279133_eth *eth = data;
+ 
+ 	cancel_delayed_work_sync(&eth->pon_led_work);
++	led_trigger_unregister_simple(eth->pon_led);
+ 	led_trigger_unregister_simple(eth->los_trigger);
+ }
+ 
+@@ -290,7 +341,141 @@ static void zx279133_pon_cleanup(void *data)
+ 
+ 	/* Stop optical callbacks before tearing down the PON trigger/state. */
+ 	cancel_delayed_work_sync(&eth->pon_led_work);
+-	zx279133_pon_stop();
++	zx279133_pon_hw_unregister_ops(&eth->pon_hw_ops);
++	if (eth->pon_serdes_attr_ok) {
++		device_remove_file(&eth->ndev->dev, &dev_attr_pon_serdes);
++		eth->pon_serdes_attr_ok = false;
++	}
++	if (eth->pon_bosa_attr_ok) {
++		device_remove_file(&eth->ndev->dev, &dev_attr_pon_bosa);
++		eth->pon_bosa_attr_ok = false;
++	}
++}
++
++static bool zx279133_pon_hw_cb_is_hw_prepared(void *ctx)
++{
++	struct zx279133_eth *eth = ctx;
++
++	return eth && READ_ONCE(eth->hardware_prepared);
++}
++
++static int zx279133_pon_hw_cb_omci_xmit(void *ctx, const void *data, size_t len,
++					u16 gem_id, bool raw_flag)
++{
++	struct zx279133_eth *eth = ctx;
++
++	return zx279133_idm_omci_xmit_ppu(eth, data, len, gem_id, raw_flag);
++}
++
++static int zx279133_pon_hw_cb_epon_oam_xmit(void *ctx, const void *data,
++					    size_t len, u16 llid)
++{
++	struct zx279133_eth *eth = ctx;
++
++	return zx279133_idm_epon_oam_xmit(eth, data, len, llid);
++}
++
++static int zx279133_pon_hw_cb_sync_wan_mode(void *ctx, u8 pon_mode,
++					    bool epon_10g_us)
++{
++	struct zx279133_eth *eth = ctx;
++	int ret;
++
++	if (!eth)
++		return -EINVAL;
++	mutex_lock(&eth->datapath_lock);
++	ret = zx279133_pon_sync_wan_mode(eth, pon_mode, epon_10g_us);
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
++static void zx279133_pon_hw_cb_epon_usch_quiesce(void *ctx, bool quiesce,
++						 u8 llid)
++{
++	struct zx279133_eth *eth = ctx;
++
++	if (!eth)
++		return;
++	mutex_lock(&eth->datapath_lock);
++	zx279133_tm_epon_usch_quiesce(eth, quiesce, llid);
++	mutex_unlock(&eth->datapath_lock);
++}
++
++static int zx279133_pon_hw_cb_set_red_fec(void *ctx, bool enable)
++{
++	struct zx279133_eth *eth = ctx;
++
++	if (!eth)
++		return -EINVAL;
++	mutex_lock(&eth->datapath_lock);
++	if (eth->hardware_prepared)
++		writel(enable ? 1U : 0U, eth->base + ZX279133_RED_10G_US_FEC_EN);
++	mutex_unlock(&eth->datapath_lock);
++	return 0;
++}
++
++static void zx279133_pon_hw_cb_set_o5_state(void *ctx, bool o5_ready,
++					    u8 pon_mode)
++{
++	struct zx279133_eth *eth = ctx;
++
++	if (!eth)
++		return;
++	WRITE_ONCE(eth->pon_o5_ready, o5_ready);
++	WRITE_ONCE(eth->pon_mode, pon_mode);
++	if (eth->pon_led)
++		led_trigger_event(eth->pon_led, o5_ready ? LED_FULL : LED_OFF);
++	if (eth->ndev) {
++		if (o5_ready)
++			netif_carrier_on(eth->ndev);
++		else
++			netif_carrier_off(eth->ndev);
++	}
++}
++
++static void zx279133_pon_hw_cb_flush_offload(void *ctx)
++{
++	struct zx279133_eth *eth = ctx;
++
++	if (!eth)
++		return;
++	mutex_lock(&eth->datapath_lock);
++	if (eth->hardware_prepared)
++		zx279133_flow_offload_flush(eth);
++	mutex_unlock(&eth->datapath_lock);
++}
++
++static int zx279133_pon_hw_cb_get_opsd_state(void *ctx)
++{
++	struct zx279133_eth *eth = ctx;
++
++	if (!eth || !eth->opsd_gpio)
++		return -ENODEV;
++	return gpiod_get_value_cansleep(eth->opsd_gpio);
++}
++
++static void zx279133_pon_hw_cb_read_npu_diag(void *ctx,
++					     struct zx279133_pon_hw_npu_diag *diag)
++{
++	struct zx279133_eth *eth = ctx;
++	void __iomem *idm;
++
++	if (!diag)
++		return;
++	memset(diag, 0, sizeof(*diag));
++	if (!eth || !eth->base || !READ_ONCE(eth->hardware_prepared))
++		return;
++	idm = eth->base + ZX279133_IDM_BASE;
++	diag->uopc_tcont_cmd = readl(eth->base + ZX279133_UOPC_TCONT_CMD);
++	diag->uopc_fifo_sel0 = readl(eth->base + ZX279133_UOPC_FIFO_SELECT0);
++	diag->uopc_pre_gap = readl(eth->base + ZX279133_UOPC_PRE_AFULL_GAP0);
++	diag->uopc_gap_mode = readl(eth->base + ZX279133_UOPC_GAP_MODE);
++	diag->red_fec_en = readl(eth->base + ZX279133_RED_10G_US_FEC_EN);
++	diag->idm_tx_done0 = readl(idm + zx279133_idm_tx_done_reg(0));
++	diag->idm_cfg40 = readl(idm + 0x0040);
++	diag->idm_cfg44 = readl(idm + 0x0044);
++	diag->idm_cfg50 = readl(idm + 0x0050);
++	diag->idm_cfg5c0 = readl(idm + 0x05c0);
+ }
+ 
+ static void zx279133_pon_led_work(struct work_struct *work)
+@@ -304,10 +489,8 @@ static void zx279133_pon_led_work(struct work_struct *work)
+ 		return;
+ 
+ 	rxsd = gpiod_get_value_cansleep(eth->opsd_gpio);
+-	if (rxsd >= 0) {
++	if (rxsd >= 0)
+ 		led_trigger_event(eth->los_trigger, rxsd ? LED_OFF : LED_FULL);
+-		zx279133_pon_note_rxsd(rxsd > 0);
+-	}
+ 
+ 	queue_delayed_work(system_dfl_wq, &eth->pon_led_work, msecs_to_jiffies(200));
+ }
+@@ -393,6 +576,22 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 		dev_warn(dev, "LOS LED trigger unavailable\n");
+ 	led_trigger_event(eth->los_trigger, LED_FULL);
+ 
++	led_trigger_register_simple("zx279133-pon", &eth->pon_led);
++	if (!eth->pon_led)
++		dev_warn(dev, "PON LED trigger unavailable\n");
++	led_trigger_event(eth->pon_led, LED_OFF);
++
++	if (IS_REACHABLE(CONFIG_ZTE_ZX279133_PON_HW)) {
++		struct device_node *pon_np;
++
++		pon_np = of_find_compatible_node(NULL, NULL,
++						 "zte,zx279133-pon-hw");
++		if (pon_np) {
++			eth->pon_hw_present = of_device_is_available(pon_np);
++			of_node_put(pon_np);
++		}
++	}
++
+ 	ret = devm_add_action_or_reset(dev, zx279133_pon_led_cancel, eth);
+ 	if (ret)
+ 		return ret;
+@@ -820,7 +1019,29 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	ret = devm_register_netdev(dev, ndev);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to register netdev\n");
+-	zx279133_pon_attach(ndev);
++	if (device_create_file(&ndev->dev, &dev_attr_pon_serdes))
++		dev_warn(&ndev->dev, "pon_serdes sysfs not created\n");
++	else
++		eth->pon_serdes_attr_ok = true;
++	if (device_create_file(&ndev->dev, &dev_attr_pon_bosa))
++		dev_warn(&ndev->dev, "pon_bosa sysfs not created\n");
++	else
++		eth->pon_bosa_attr_ok = true;
++	eth->pon_hw_ops = (struct zx279133_pon_hw_ops) {
++		.ctx = eth,
++		.ndev = ndev,
++		.is_hw_prepared = zx279133_pon_hw_cb_is_hw_prepared,
++		.omci_xmit = zx279133_pon_hw_cb_omci_xmit,
++		.epon_oam_xmit = zx279133_pon_hw_cb_epon_oam_xmit,
++		.sync_wan_mode = zx279133_pon_hw_cb_sync_wan_mode,
++		.epon_usch_quiesce = zx279133_pon_hw_cb_epon_usch_quiesce,
++		.set_red_fec = zx279133_pon_hw_cb_set_red_fec,
++		.set_o5_state = zx279133_pon_hw_cb_set_o5_state,
++		.flush_offload = zx279133_pon_hw_cb_flush_offload,
++		.get_opsd_state = zx279133_pon_hw_cb_get_opsd_state,
++		.read_npu_diag = zx279133_pon_hw_cb_read_npu_diag,
++	};
++	zx279133_pon_hw_register_ops(&eth->pon_hw_ops);
+ 	ret = devm_add_action_or_reset(dev, zx279133_pon_cleanup, eth);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+index d96941c..11a8c07 100644
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -325,11 +325,25 @@ static int zx279133_open(struct net_device *ndev)
+ 			goto err_hardware_unprepare;
+ 	}
+ 
+-	ret = phylink_of_phy_connect(eth->phylink, ndev->dev.parent->of_node, 0);
+-	if (ret)
+-		goto err_idm_abort;
++	if (eth->pon_hw_present || zx279133_pon_hw_is_active()) {
++		eth->wan_phylink_started = false;
++		mutex_lock(&eth->xmac_lock);
++		if (eth->hardware_prepared && zx279133_wan_port_bringup(eth))
++			dev_err(eth->dev, "WAN port bring-up failed\n");
++		mutex_unlock(&eth->xmac_lock);
++		if (READ_ONCE(eth->pon_o5_ready))
++			netif_carrier_on(ndev);
++		else
++			netif_carrier_off(ndev);
++	} else {
++		ret = phylink_of_phy_connect(eth->phylink,
++					     ndev->dev.parent->of_node, 0);
++		if (ret)
++			goto err_idm_abort;
+ 
+-	phylink_start(eth->phylink);
++		phylink_start(eth->phylink);
++		eth->wan_phylink_started = true;
++	}
+ 	if (first_user)
+ 		zx279133_shared_rx_start(eth);
+ 	eth->datapath_users |= ZX279133_DATAPATH_USER_WAN;
+@@ -414,8 +428,13 @@ static int zx279133_stop(struct net_device *ndev)
+ 	if (last_user)
+ 		zx279133_shared_rx_stop(eth);
+ 	tx_quiesced = zx279133_shared_tx_pause(eth);
+-	phylink_stop(eth->phylink);
+-	phylink_disconnect_phy(eth->phylink);
++	if (eth->wan_phylink_started) {
++		phylink_stop(eth->phylink);
++		phylink_disconnect_phy(eth->phylink);
++		eth->wan_phylink_started = false;
++	} else {
++		netif_carrier_off(ndev);
++	}
+ 	eth->datapath_users &= ~ZX279133_DATAPATH_USER_WAN;
+ 	if (last_user) {
+ 		zx279133_shared_idm_release(eth, ndev, tx_quiesced);
+@@ -547,6 +566,7 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 	u16 producer;
+ 	u8 tx_port;
+ 	bool arm_reclaim;
++	bool pon_tx;
+ 	bool hw_csum = false;
+ 	bool sw_csum = false;
+ 
+@@ -594,10 +614,23 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 			goto drop;
+ 	}
+ 
++	pon_tx = (ndev == hw_ndev) && zx279133_pon_hw_is_active();
++	if (pon_tx) {
++		int fix_ret = zx279133_pon_hw_tx_vlan_fixup(&skb);
++
++		if (fix_ret) {
++			if (!skb) {
++				zx279133_stats_tx_dropped(eth, ndev);
++				return NETDEV_TX_OK;
++			}
++			goto drop;
++		}
++	}
++
+ 	if (skb_linearize(skb))
+ 		goto drop;
+ 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+-		hw_csum = zx279133_tx_hw_csum &&
++		hw_csum = !pon_tx && zx279133_tx_hw_csum &&
+ 			skb->len >= ETH_ZLEN &&
+ 			zx279133_tx_csum_supported(skb);
+ 		if (!hw_csum) {
+@@ -616,10 +649,11 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 	}
+ 	/* The tag the DSA tagger left on a LAN frame names the jack that
+ 	 * frame is for.  ZX279133_LAN_TX_PORT is only what a frame with
+-	 * no tag gets.
++	 * no tag gets.  When the optical PON MAC is active, WAN frames leave
++	 * via chip port 0 (PON0) with a PON GEM/LLID metadata[4] word.
+ 	 */
+ 	if (ndev == hw_ndev)
+-		tx_port = zx279133_tx_port;
++		tx_port = pon_tx ? 0 : zx279133_tx_port;
+ 	else
+ 		tx_port = lan_out_port ? lan_out_port : ZX279133_LAN_TX_PORT;
+ 
+@@ -678,8 +712,12 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 		desc->length_flags = cpu_to_le32(length_flags);
+ 		desc->metadata[0] = cpu_to_le32(metadata0);
+ 	}
+-	desc->metadata[4] = cpu_to_le32(ndev != hw_ndev ?
+-			ZX279133_LAN_TX_WORD4 : zx279133_tx_pon_control);
++	if (ndev != hw_ndev)
++		desc->metadata[4] = cpu_to_le32(ZX279133_LAN_TX_WORD4);
++	else if (pon_tx)
++		desc->metadata[4] = cpu_to_le32(zx279133_pon_hw_select_tx_ctrl(skb));
++	else
++		desc->metadata[4] = cpu_to_le32(zx279133_tx_pon_control);
+ 	slot->skb = skb;
+ 	slot->ndev = ndev;
+ 	slot->dma = dma;
+@@ -1979,7 +2017,7 @@ static int zx279133_set_eee(struct net_device *ndev, struct ethtool_keee *eee)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (netif_running(ndev) &&
++	if (netif_running(ndev) && eth->wan_phylink_started &&
+ 	    (old.eee_enabled != updated.eee_enabled ||
+ 	     old.tx_lpi_enabled != updated.tx_lpi_enabled ||
+ 	     old.tx_lpi_timer != updated.tx_lpi_timer ||
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
+index 4d721bf..9866563 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -423,16 +423,18 @@ static int zx279133_flow_lan_vid(struct zx279133_eth *eth,
+  * WAN-type, a second WAN, counts as WAN; 0 when a LAN device is not one port.
+  */
+ static enum zx279133_flow_port
+-zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
++zx279133_flow_dev_port(struct zte_nppt *np, struct net_device *dev,
+ 		       u16 *gemport)
+ {
++	struct zx279133_eth *eth = np->eth;
+ 	unsigned long wan_vports = READ_ONCE(eth->lan_wan_vports);
+ 	u16 vid = 0;
+ 
+ 	if (!dev)
+ 		return ZX279133_FLOW_PORT_NONE;
+ 	if (dev == eth->ndev) {
+-		*gemport = zx279133_tx_port;
++		*gemport = (zx279133_acl164_active(np) &&
++			    zx279133_pon_hw_is_active()) ? 0 : zx279133_tx_port;
+ 		return ZX279133_FLOW_PORT_WAN;
+ 	}
+ 	if (!eth->lan_ndev ||
+@@ -451,7 +453,7 @@ zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
+ enum zx279133_flow_port zte_nppt_dev_port(struct zte_nppt *np,
+ 					struct net_device *dev, u16 *port)
+ {
+-	return zx279133_flow_dev_port(np->eth, dev, port);
++	return zx279133_flow_dev_port(np, dev, port);
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_dev_port);
+ 
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index 3ad8f15..5ec9203 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -31,6 +31,7 @@
+ #include <linux/module.h>
+ #include <linux/hex.h>
+ #include <linux/zte_nppt_offload.h>
++#include <linux/zx279133-pon-hw.h>
+ #include <net/dsa_zx279133_rtl8372n.h>
+ #include "zx279133-acl164.h"
+ #include <linux/zte_nppt_native.h>
+@@ -1830,6 +1831,7 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 	bool pppoe_on = READ_ONCE(acl164_pppoe_offload);
+ 	bool unsupported_encap, refuse_pppoe, install_first;
+ 	u32 rule_id = 0;
++	u16 pon_out_que = 0;
+ 	u8 out_port = 0;
+ 	int ret;
+ 
+@@ -1932,6 +1934,71 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 		}
+ 	}
+ 
++	/*
++	 * Optical PON WAN offload gate (port 0 = PON0):
++	 *  - Upstream LAN->PON0: resolve GEM + T-CONT/LLID and pack
++	 *    spec.out_que into r[5][31:23] as (tcont << 3) | pcp (ITU) or
++	 *    (llid << 4) | pcp (IEEE).
++	 *  - Downstream PON0->LAN: verify O5/service_ready and that no SW-only
++	 *    VLAN TRANSLATE/PUSH_ANI rewrite is required on the ingress VID.
++	 *  - Returns -EAGAIN before O5/service_ready; -EOPNOTSUPP on SW-only
++	 *    VLAN rewrite or non-primary multi-GEM.
++	 */
++	if (!refuse_pppoe && zx279133_pon_hw_is_active()) {
++		if (egress == ZX279133_FLOW_PORT_WAN && out_port == 0) {
++			u16 egress_vid = data->vlan_out_cnt >= 1 ?
++				(data->vlan_out[0].tci & VLAN_VID_MASK) : 0;
++			u8 pcp = data->vlan_out_cnt >= 1 ?
++				(u8)((data->vlan_out[0].tci >> 13) & 7U) :
++				(data->out_que_set ? (u8)(data->out_que & 7U) : 0U);
++			u16 pon_gem = 0;
++			u8 pon_tcont = 0;
++			bool pon_is_epon = false;
++
++			ret = zx279133_pon_hw_flow_gem(egress_vid, pcp,
++						       &pon_gem, &pon_tcont,
++						       &pon_is_epon);
++			if (ret == -EAGAIN) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "ONU ACL164 optical PON not ready (pre-O5)");
++				return -EAGAIN;
++			}
++			if (ret) {
++				if (pppoe_sid) {
++					refuse_pppoe = true;
++				} else {
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++							   "ONU ACL164 optical PON flow requires SW path");
++					return ret;
++				}
++			} else {
++				pon_out_que = pon_is_epon ?
++					((((u16)(pon_tcont & 7U)) << 4) | (pcp & 7U)) :
++					((((u16)(pon_tcont & 0x1fU)) << 3) | (pcp & 7U));
++			}
++		} else if (ingress == ZX279133_FLOW_PORT_WAN && igemport == 0) {
++			u16 ingress_vid = data->vlan_in_cnt >= 1 ?
++				(data->vlan_in[0].tci & VLAN_VID_MASK) : 0;
++			u16 pon_gem = 0;
++			u8 pon_tcont = 0;
++			bool pon_is_epon = false;
++
++			ret = zx279133_pon_hw_flow_gem(ingress_vid, 0,
++						       &pon_gem, &pon_tcont,
++						       &pon_is_epon);
++			if (ret == -EAGAIN) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "ONU ACL164 optical PON ingress not ready");
++				return -EAGAIN;
++			}
++			if (ret) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "ONU ACL164 optical PON ingress requires SW path");
++				return ret;
++			}
++		}
++	}
++
+ 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+ 	if (!entry) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack,
+@@ -2130,6 +2197,7 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 	spec.ipv6 = ipv6;
+ 	spec.ip_proto = ip_proto;
+ 	spec.out_port = out_port;
++	spec.out_que = pon_out_que;
+ 	spec.pri = 1;
+ 	spec.use_stat = true;
+ 	spec.sport = data->tuple.src_port;
+diff --git a/drivers/net/ethernet/zte/zx279133-tm.c b/drivers/net/ethernet/zte/zx279133-tm.c
+index 52740f3..cbb9801 100644
+--- a/drivers/net/ethernet/zte/zx279133-tm.c
++++ b/drivers/net/ethernet/zte/zx279133-tm.c
+@@ -627,9 +627,273 @@ static const u32 zx279133_uopc_offsets[] = {
+ 	ZX279133_UOPC_INFO_AFULL_GAP,
+ 	ZX279133_UOPC_PRE_AFULL_GAP0,
+ 	ZX279133_UOPC_PRE_AFULL_GAP1,
++	ZX279133_UOPC_GAP_MODE,
+ };
+ 
+-static int zx279133_uopc_command(struct zx279133_eth *eth, bool set_mode)
++static_assert(ARRAY_SIZE(zx279133_uopc_offsets) ==
++	      ARRAY_SIZE(((struct zx279133_eth *)0)->uopc_saved));
++
++static inline bool zx279133_usch_tcont_is_data(bool is_epon, unsigned int tcont)
++{
++	/*
++	 * GPON/XG(S)-PON: T-CONT 0 carries OMCI control, T-CONTs 1..39 data.
++	 * EPON/10G-EPON : Even T-CONTs (2*llid) carry data, odd T-CONTs
++	 *                 (2*llid + 1, esp. T-CONT 1 Q0 = qidx 8) carry OAM.
++	 */
++	return is_epon ? ((tcont & 1U) == 0U) : (tcont >= 1U);
++}
++
++static int zx279133_native_usch_ind_io(struct zx279133_eth *eth, u8 ram,
++				       u16 index, u32 *val, bool write)
++{
++	u32 cmd, gate, status;
++	int ret;
++
++	mutex_lock(&eth->np_ind_lock);
++	gate = readl(eth->base + ZX279133_SCH_AUTO_GATE_REG);
++	if (gate & ZX279133_SCH_AUTO_GATE_BIT)
++		writel(gate & ~ZX279133_SCH_AUTO_GATE_BIT,
++		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
++
++	ret = readl_poll_timeout_atomic(eth->base + ZX279133_USCH_IND_DONE,
++					status,
++					status & ZX279133_USCH_IND_DONE_BIT,
++					1, 1000);
++	if (ret)
++		goto out_gate;
++
++	cmd = (readl(eth->base + ZX279133_USCH_IND_CMD) &
++	       ~ZX279133_USCH_IND_CMD_MASK) |
++	      (write ? 0U : BIT(27)) | ((u32)(ram & 0xfU) << 22) |
++	      (index & 0x1ffU);
++	writel(cmd, eth->base + ZX279133_USCH_IND_CMD);
++
++	ret = readl_poll_timeout_atomic(eth->base + ZX279133_USCH_IND_DONE,
++					status,
++					status & ZX279133_USCH_IND_DONE_BIT,
++					1, 1000);
++	if (ret)
++		goto out_gate;
++
++	if (write)
++		writel(*val, eth->base + ZX279133_USCH_IND_DATA);
++	else
++		*val = readl(eth->base + ZX279133_USCH_IND_DATA);
++
++out_gate:
++	if (gate & ZX279133_SCH_AUTO_GATE_BIT)
++		writel(readl(eth->base + ZX279133_SCH_AUTO_GATE_REG) |
++		       ZX279133_SCH_AUTO_GATE_BIT,
++		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
++	mutex_unlock(&eth->np_ind_lock);
++	return ret;
++}
++
++/*
++ * Synchronize USCH control-vs-data T-CONT layout (USCH only; preserves C-12b
++ * by never invoking SSCH port 1..5 setters in ONU mode).
++ */
++int zx279133_native_usch_sync_tcont0(struct zx279133_eth *eth, bool is_epon)
++{
++	bool quiesced;
++	u32 open_fill = ZX279133_USCH_SHARP_FILL_MASK;
++	u32 open_cap = ZX279133_USCH_SHARP_MAX_MASK;
++	u32 mode = 0, fill = open_fill, cap = open_cap;
++	u32 q_w[8], q_f[8], q_c[8];
++	unsigned int src_tcont, src_pq_tcont, tcont, q;
++	int ret;
++
++	if (!eth || !eth->usch_prepared)
++		return 0;
++
++	quiesced = is_epon && READ_ONCE(eth->epon_usch_quiesced);
++
++	if (eth->usch_epon_layout == is_epon) {
++		for (tcont = 0; tcont < ZX279133_USCH_TCONT_COUNT; tcont++) {
++			u32 f = open_fill, c = open_cap, m = 0U;
++
++			if (zx279133_usch_tcont_is_data(is_epon, tcont))
++				continue;
++			ret = zx279133_native_usch_ind_io(eth, 0, tcont, &m, true);
++			if (ret)
++				return ret;
++			ret = zx279133_native_usch_ind_io(eth, 5, tcont, &f, true);
++			if (ret)
++				return ret;
++			ret = zx279133_native_usch_ind_io(eth, 6, tcont, &c, true);
++			if (ret)
++				return ret;
++			for (q = 0; q < 8; q++) {
++				u32 w = 0x100U, qf = open_fill, qc = open_cap;
++				u16 qidx = tcont * 8U + q;
++
++				ret = zx279133_native_usch_ind_io(eth, 1, qidx, &w, true);
++				if (ret)
++					return ret;
++				if (tcont < ZX279133_USCH_PQ_SHARP_TCONTS) {
++					ret = zx279133_native_usch_ind_io(eth, 2, qidx, &qf, true);
++					if (ret)
++						return ret;
++					ret = zx279133_native_usch_ind_io(eth, 3, qidx, &qc, true);
++					if (ret)
++						return ret;
++				}
++			}
++		}
++		return 0;
++	}
++
++	src_tcont = is_epon ? 1U : 0U;
++	src_pq_tcont = (!is_epon && READ_ONCE(eth->epon_usch_quiesced)) ? 2U : src_tcont;
++
++	ret = zx279133_native_usch_ind_io(eth, 0, src_tcont, &mode, false);
++	if (ret)
++		return ret;
++	ret = zx279133_native_usch_ind_io(eth, 5, src_tcont, &fill, false);
++	if (ret)
++		return ret;
++	ret = zx279133_native_usch_ind_io(eth, 6, src_tcont, &cap, false);
++	if (ret)
++		return ret;
++	for (q = 0; q < 8; q++) {
++		u16 src_w = src_tcont * 8U + q;
++		u16 src_pq = src_pq_tcont * 8U + q;
++
++		ret = zx279133_native_usch_ind_io(eth, 1, src_w, &q_w[q], false);
++		if (ret)
++			return ret;
++		ret = zx279133_native_usch_ind_io(eth, 2, src_pq, &q_f[q], false);
++		if (ret)
++			return ret;
++		ret = zx279133_native_usch_ind_io(eth, 3, src_pq, &q_c[q], false);
++		if (ret)
++			return ret;
++	}
++
++	for (tcont = 0; tcont < ZX279133_USCH_TCONT_COUNT; tcont++) {
++		bool data = zx279133_usch_tcont_is_data(is_epon, tcont);
++		u32 m = data ? mode : 0U;
++		u32 f = data ? fill : open_fill;
++		u32 c = data ? cap : open_cap;
++
++		ret = zx279133_native_usch_ind_io(eth, 0, tcont, &m, true);
++		if (ret)
++			return ret;
++		ret = zx279133_native_usch_ind_io(eth, 5, tcont, &f, true);
++		if (ret)
++			return ret;
++		ret = zx279133_native_usch_ind_io(eth, 6, tcont, &c, true);
++		if (ret)
++			return ret;
++		for (q = 0; q < 8; q++) {
++			u32 w = data ? q_w[q] : 0x100U;
++			u32 qf = data ? q_f[q] : open_fill;
++			u32 qc = data ? q_c[q] : open_cap;
++			u16 qidx = tcont * 8U + q;
++
++			ret = zx279133_native_usch_ind_io(eth, 1, qidx, &w, true);
++			if (ret)
++				return ret;
++			if (tcont < ZX279133_USCH_PQ_SHARP_TCONTS) {
++				if (quiesced && tcont == 0U)
++					continue;
++				ret = zx279133_native_usch_ind_io(eth, 2, qidx, &qf, true);
++				if (ret)
++					return ret;
++				ret = zx279133_native_usch_ind_io(eth, 3, qidx, &qc, true);
++				if (ret)
++					return ret;
++			}
++		}
++	}
++	eth->usch_epon_layout = is_epon;
++	return 0;
++}
++
++void zx279133_tm_epon_usch_quiesce(struct zx279133_eth *eth, bool quiesce,
++				   u8 llid)
++{
++	u32 cfg;
++	unsigned int q;
++
++	if (!eth || !eth->base || !eth->usch_prepared)
++		return;
++
++	if (quiesce) {
++		u16 base = (u16)(llid & 7U) << 4;
++
++		if (eth->epon_usch_quiesced)
++			return;
++		WRITE_ONCE(eth->epon_usch_quiesced, true);
++		eth->epon_usch_quiesced_llid = llid & 7U;
++		cfg = readl(eth->base + ZX279133_USCH_CFG);
++		eth->epon_usch_saved_pq_en = !!(cfg & ZX279133_USCH_PQ_SHARP_EN);
++		for (q = 0; q < 8; q++) {
++			u32 fill = ZX279133_USCH_SHARP_FILL_MASK;
++			u32 cap = ZX279133_USCH_SHARP_MAX_MASK;
++			u32 zero = 0U;
++
++			if (zx279133_native_usch_ind_io(eth, 2, base + q, &fill, false))
++				fill = ZX279133_USCH_SHARP_FILL_MASK;
++			if (zx279133_native_usch_ind_io(eth, 3, base + q, &cap, false))
++				cap = ZX279133_USCH_SHARP_MAX_MASK;
++			eth->epon_usch_saved_fill[q] =
++				fill & ZX279133_USCH_SHARP_FILL_MASK;
++			eth->epon_usch_saved_cap[q] =
++				cap & ZX279133_USCH_SHARP_MAX_MASK;
++			(void)zx279133_native_usch_ind_io(eth, 2, base + q, &zero, true);
++			(void)zx279133_native_usch_ind_io(eth, 3, base + q, &zero, true);
++		}
++		writel(cfg | ZX279133_USCH_PQ_SHARP_EN,
++		       eth->base + ZX279133_USCH_CFG);
++		udelay(50);
++	} else {
++		u16 base = (u16)eth->epon_usch_quiesced_llid << 4;
++		bool keep_pq_en = eth->epon_usch_saved_pq_en;
++
++		if (!eth->epon_usch_quiesced)
++			return;
++		for (q = 0; q < 8; q++) {
++			u32 fill = eth->epon_usch_saved_fill[q];
++			u32 cap = eth->epon_usch_saved_cap[q];
++
++			if (!fill && !keep_pq_en)
++				fill = ZX279133_USCH_SHARP_FILL_MASK;
++			if (!cap && !keep_pq_en)
++				cap = ZX279133_USCH_SHARP_MAX_MASK;
++			(void)zx279133_native_usch_ind_io(eth, 2, base + q, &fill, true);
++			(void)zx279133_native_usch_ind_io(eth, 3, base + q, &cap, true);
++		}
++		cfg = readl(eth->base + ZX279133_USCH_CFG);
++		if (keep_pq_en)
++			cfg |= ZX279133_USCH_PQ_SHARP_EN;
++		else
++			cfg &= ~ZX279133_USCH_PQ_SHARP_EN;
++		writel(cfg, eth->base + ZX279133_USCH_CFG);
++		WRITE_ONCE(eth->epon_usch_quiesced, false);
++	}
++}
++
++static int zx279133_uopc_set_tcont_mode(struct zx279133_eth *eth)
++{
++	u32 value;
++	int ret;
++
++	ret = readl_poll_timeout_atomic(eth->base + ZX279133_UOPC_TCONT_CMD,
++					value,
++					!(value & ZX279133_UOPC_TCONT_CMD_BIT),
++					1, 1000);
++	if (ret)
++		return dev_err_probe(eth->dev, ret,
++				     "UOPC tcont command remained busy: %#x\n",
++				     value);
++
++	writel(value & ~ZX279133_UOPC_TCONT_MODE_MASK,
++	       eth->base + ZX279133_UOPC_TCONT_CMD);
++	return 0;
++}
++
++static int zx279133_uopc_command(struct zx279133_eth *eth)
+ {
+ 	u32 value;
+ 	int ret;
+@@ -643,8 +907,6 @@ static int zx279133_uopc_command(struct zx279133_eth *eth, bool set_mode)
+ 				     "UOPC tcont command remained busy: %#x\n",
+ 				     value);
+ 
+-	if (set_mode)
+-		value &= ~ZX279133_UOPC_TCONT_MODE_MASK;
+ 	writel(value | ZX279133_UOPC_TCONT_CMD_BIT,
+ 	       eth->base + ZX279133_UOPC_TCONT_CMD);
+ 
+@@ -660,43 +922,142 @@ static int zx279133_uopc_command(struct zx279133_eth *eth, bool set_mode)
+ 	return 0;
+ }
+ 
+-static int zx279133_uopc_prepare(struct zx279133_eth *eth)
++/*
++ * Program 160-cell UOPC SRAM layout and USCH T-CONT 0 alignment:
++ *  - EPON / 10G-EPON (modes 0/1/4): 8 LLIDs x 20 cells, FIFO_ENABLE0=0xff,
++ *    FIFO_SELECT0=0x0000a954.
++ *  - GPON / XG-PON1 / XGS-PON (modes 6/7/8) or non-PON WAN: 17 T-CONTs,
++ *    FIFO_ENABLE0=0x1ffff, FIFO_SELECT0=0xaaa95554.
++ *  - 10G upstream (XGS-PON mode 8 / 10G-EPON Sym mode 4): pre_gap=0x00100010;
++ *    all other modes: pre_gap=0x00110011.
++ */
++int zx279133_uopc_apply_wan_mode(struct zx279133_eth *eth, bool pon_wan)
+ {
+-	unsigned int i;
++	u8 pon_mode = READ_ONCE(eth->pon_mode);
++	bool is_epon = pon_wan &&
++		       (pon_mode == ZTE_PON_MODE_EPON ||
++			pon_mode == ZTE_PON_MODE_10GEPON_ASYM ||
++			pon_mode == ZTE_PON_MODE_10GEPON_SYM);
++	bool is_10g_us = pon_wan &&
++			 (pon_mode == ZTE_PON_MODE_10GEPON_SYM ||
++			  pon_mode == ZTE_PON_MODE_XGSPON);
++	u32 pre_gap = is_10g_us ? 0x00100010U : 0x00110011U;
+ 	int ret;
+ 
+-	for (i = 0; i < ARRAY_SIZE(zx279133_uopc_offsets); i++)
+-		eth->uopc_saved[i] = readl(eth->base + zx279133_uopc_offsets[i]);
+-	eth->uopc_prepared = true;
++	if (!eth->uopc_prepared)
++		return 0;
++
++	if (eth->usch_prepared) {
++		u32 live_sharp = readl(eth->base + ZX279133_USCH_CFG) &
++				 (ZX279133_USCH_TCONT_SHARP_EN |
++				  ZX279133_USCH_PQ_SHARP_EN);
++
++		if (is_epon && READ_ONCE(eth->epon_usch_quiesced))
++			live_sharp |= ZX279133_USCH_PQ_SHARP_EN;
++		(void)zx279133_native_usch_sync_tcont0(eth, is_epon);
++		writel((eth->usch_saved[0] &
++			~(ZX279133_USCH_PON_SHARP_EN | ZX279133_USCH_CFG_MASK)) |
++		       ZX279133_USCH_FLAT_CFG_MASK | live_sharp,
++		       eth->base + ZX279133_USCH_CFG);
++	}
+ 
+-	ret = zx279133_uopc_command(eth, true);
++	ret = zx279133_uopc_set_tcont_mode(eth);
+ 	if (ret)
+ 		return ret;
+ 
+-	writel((eth->uopc_saved[0] & ZX279133_UOPC_HIGH8_MASK) | 0x00060606,
+-	       eth->base + ZX279133_UOPC_BURST_NUM);
+-	writel((eth->uopc_saved[1] & ZX279133_UOPC_HIGH8_MASK) | 0x00090a08,
+-	       eth->base + ZX279133_UOPC_FIFO_DEPTH);
+-	writel(0x0001ffff, eth->base + ZX279133_UOPC_FIFO_ENABLE0);
++	writel(pon_wan ? (eth->uopc_saved[14] | BIT(0)) :
++			 (eth->uopc_saved[14] & ~BIT(0)),
++	       eth->base + ZX279133_UOPC_GAP_MODE);
++
++	writel(0x06060606U, eth->base + ZX279133_UOPC_BURST_NUM);
+ 	writel(eth->uopc_saved[3] & ~ZX279133_UOPC_LOW8_MASK,
+ 	       eth->base + ZX279133_UOPC_FIFO_ENABLE1);
+-	writel(0xaaa95554, eth->base + ZX279133_UOPC_FIFO_SELECT0);
+-	writel((eth->uopc_saved[5] & ~ZX279133_UOPC_LOW2_MASK) | 2,
+-	       eth->base + ZX279133_UOPC_FIFO_SELECT1);
+-	writel(0x1c120800, eth->base + ZX279133_UOPC_FIFO_BASE0);
+-	writel(0x443a3026, eth->base + ZX279133_UOPC_FIFO_BASE1);
+-	writel(0x6a61584e, eth->base + ZX279133_UOPC_FIFO_BASE2);
+-	writel(0x8e857c73, eth->base + ZX279133_UOPC_FIFO_BASE3);
+-	writel((eth->uopc_saved[10] & ~ZX279133_UOPC_LOW8_MASK) | 0x97,
+-	       eth->base + ZX279133_UOPC_FIFO_BASE4);
+-	writel((eth->uopc_saved[11] & ~ZX279133_UOPC_INFO_GAP_MASK) | 10,
+-	       eth->base + ZX279133_UOPC_INFO_AFULL_GAP);
++
++	if (is_epon) {
++		writel(0x08141414U, eth->base + ZX279133_UOPC_FIFO_DEPTH);
++		writel(0x000000ffU, eth->base + ZX279133_UOPC_FIFO_ENABLE0);
++		writel((eth->uopc_saved[4] & 0xffff0000U) | 0x0000a954U,
++		       eth->base + ZX279133_UOPC_FIFO_SELECT0);
++		writel(eth->uopc_saved[5] & ~ZX279133_UOPC_LOW2_MASK,
++		       eth->base + ZX279133_UOPC_FIFO_SELECT1);
++		writel(0x3c281400U, eth->base + ZX279133_UOPC_FIFO_BASE0);
++		writel(0x8c786450U, eth->base + ZX279133_UOPC_FIFO_BASE1);
++		writel(0x00000000U, eth->base + ZX279133_UOPC_FIFO_BASE2);
++		writel(0x00000000U, eth->base + ZX279133_UOPC_FIFO_BASE3);
++		writel(eth->uopc_saved[10] & ~ZX279133_UOPC_LOW8_MASK,
++		       eth->base + ZX279133_UOPC_FIFO_BASE4);
++	} else {
++		writel(0x08090a08U, eth->base + ZX279133_UOPC_FIFO_DEPTH);
++		writel(0x0001ffffU, eth->base + ZX279133_UOPC_FIFO_ENABLE0);
++		writel(0xaaa95554U, eth->base + ZX279133_UOPC_FIFO_SELECT0);
++		writel((eth->uopc_saved[5] & ~ZX279133_UOPC_LOW2_MASK) | 2U,
++		       eth->base + ZX279133_UOPC_FIFO_SELECT1);
++		writel(0x1c120800U, eth->base + ZX279133_UOPC_FIFO_BASE0);
++		writel(0x443a3026U, eth->base + ZX279133_UOPC_FIFO_BASE1);
++		writel(0x6a61584eU, eth->base + ZX279133_UOPC_FIFO_BASE2);
++		writel(0x8e857c73U, eth->base + ZX279133_UOPC_FIFO_BASE3);
++		writel((eth->uopc_saved[10] & ~ZX279133_UOPC_LOW8_MASK) | 0x97U,
++		       eth->base + ZX279133_UOPC_FIFO_BASE4);
++	}
++
+ 	writel((eth->uopc_saved[12] & ~ZX279133_UOPC_PRE_GAP_MASK) |
+-	       0x00110011, eth->base + ZX279133_UOPC_PRE_AFULL_GAP0);
+-	writel((eth->uopc_saved[13] & ~ZX279133_UOPC_LOW12_MASK) | 17,
+-	       eth->base + ZX279133_UOPC_PRE_AFULL_GAP1);
++	       pre_gap, eth->base + ZX279133_UOPC_PRE_AFULL_GAP0);
++	writel((eth->uopc_saved[13] & ~ZX279133_UOPC_PRE_GAP_MASK) |
++	       pre_gap, eth->base + ZX279133_UOPC_PRE_AFULL_GAP1);
++
++	ret = zx279133_uopc_command(eth);
++	if (ret)
++		return ret;
++
++	writel((eth->uopc_saved[11] & ~ZX279133_UOPC_INFO_GAP_MASK) | 10U,
++	       eth->base + ZX279133_UOPC_INFO_AFULL_GAP);
++	return 0;
++}
++
++int zx279133_pon_sync_wan_mode(struct zx279133_eth *eth, u8 pon_mode,
++			       bool epon_10g_us)
++{
++	bool is_epon = (pon_mode == ZTE_PON_MODE_EPON ||
++			pon_mode == ZTE_PON_MODE_10GEPON_ASYM ||
++			pon_mode == ZTE_PON_MODE_10GEPON_SYM);
++	u32 jlen, jen;
++
++	if (!eth)
++		return -EINVAL;
++	lockdep_assert_held(&eth->datapath_lock);
++	WRITE_ONCE(eth->pon_mode, pon_mode);
++	if (!eth->hardware_prepared)
++		return 0;
++
++	if (is_epon) {
++		/* SPA static LLID 0..3 + RED PON jumbo + 10G US FEC (never touches SPA 0x40). */
++		writel(0x00010000U, eth->base + ZX279133_SPA_PON_STATIC_LLID0);
++		writel(0x00030002U, eth->base + ZX279133_SPA_PON_STATIC_LLID1);
++		jlen = readl(eth->base + ZX279133_RED_PON_JUMBO_LEN);
++		jen = readl(eth->base + ZX279133_RED_PON_JUMBO_EN);
++		writel((jlen & ~0x3fffU) | 2001U,
++		       eth->base + ZX279133_RED_PON_JUMBO_LEN);
++		writel(jen | BIT(0), eth->base + ZX279133_RED_PON_JUMBO_EN);
++		writel(epon_10g_us ? 1U : 0U,
++		       eth->base + ZX279133_RED_10G_US_FEC_EN);
++	} else {
++		jen = readl(eth->base + ZX279133_RED_PON_JUMBO_EN);
++		writel(jen & ~BIT(0), eth->base + ZX279133_RED_PON_JUMBO_EN);
++		writel(0U, eth->base + ZX279133_RED_10G_US_FEC_EN);
++	}
++
++	return zx279133_uopc_apply_wan_mode(eth, true);
++}
++
++static int zx279133_uopc_prepare(struct zx279133_eth *eth)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(zx279133_uopc_offsets); i++)
++		eth->uopc_saved[i] = readl(eth->base + zx279133_uopc_offsets[i]);
++	eth->uopc_prepared = true;
+ 
+-	return zx279133_uopc_command(eth, false);
++	return zx279133_uopc_apply_wan_mode(eth, zx279133_pon_hw_is_active());
+ }
+ 
+ static void zx279133_uopc_restore(struct zx279133_eth *eth)
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index 50de98d..88bb01e 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -4,6 +4,7 @@
+ #define __ZX279133_H__
+ 
+ #include <linux/zte_nppt_offload.h>
++#include <linux/zx279133-pon-hw.h>
+ #include <linux/clk.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
+@@ -268,10 +269,40 @@ struct led_trigger;
+ 
+ #define ZX279133_USCH_CFG		0x28000
+ #define ZX279133_USCH_AGING_TIME		0x28004
++#define ZX279133_USCH_IND_CMD		0x28014
++#define ZX279133_USCH_IND_DONE		0x28018
++#define ZX279133_USCH_IND_DATA		0x2801c
++#define ZX279133_USCH_PQ_SHARP_EN	BIT(0)
++#define ZX279133_USCH_DWRR_EN		BIT(1)
++#define ZX279133_USCH_QUEUE_AGE_EN	BIT(2)
++#define ZX279133_USCH_QUEUE_AGE_MODE	BIT(3)
++#define ZX279133_USCH_TCONT_SHARP_EN	BIT(4)
++#define ZX279133_USCH_QUESCH_SHARP_EN	BIT(5)
++#define ZX279133_USCH_SECSCH_DWRR_EN	BIT(6)
++#define ZX279133_USCH_PON_SHARP_EN	BIT(7)
+ #define ZX279133_USCH_CFG_MASK		GENMASK(6, 0)
++#define ZX279133_USCH_FLAT_CFG_MASK	(ZX279133_USCH_SECSCH_DWRR_EN | \
++					 ZX279133_USCH_QUEUE_AGE_MODE | \
++					 ZX279133_USCH_QUEUE_AGE_EN | \
++					 ZX279133_USCH_DWRR_EN)
++#define ZX279133_USCH_IND_CMD_MASK	0xffc001ffU
++#define ZX279133_USCH_IND_DONE_BIT	BIT(0)
++#define ZX279133_USCH_SHARP_FILL_MASK	GENMASK(20, 0)
++#define ZX279133_USCH_SHARP_MAX_MASK	GENMASK(21, 0)
++#define ZX279133_USCH_TCONT_COUNT	40
++#define ZX279133_USCH_PQ_SHARP_TCONTS	16
++#define ZX279133_SCH_AUTO_GATE_REG	0x00b8
++#define ZX279133_SCH_AUTO_GATE_BIT	BIT(6)
++
++#define ZX279133_SPA_PON_STATIC_LLID0	0x08068
++#define ZX279133_SPA_PON_STATIC_LLID1	0x0806c
++#define ZX279133_RED_PON_JUMBO_LEN	0x20078
++#define ZX279133_RED_PON_JUMBO_EN	0x2007c
++#define ZX279133_RED_10G_US_FEC_EN	0x20080
+ 
+ #define ZX279133_UOPC_TCONT_CMD		0x30000
+ #define ZX279133_UOPC_BURST_NUM		0x3004c
++#define ZX279133_UOPC_GAP_MODE		0x30064
+ #define ZX279133_UOPC_FIFO_DEPTH		0x30200
+ #define ZX279133_UOPC_FIFO_ENABLE0	0x30204
+ #define ZX279133_UOPC_FIFO_ENABLE1	0x30208
+@@ -817,7 +848,15 @@ struct zx279133_eth {
+ 	u32 wsch_saved[2];
+ 	u32 woe_sch_saved[2];
+ 	u32 usch_saved[2];
+-	u32 uopc_saved[14];
++	u32 uopc_saved[15];
++	u8 pon_mode;
++	bool usch_epon_layout;
++	bool epon_usch_quiesced;
++	u8 epon_usch_quiesced_llid;
++	bool epon_usch_saved_pq_en;
++	u32 epon_usch_saved_fill[8];
++	u32 epon_usch_saved_cap[8];
++	bool pon_o5_ready;
+ 	u32 se_parser_debug_saved;
+ 	u32 se_hash_smmu1_saved[8];
+ 	u32 se_hash_alg_crc_saved;
+@@ -855,15 +894,19 @@ struct zx279133_eth {
+ 	spinlock_t rx_buffer_lock;
+ 	atomic_t rx_poll_active;
+ 	struct zx279133_tx_ring tx[ZX279133_CPU_TX_QUEUES];
+-	/* Queue 0 management traffic: single-flight, retained across timeouts. */
+-	void *omci_buffer;
+-	dma_addr_t omci_dma;
++	/* Queue 0 management ring for optical PON HW OMCI & EPON OAM TX. */
+ 	u16 omci_done;
+ 	u16 omci_producer;
+ 	bool omci_pending;
+-	u64 omci_submitted;
+-	u64 omci_completed;
+-	int omci_error;
++	void *omci_ring_buf;
++	dma_addr_t omci_ring_dma;
++	u64 omci_ring_packets;
++	u64 omci_ring_drops;
++	struct zx279133_pon_hw_ops pon_hw_ops;
++	bool pon_hw_present;
++	bool wan_phylink_started;
++	bool pon_serdes_attr_ok;
++	bool pon_bosa_attr_ok;
+ 	u32 idm_tx_base_saved;
+ 	u64 tx_doorbell_writes;
+ 	u64 tx_doorbell_descs;
+@@ -933,6 +976,7 @@ struct zx279133_eth {
+ 	struct delayed_work pon_led_work;
+ 	struct gpio_desc *opsd_gpio;
+ 	struct led_trigger *los_trigger;
++	struct led_trigger *pon_led;
+ 	struct ptp_clock_info ptp_info;
+ 	struct ptp_clock *ptp_clock;
+ 	u32 ptp_agc_saved;
+@@ -1162,22 +1206,24 @@ extern const struct net_device_ops zx279133_netdev_ops;
+ extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;
+ 
+ /*
+- * The XG-PON activation glue.  The optical side is a state machine that runs
+- * on its own clock; the kernel only tells it when the WAN carrier moved and
+- * what the optical RX signal detect line says.
+- */
+-void zx279133_pon_note_rxsd(int light);
+-void zx279133_pon_carrier_kick(struct net_device *ndev);
+-void zx279133_pon_attach(struct net_device *ndev);
+-void zx279133_pon_stop(void);
+-
+-/*
+- * The OMCI transport.  Queue 0 of the IDM TX ring is a management queue, not
+- * an Ethernet queue: the data path starts at ZX279133_IDM_CPU_TX_FIRST.
++ * Queue 0 management ring (IDM TX queue 0) used by the optical PON HW MAC
++ * driver for OMCI and EPON OAM frames.
+  */
+ void zx279133_omci_reclaim(struct zx279133_eth *eth);
+ int zx279133_omci_prepare(struct zx279133_eth *eth);
+-int zx279133_omci_send(struct zx279133_eth *eth, u16 gem,
+-			const u8 *frame, size_t length);
++
++#define ZX279133_OMCI_TX_SLOTS		16U
++#define ZX279133_OMCI_TX_BUF_SIZE	2048U
++
++int zx279133_idm_omci_xmit_ppu(struct zx279133_eth *eth, const void *data,
++			       size_t len, u16 omcc_gem_id, bool add_ppu_hdr);
++int zx279133_idm_epon_oam_xmit(struct zx279133_eth *eth, const void *data,
++			       size_t len, u16 llid);
++int zx279133_native_usch_sync_tcont0(struct zx279133_eth *eth, bool is_epon);
++int zx279133_uopc_apply_wan_mode(struct zx279133_eth *eth, bool pon_wan);
++int zx279133_pon_sync_wan_mode(struct zx279133_eth *eth, u8 pon_mode,
++			       bool epon_10g_us);
++void zx279133_tm_epon_usch_quiesce(struct zx279133_eth *eth, bool quiesce,
++				   u8 llid);
+ 
+ #endif /* __ZX279133_H__ */

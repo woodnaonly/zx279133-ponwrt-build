@@ -1,0 +1,471 @@
+Subject: [PATCH] 560-sk-pon-pinctrl-dts-bosa-serdes: add pon_ben mux, pon-hw DT node, SerDes fixes, and gated BOSA TX API
+
+Stack optical PON hardware prerequisites on top of 550:
+  - pinctrl-zx279133.c: add pon_ben mux function on p2-2 (0x10e20008 BIT(4)=0).
+  - zx279133.dtsi: add pon_ben_pins and zte,zx279133-pon-hw node (GIC_SPI 6,
+    txp-gpios = gpio2 2 active-low, zte,defer-tx-until-configured; keeps
+    opsd-gpios owned by &nppt).
+  - phy-zx279133-pon-serdes.c: fix 10G-EPON asym 13 DPLL/FIFO words, XGS-PON
+    2 words, 1G-EPON & 10G-EPON sym 1 word, TOPCRM+0x0c[9:8] EPON mux + EPON
+    cfg0 + post-EPON 0x90/0x40 cleanup, and return -EBUSY at the entry of
+    zx279133_pon_serdes_set_pon_mode() (plus power_on/power_off guards) when
+    optical PON HW owns 0x16000000.
+  - zx279133-bosa.c: add eye-safe zx279133_bosa_set_tx_enable(bool) API
+    (probe default remains SOFT_TX_DIS=1; teardown re-asserts SOFT_TX_DIS=1).
+
+diff --git a/arch/arm64/boot/dts/zte/zx279133.dtsi b/arch/arm64/boot/dts/zte/zx279133.dtsi
+index e1798c7..03feb8f 100644
+--- a/arch/arm64/boot/dts/zte/zx279133.dtsi
++++ b/arch/arm64/boot/dts/zte/zx279133.dtsi
+@@ -2,6 +2,7 @@
+ 
+ #include <dt-bindings/clock/zte,zx279133-lsp.h>
+ #include <dt-bindings/clock/zte,zx279133-topcrm.h>
++#include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/interrupt-controller/arm-gic.h>
+ #include <dt-bindings/reset/zte,zx279133-lsp.h>
+ #include <dt-bindings/reset/zte,zx279133-topcrm.h>
+@@ -273,6 +274,11 @@
+ 				function = "i2c0";
+ 				pins = "p0-6", "p0-7";
+ 			};
++
++			pon_ben_pins: pon-ben-pins {
++				function = "pon_ben";
++				pins = "p2-2";
++			};
+ 		};
+ 
+ 		gpio0: gpio@10d10000 {
+@@ -581,6 +587,17 @@
+ 			reg = <0x0 0x17000080 0x0 0x4>;
+ 		};
+ 
++		pon_hw: pon-hw@17000000 {
++			compatible = "zte,zx279133-pon-hw";
++			reg = <0x0 0x17000000 0x0 0x300000>;
++			interrupts = <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&pon_ben_pins>;
++			txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
++			zte,defer-tx-until-configured;
++			status = "okay";
++		};
++
+ 		uni_serdes: phy@16100000 {
+ 			compatible = "zte,zx279133-uni-serdes";
+ 			reg = <0x0 0x16100000 0x0 0x100000>;
+diff --git a/drivers/phy/zte/phy-zx279133-pon-serdes.c b/drivers/phy/zte/phy-zx279133-pon-serdes.c
+index 728c46e..624242a 100644
+--- a/drivers/phy/zte/phy-zx279133-pon-serdes.c
++++ b/drivers/phy/zte/phy-zx279133-pon-serdes.c
+@@ -21,6 +21,7 @@
+ #define ZX279133_TOPCRM_PON_MUX_CTRL		0x0c
+ #define ZX279133_TOPCRM_PON_PLL_SEL		0x10
+ #define ZX279133_TOPCRM_PON_ETH_SEL		BIT(9)
++#define ZX279133_TOPCRM_PON_EPON_MUX		BIT(9)
+ #define ZX279133_TOPCRM_PON_MODE_MASK		GENMASK(9, 8)
+ #define ZX279133_TOPCRM_PON_PLL_SEL_MASK	GENMASK(5, 4)
+ #define ZX279133_TOPCRM_PON_PLL_SEL_PON		BIT(5)
+@@ -77,6 +78,21 @@ struct zx279133_pon_serdes {
+ 	bool powered;
+ };
+ 
++static bool zx279133_pon_serdes_hw_owned;
++
++void zx279133_pon_serdes_claim_hw(bool owned)
++{
++	WRITE_ONCE(zx279133_pon_serdes_hw_owned, owned);
++}
++EXPORT_SYMBOL_GPL(zx279133_pon_serdes_claim_hw);
++
++static bool zx279133_pon_serdes_is_epon_mode(enum zx279133_pon_serdes_mode mode)
++{
++	return mode == ZX279133_PON_SERDES_EPON ||
++	       mode == ZX279133_PON_SERDES_10GEPON_ASYM ||
++	       mode == ZX279133_PON_SERDES_10GEPON_SYM;
++}
++
+ /* CPU133 mode 9 and mode 15 share this recovered 2.5GBASE-X profile. */
+ static const u32 zx279133_pon_serdes_2500basex_profile[] = {
+ 	0xe0000004, 0x4fa8c0a2, 0x013e8604, 0x1f51c8f3,
+@@ -161,8 +177,8 @@ static const u32 zx279133_pon_serdes_xgspon_profile[] = {
+ 	0x200554a8, 0x63f48091, 0x01000000, 0x10cb3f00,
+ 	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
+ 	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
+-	0x0000001c, 0x802dc500, 0x000000ff, 0x55555500,
+-	0x55555500, 0x00555555, 0x30000818, 0x40002000,
++	0x0000001c, 0x802dc500, 0x000000ff, 0x55555555,
++	0x55555555, 0x00555555, 0x30000818, 0x40002000,
+ 	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
+ 	0x00000000,
+ };
+@@ -178,24 +194,24 @@ static const u32 zx279133_pon_serdes_epon_profile[] = {
+ 	0xa9404000, 0x10640002, 0x000000da, 0xf20000c8,
+ 	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
+ 	0x0000001c, 0x80000007, 0x000000ff, 0x55555500,
+-	0x55555500, 0x00555555, 0x30000818, 0x40002000,
++	0x55555555, 0x00555555, 0x30000818, 0x40002000,
+ 	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
+ 	0x00000000,
+ };
+ 
+-/* serdes_mode_set mode 3 (mode_10g_epon_nsyn_nofifo_cfg, g_up_mode=0x80). */
++/* serdes_mode_set mode 3 (10G-EPON asymmetric DPLL/FIFO profile from ZWRT). */
+ static const u32 zx279133_pon_serdes_10gepon_asym_profile[] = {
+-	0xe0000004, 0x50a840a1, 0x013e864f, 0x0210c073,
+-	0x00000048, 0x00000000, 0x00ff8000, 0x00238720,
+-	0x16000000, 0x00050000, 0x0c633830, 0x00000e46,
++	0xe0000004, 0x50a840a1, 0x013e864f, 0x0418c1f3,
++	0x0000004c, 0x00290000, 0x00ff8000, 0x00238220,
++	0x80000100, 0x00050000, 0x0c633830, 0x00000e46,
+ 	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
+-	0x05a85100, 0x01f16000, 0x4f002b2a, 0x60002200,
+-	0x34000003, 0x00000100, 0x00000080, 0x00000000,
+-	0x200554a8, 0x67748091, 0x01000000, 0x40003f00,
+-	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
++	0x05a85100, 0x02000000, 0x4f002b2a, 0x60002220,
++	0x34000003, 0x00000d00, 0x00000080, 0x00000000,
++	0x200574a8, 0x67748093, 0x01000000, 0x40003f00,
++	0xa9404000, 0x10108002, 0x000000da, 0xf20000c8,
+ 	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
+-	0x0000001c, 0x8028e100, 0x000000ff, 0x55555500,
+-	0x55555500, 0x00555555, 0x30000818, 0x40002000,
++	0x0000201c, 0x8028e100, 0x000000ff, 0x55555500,
++	0x55555555, 0x00555555, 0x30000818, 0x40002000,
+ 	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
+ 	0x00000000,
+ };
+@@ -212,7 +228,7 @@ static const u32 zx279133_pon_serdes_10gepon_sym_profile[] = {
+ 	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
+ 	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
+ 	0x0000001c, 0x802dc500, 0x000000ff, 0x55555500,
+-	0x55555500, 0x00555555, 0x30000818, 0x40002000,
++	0x55555555, 0x00555555, 0x30000818, 0x40002000,
+ 	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
+ 	0x00000000,
+ };
+@@ -373,6 +389,13 @@ static int zx279133_pon_serdes_configure_pll(struct zx279133_pon_serdes *priv)
+ 				  ZX279133_TOPCRM_PON_ETH_SEL);
+ }
+ 
++static int zx279133_pon_serdes_set_epon_mux(struct zx279133_pon_serdes *priv)
++{
++	return regmap_update_bits(priv->topcrm, ZX279133_TOPCRM_PON_MUX_CTRL,
++				  ZX279133_TOPCRM_PON_MODE_MASK,
++				  ZX279133_TOPCRM_PON_EPON_MUX);
++}
++
+ static int
+ zx279133_pon_serdes_configure_pon_pll(struct zx279133_pon_serdes *priv,
+ 				      enum zx279133_pon_serdes_mode mode)
+@@ -385,9 +408,7 @@ zx279133_pon_serdes_configure_pon_pll(struct zx279133_pon_serdes *priv,
+ 	if (ret)
+ 		return ret;
+ 
+-	is_epon = mode == ZX279133_PON_SERDES_EPON ||
+-		  mode == ZX279133_PON_SERDES_10GEPON_ASYM ||
+-		  mode == ZX279133_PON_SERDES_10GEPON_SYM;
++	is_epon = zx279133_pon_serdes_is_epon_mode(mode);
+ 	cfg0 = is_epon ? ZX279133_PON_PLL_CFG0_EPON : ZX279133_PON_PLL_CFG0_GPON;
+ 	cfg1 = is_epon ? ZX279133_PON_PLL_CFG1_EPON : ZX279133_PON_PLL_CFG1_GPON;
+ 
+@@ -403,9 +424,12 @@ zx279133_pon_serdes_configure_pon_pll(struct zx279133_pon_serdes *priv,
+ 	       priv->topcrm_mode + ZX279133_PON_PLL_CFG1);
+ 	(void)readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG1);
+ 	udelay(20);
+-	val = (readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG0) &
+-	       ZX279133_PON_PLL_CFG0_FW_BIT) |
+-	      (cfg0 & ~ZX279133_PON_PLL_CFG0_FW_BIT);
++	if (is_epon)
++		val = cfg0;
++	else
++		val = (readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG0) &
++		       ZX279133_PON_PLL_CFG0_FW_BIT) |
++		      (cfg0 & ~ZX279133_PON_PLL_CFG0_FW_BIT);
+ 	writel(val, priv->topcrm_mode + ZX279133_PON_PLL_CFG0);
+ 	writel(cfg1, priv->topcrm_mode + ZX279133_PON_PLL_CFG1);
+ 	(void)readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG1);
+@@ -415,6 +439,11 @@ zx279133_pon_serdes_configure_pon_pll(struct zx279133_pon_serdes *priv,
+ 				 ZX279133_TOPCRM_PON_MODE_MASK, 0);
+ 	if (ret)
+ 		return ret;
++	if (is_epon) {
++		ret = zx279133_pon_serdes_set_epon_mux(priv);
++		if (ret)
++			return ret;
++	}
+ 	(void)regmap_read(priv->topcrm, ZX279133_TOPCRM_PON_MUX_CTRL, &val);
+ 	udelay(20);
+ 
+@@ -589,6 +618,17 @@ zx279133_pon_serdes_apply_pon_locked(struct zx279133_pon_serdes *priv,
+ 	if (ret)
+ 		return ret;
+ 
++	/* Post-EPON cleanup: clear latched 0x90[14:13] and 0x40 BIT(15) before reset. */
++	if (priv->powered && zx279133_pon_serdes_is_epon_mode(priv->pon_mode) &&
++	    !zx279133_pon_serdes_is_epon_mode(mode)) {
++		writel(readl(priv->serdes + ZX279133_PON_SERDES_MODE_CTRL) &
++		       ~ZX279133_PON_SERDES_MODE_MASK,
++		       priv->serdes + ZX279133_PON_SERDES_MODE_CTRL);
++		writel(readl(priv->serdes + ZX279133_PON_SERDES_ACTIVATE0) &
++		       ~ZX279133_PON_SERDES_ACTIVATE0_EN,
++		       priv->serdes + ZX279133_PON_SERDES_ACTIVATE0);
++	}
++
+ 	ret = zx279133_pon_serdes_configure_pon_pll(priv, mode);
+ 	if (ret)
+ 		goto err_assert_reset;
+@@ -609,6 +649,16 @@ zx279133_pon_serdes_apply_pon_locked(struct zx279133_pon_serdes *priv,
+ 			 "PON SerDes PLL did not assert in %s mode (status %#x)\n",
+ 			 zx279133_pon_serdes_pon_name(mode), val);
+ 
++	/* Post-EPON clear: clear 0x90[14:13] and 0x40 BIT(15) per ZWRT/OEM EPON init. */
++	if (zx279133_pon_serdes_is_epon_mode(mode)) {
++		writel(readl(priv->serdes + ZX279133_PON_SERDES_MODE_CTRL) &
++		       ~ZX279133_PON_SERDES_MODE_MASK,
++		       priv->serdes + ZX279133_PON_SERDES_MODE_CTRL);
++		writel(readl(priv->serdes + ZX279133_PON_SERDES_ACTIVATE0) &
++		       ~ZX279133_PON_SERDES_ACTIVATE0_EN,
++		       priv->serdes + ZX279133_PON_SERDES_ACTIVATE0);
++	}
++
+ 	priv->pon_mode = mode;
+ 	priv->active_profile = profile;
+ 	priv->powered = true;
+@@ -633,6 +683,9 @@ int zx279133_pon_serdes_set_pon_mode(struct phy *phy,
+ 	struct zx279133_pon_serdes *priv;
+ 	int ret = 0;
+ 
++	if (READ_ONCE(zx279133_pon_serdes_hw_owned))
++		return -EBUSY;
++
+ 	if (!phy)
+ 		return -ENODEV;
+ 
+@@ -646,8 +699,10 @@ int zx279133_pon_serdes_set_pon_mode(struct phy *phy,
+ 		if (priv->pon_mode != ZX279133_PON_SERDES_NONE) {
+ 			priv->pon_mode = ZX279133_PON_SERDES_NONE;
+ 			priv->active_profile = NULL;
+-			if (phy->power_count > 0 &&
+-			    zx279133_pon_serdes_profile(priv->interface)) {
++			if (READ_ONCE(zx279133_pon_serdes_hw_owned)) {
++				/* Optical PON HW MAC owns 0x16000000; do not clobber. */
++			} else if (phy->power_count > 0 &&
++				   zx279133_pon_serdes_profile(priv->interface)) {
+ 				ret = zx279133_pon_serdes_apply_eth_locked(priv);
+ 			} else if (priv->powered) {
+ 				reset_control_bulk_assert(ARRAY_SIZE(priv->resets),
+@@ -670,7 +725,10 @@ int zx279133_pon_serdes_set_pon_mode(struct phy *phy,
+ 
+ 	mutex_lock(&phy->mutex);
+ 	mutex_lock(&priv->lock);
+-	ret = zx279133_pon_serdes_apply_pon_locked(priv, mode);
++	if (READ_ONCE(zx279133_pon_serdes_hw_owned))
++		ret = -EBUSY;
++	else
++		ret = zx279133_pon_serdes_apply_pon_locked(priv, mode);
+ 	mutex_unlock(&priv->lock);
+ 	mutex_unlock(&phy->mutex);
+ 	return ret;
+@@ -690,14 +748,19 @@ zx279133_pon_serdes_count_diffs(struct zx279133_pon_serdes *priv,
+ 		u32 expected = profile[i];
+ 		u32 got = readl(priv->serdes + i * sizeof(u32));
+ 
+-		/* Activation bits are ORed on top of offsets 0x40, 0x54, 0x90. */
+-		if (i == ZX279133_PON_SERDES_ACTIVATE0 / sizeof(u32))
+-			expected |= ZX279133_PON_SERDES_ACTIVATE0_EN;
+-		else if (i == ZX279133_PON_SERDES_ACTIVATE1 / sizeof(u32))
++		/* Activation bits are ORed on top of 0x40, 0x54, 0x90 (cleared post-EPON). */
++		if (i == ZX279133_PON_SERDES_ACTIVATE0 / sizeof(u32)) {
++			if (zx279133_pon_serdes_is_epon_mode(priv->pon_mode))
++				expected &= ~ZX279133_PON_SERDES_ACTIVATE0_EN;
++			else
++				expected |= ZX279133_PON_SERDES_ACTIVATE0_EN;
++		} else if (i == ZX279133_PON_SERDES_ACTIVATE1 / sizeof(u32)) {
+ 			expected |= ZX279133_PON_SERDES_ACTIVATE1_EN;
+-		else if (i == ZX279133_PON_SERDES_MODE_CTRL / sizeof(u32))
+-			expected = (expected & ~ZX279133_PON_SERDES_MODE_MASK) |
+-				   ZX279133_PON_SERDES_MODE_EN;
++		} else if (i == ZX279133_PON_SERDES_MODE_CTRL / sizeof(u32)) {
++			expected &= ~ZX279133_PON_SERDES_MODE_MASK;
++			if (!zx279133_pon_serdes_is_epon_mode(priv->pon_mode))
++				expected |= ZX279133_PON_SERDES_MODE_EN;
++		}
+ 
+ 		if (got != expected)
+ 			diffs++;
+@@ -799,6 +862,14 @@ static int zx279133_pon_serdes_power_on(struct phy *phy)
+ 		goto out_unlock;
+ 	}
+ 
++	if (READ_ONCE(zx279133_pon_serdes_hw_owned)) {
++		dev_dbg(priv->dev,
++			"skipping Ethernet %s overwrite while optical PON HW owns SerDes\n",
++			zx279133_pon_serdes_mode_name(priv->interface));
++		ret = 0;
++		goto out_unlock;
++	}
++
+ 	if (priv->powered) {
+ 		ret = 0;
+ 		goto out_unlock;
+@@ -816,6 +887,8 @@ static int zx279133_pon_serdes_power_off(struct phy *phy)
+ 	int ret = 0;
+ 
+ 	mutex_lock(&priv->lock);
++	if (READ_ONCE(zx279133_pon_serdes_hw_owned))
++		goto out_unlock;
+ 	if (!priv->powered)
+ 		goto out_unlock;
+ 
+diff --git a/drivers/phy/zte/zx279133-bosa.c b/drivers/phy/zte/zx279133-bosa.c
+index 056ccf1..ebeeb48 100644
+--- a/drivers/phy/zte/zx279133-bosa.c
++++ b/drivers/phy/zte/zx279133-bosa.c
+@@ -321,6 +321,36 @@ int zx279133_bosa_get_diag(struct zx279133_bosa_diag *out)
+ }
+ EXPORT_SYMBOL_GPL(zx279133_bosa_get_diag);
+ 
++int zx279133_bosa_set_tx_enable(bool enable)
++{
++	struct zx279133_bosa *bosa;
++	u8 ctrl = 0, next;
++	int ret = -ENODEV;
++
++	mutex_lock(&zx_bosa_global_lock);
++	bosa = zx_active_bosa;
++	if (bosa) {
++		mutex_lock(&bosa->lock);
++		ret = zx_bosa_read_block(bosa->a2, BOSA_A2_STATUS_CTRL, &ctrl, 1);
++		if (!ret) {
++			next = enable ? (ctrl & ~BOSA_CTRL_SOFT_TX_DIS) :
++					(ctrl | BOSA_CTRL_SOFT_TX_DIS);
++			if (next != ctrl) {
++				ret = zx_bosa_write_byte(bosa->a2,
++							 BOSA_A2_STATUS_CTRL,
++							 next);
++				if (!ret)
++					usleep_range(BOSA_PAGE_DELAY_MIN_US,
++						     BOSA_PAGE_DELAY_MAX_US);
++			}
++		}
++		mutex_unlock(&bosa->lock);
++	}
++	mutex_unlock(&zx_bosa_global_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zx279133_bosa_set_tx_enable);
++
+ #if IS_REACHABLE(CONFIG_HWMON)
+ static umode_t zx_bosa_hwmon_is_visible(const void *data,
+ 					enum hwmon_sensor_types type,
+@@ -393,11 +423,19 @@ static const struct hwmon_chip_info zx_bosa_chip_info = {
+ static void zx279133_bosa_unregister(void *data)
+ {
+ 	struct zx279133_bosa *bosa = data;
++	u8 ctrl = 0;
+ 
+ 	mutex_lock(&zx_bosa_global_lock);
+ 	if (zx_active_bosa == bosa)
+ 		zx_active_bosa = NULL;
+ 	mutex_unlock(&zx_bosa_global_lock);
++
++	mutex_lock(&bosa->lock);
++	if (!zx_bosa_read_block(bosa->a2, BOSA_A2_STATUS_CTRL, &ctrl, 1) &&
++	    !(ctrl & BOSA_CTRL_SOFT_TX_DIS))
++		zx_bosa_write_byte(bosa->a2, BOSA_A2_STATUS_CTRL,
++				   ctrl | BOSA_CTRL_SOFT_TX_DIS);
++	mutex_unlock(&bosa->lock);
+ }
+ 
+ static int zx279133_bosa_probe(struct i2c_client *client)
+diff --git a/drivers/pinctrl/pinctrl-zx279133.c b/drivers/pinctrl/pinctrl-zx279133.c
+index 3e84005..1526f78 100644
+--- a/drivers/pinctrl/pinctrl-zx279133.c
++++ b/drivers/pinctrl/pinctrl-zx279133.c
+@@ -74,12 +74,17 @@ static const char * const zx279133_mdio1_groups[] = {
+ 	"p2-0", "p2-1",
+ };
+ 
++static const char * const zx279133_pon_ben_groups[] = {
++	"p2-2",
++};
++
+ enum zx279133_mux_function {
+ 	ZX279133_MUX_GPIO,
+ 	ZX279133_MUX_SPIFC,
+ 	ZX279133_MUX_PWM,
+ 	ZX279133_MUX_I2C0,
+ 	ZX279133_MUX_MDIO1,
++	ZX279133_MUX_PON_BEN,
+ };
+ 
+ static const struct pinfunction zx279133_functions[] = {
+@@ -93,6 +98,8 @@ static const struct pinfunction zx279133_functions[] = {
+ 			    ARRAY_SIZE(zx279133_i2c0_groups)),
+ 	PINCTRL_PINFUNCTION("mdio1", zx279133_mdio1_groups,
+ 			    ARRAY_SIZE(zx279133_mdio1_groups)),
++	PINCTRL_PINFUNCTION("pon_ben", zx279133_pon_ben_groups,
++			    ARRAY_SIZE(zx279133_pon_ben_groups)),
+ };
+ 
+ static const struct zx279133_mux_range zx279133_mux_ranges[][6] = {
+@@ -249,6 +256,10 @@ static int zx279133_set_mux(struct pinctrl_dev *pctldev,
+ 		if (group != 25 && group != 26)
+ 			return -EINVAL;
+ 		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_PON_BEN:
++		if (group != 27)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
+ 	default:
+ 		return -EINVAL;
+ 	}
+diff --git a/include/linux/phy/phy-zx279133-pon.h b/include/linux/phy/phy-zx279133-pon.h
+index 6d76f8a..e6a99b9 100644
+--- a/include/linux/phy/phy-zx279133-pon.h
++++ b/include/linux/phy/phy-zx279133-pon.h
+@@ -33,6 +33,7 @@ int zx279133_pon_serdes_set_pon_mode(struct phy *phy,
+ 				     enum zx279133_pon_serdes_mode mode);
+ int zx279133_pon_serdes_get_status(struct phy *phy,
+ 				   struct zx279133_pon_serdes_status *out);
++void zx279133_pon_serdes_claim_hw(bool owned);
+ #else
+ static inline int zx279133_pon_serdes_set_pon_mode(struct phy *phy,
+ 						   enum zx279133_pon_serdes_mode mode)
+@@ -45,6 +46,10 @@ static inline int zx279133_pon_serdes_get_status(struct phy *phy,
+ {
+ 	return -EOPNOTSUPP;
+ }
++
++static inline void zx279133_pon_serdes_claim_hw(bool owned)
++{
++}
+ #endif
+ 
+ #endif /* _LINUX_PHY_ZX279133_PON_H */
+diff --git a/include/linux/zx279133-bosa.h b/include/linux/zx279133-bosa.h
+index 5cc2cbb..266f8df 100644
+--- a/include/linux/zx279133-bosa.h
++++ b/include/linux/zx279133-bosa.h
+@@ -31,6 +31,7 @@ struct zx279133_bosa_diag {
+ #if IS_REACHABLE(CONFIG_ZX279133_BOSA)
+ u32 zx279133_bosa_get_caps(void);
+ int zx279133_bosa_get_diag(struct zx279133_bosa_diag *out);
++int zx279133_bosa_set_tx_enable(bool enable);
+ #else
+ static inline u32 zx279133_bosa_get_caps(void)
+ {
+@@ -41,6 +42,11 @@ static inline int zx279133_bosa_get_diag(struct zx279133_bosa_diag *out)
+ {
+ 	return -ENODEV;
+ }
++
++static inline int zx279133_bosa_set_tx_enable(bool enable)
++{
++	return -ENODEV;
++}
+ #endif
+ 
+ #endif /* _LINUX_ZX279133_BOSA_H */

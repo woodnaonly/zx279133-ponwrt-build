@@ -56,9 +56,72 @@ function transport_file(path) {
 		error: int_val(fields.error)
 	};
 }
-function serdes_info() {
+function pon_hw_status() {
+	let raw = readfile('/sys/kernel/debug/zx279133-pon-hw/status');
+	if (raw == null) return null;
+	let fields = {};
+	let mode_name = null;
+	for (let line in split(raw, '\n')) {
+		let s = trim(line);
+		if (s == '') continue;
+		let mm = match(s, /^mode=([0-9]+)[[:space:]]+\(([a-z0-9_]+)\)$/);
+		if (mm) {
+			fields.mode = mm[1];
+			mode_name = mm[2];
+			continue;
+		}
+		for (let word in split(s, /[[:space:]]+/)) {
+			let idx = index(word, '=');
+			if (idx > 0) fields[substr(word, 0, idx)] = substr(word, idx + 1);
+		}
+	}
+	if (fields.driver != 'zx279133-pon-hw') return null;
+	let family = null;
+	if (mode_name == 'epon' || mode_name == '10gepon_asym' || mode_name == '10gepon_sym')
+		family = 'ieee';
+	else if (mode_name == 'gpon' || mode_name == 'xgpon' || mode_name == 'xgspon')
+		family = 'itu';
+	// Explicit allowlist: never forward sn, loid, or credentials from debugfs.
+	return {
+		driver: fields.driver,
+		mode_id: int_val(fields.mode),
+		mode_name,
+		family,
+		initialized: int_val(fields.initialized),
+		service_ready: int_val(fields.service_ready),
+		init_errno: int_val(fields.init_errno),
+		pll_locked: int_val(fields.pll_locked),
+		cdr_locked: int_val(fields.cdr_locked),
+		rx_los: int_val(fields.rx_los),
+		serdes_diff_words: int_val(fields.serdes_diff_words),
+		serdes_pll_reg: fields.serdes_pll_reg || null,
+		serdes_rx_reg: fields.serdes_rx_reg || null,
+		bosa_present: int_val(fields.bosa_present),
+		bosa_chip: fields.bosa_chip || null,
+		bosa_tx_disabled: int_val(fields.bosa_tx_disabled),
+		bosa_rx_los: int_val(fields.bosa_rx_los),
+		onu_state: fields.onu_state || null,
+		omci_rx: int_val(fields.omci_rx),
+		omci_tx: int_val(fields.omci_tx),
+		epon_oam_rx: int_val(fields.epon_oam_rx),
+		epon_oam_tx: int_val(fields.epon_oam_tx)
+	};
+}
+function serdes_info(hw) {
 	let fields = kv(text('/sys/class/net/eth0/pon_serdes'));
-	if (fields == null) return null;
+	if (fields == null) {
+		if (hw == null) return null;
+		return {
+			profile: hw.mode_name || 'unknown',
+			mode: hw.mode_id,
+			pll_lock: hw.pll_locked == 1,
+			cdr_lock: hw.cdr_locked == 1,
+			rx_los: hw.rx_los == 1,
+			pll_reg: hw.serdes_pll_reg,
+			rx_reg: hw.serdes_rx_reg,
+			diff_words: hw.serdes_diff_words
+		};
+	}
 	return {
 		profile: fields.profile || 'unknown',
 		mode: int_val(fields.mode),
@@ -70,9 +133,26 @@ function serdes_info() {
 		diff_words: int_val(fields.diff)
 	};
 }
-function bosa_info() {
+function bosa_info(hw) {
 	let fields = kv(text('/sys/class/net/eth0/pon_bosa'));
-	if (fields == null || int_val(fields.present) != 1) return null;
+	if (fields == null || int_val(fields.present) != 1) {
+		if (hw == null || hw.bosa_present != 1) return null;
+		return {
+			present: true,
+			chip: hw.bosa_chip || 'unknown',
+			part_number: null,
+			chip_id: null,
+			caps_mask: null,
+			supported_modes: null,
+			temp_mc: null,
+			vcc_mv: null,
+			bias_ua: null,
+			tx_01uw: null,
+			rx_01uw: null,
+			tx_disabled: hw.bosa_tx_disabled == 1,
+			rx_los: hw.bosa_rx_los == 1
+		};
+	}
 	let caps = int_val(fields.caps);
 	return {
 		present: true,
@@ -279,12 +359,36 @@ function status() {
 			rx_dropped: number(root + 'statistics/rx_dropped') });
 	}
 	let svc = service(now);
+	let hw = pon_hw_status();
 	let mode_kv = kv(text('/sys/class/net/eth0/pon_mode'));
 	let caps_kv = kv(text('/sys/class/net/eth0/pon_caps'));
 	let chip_mask = caps_kv ? int_val(caps_kv.chip) : null;
 	let bosa_mask = caps_kv ? int_val(caps_kv.bosa) : null;
-	let optical = bosa_info();
+	let optical = bosa_info(hw);
+	let omci_tx = transport_file('/sys/class/net/eth0/omci_transport');
+	if (omci_tx == null && hw != null) {
+		omci_tx = {
+			implemented: true,
+			channel_ready: hw.service_ready == 1,
+			rx_ready: hw.initialized == 1,
+			mic_ready: false,
+			submitted: hw.omci_tx,
+			completed: hw.omci_rx,
+			error: hw.init_errno
+		};
+	}
 	let oam_tx = transport_file('/sys/class/net/eth0/oam_transport');
+	if (oam_tx == null && hw != null) {
+		oam_tx = {
+			implemented: true,
+			channel_ready: hw.service_ready == 1,
+			rx_ready: hw.initialized == 1,
+			mic_ready: false,
+			submitted: hw.epon_oam_tx,
+			completed: hw.epon_oam_rx,
+			error: hw.init_errno
+		};
+	}
 	let cpufreq_gov = text('/sys/devices/system/cpu/cpufreq/policy0/scaling_governor');
 	let cpufreq_avail = text('/sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies');
 	let cpufreq_govs = text('/sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors');
@@ -298,28 +402,28 @@ function status() {
 			generic_omci: true,
 			oam_engine: true,
 			all_pon_modes: true,
-			pon_transport: false,
+			pon_transport: hw != null,
 			hardware_offload_control: false,
 			cpu_frequency_control: cpu_freq_ctrl
 		},
 		service: svc,
-		transport: transport_file('/sys/class/net/eth0/omci_transport'),
+		transport: omci_tx,
 		oam: {
 			engine_ready: svc ? svc.oam_engine_ready : false,
 			operator: svc ? svc.oam_operator : null,
 			discovery: svc ? svc.oam_discovery : null,
 			ctc_version: svc ? svc.oam_ctc_version : null,
 			auth: svc ? svc.oam_auth : null,
-			rx_frames: svc ? svc.oam_rx_frames : null,
-			tx_frames: svc ? svc.oam_tx_frames : null,
+			rx_frames: svc ? svc.oam_rx_frames : (hw ? hw.epon_oam_rx : null),
+			tx_frames: svc ? svc.oam_tx_frames : (hw ? hw.epon_oam_tx : null),
 			transport: oam_tx
 		},
-		serdes: serdes_info(),
+		serdes: serdes_info(hw),
 		pon: {
-			software_state: text('/sys/class/net/eth0/pon_state'),
-			configured_mode: mode_kv ? mode_kv.configured : (svc ? svc.pon_mode : null),
-			active_mode: mode_kv ? mode_kv.active : (svc ? svc.active_mode : null),
-			family: mode_kv ? mode_kv.family : null,
+			software_state: text('/sys/class/net/eth0/pon_state') || (hw ? hw.onu_state : null),
+			configured_mode: mode_kv ? mode_kv.configured : (hw ? hw.mode_name : (svc ? svc.pon_mode : null)),
+			active_mode: mode_kv ? mode_kv.active : (hw ? hw.mode_name : (svc ? svc.active_mode : null)),
+			family: mode_kv ? mode_kv.family : (hw ? hw.family : null),
 			chip_supported_modes: decode_caps(chip_mask),
 			bosa_supported_modes: decode_caps(bosa_mask),
 			mode_compatible: caps_kv ? int_val(caps_kv.compatible) == 1 : null,
