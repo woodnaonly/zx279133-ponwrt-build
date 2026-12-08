@@ -505,6 +505,49 @@ mod tests {
     }
 
     #[test]
+    fn ieee_discovery_0x0048_keeps_local_stable() {
+        use crate::oam::{
+            FLAGS_LOCAL_EVAL, FLAGS_LOCAL_STABLE, FLAGS_REMOTE_EVAL, FLAGS_REMOTE_STABLE,
+        };
+
+        let id = sample_identity(2, 0x30);
+        unsafe {
+            let agent = zxpon_oam_new(&id);
+            let olt_mac = [0x00, 0x22, 0x33, 0x44, 0x55, 0x66];
+            let mut tx = [0u8; 1518];
+            let mut payload = local_info_tlv(olt_mac);
+            payload.push(0x00);
+
+            // OLT sends 0x0048 (FLAGS_LOCAL_EVAL | FLAGS_REMOTE_STABLE): ONU must keep LOCAL_STABLE (0x0030)
+            let f_0048 = build_oampdu(
+                olt_mac,
+                FLAGS_LOCAL_EVAL | FLAGS_REMOTE_STABLE,
+                CODE_INFORMATION,
+                &payload,
+            );
+            let n1 = zxpon_oam_dispatch(agent, f_0048.as_ptr(), f_0048.len(), tx.as_mut_ptr(), tx.len());
+            assert_eq!(n1, 60);
+            let p1 = OamPdu::parse(&tx[..n1 as usize]).unwrap();
+            assert_eq!(p1.flags, FLAGS_LOCAL_STABLE | FLAGS_REMOTE_EVAL); // 0x0030
+            assert_eq!(p1.payload[5], 0x00); // STATE_FWD (not demoted to 0x06)
+
+            // Transition to steady state (0x0050), then receive 0x0048 again -> still keeps LOCAL_STABLE (0x0030)
+            let f_stable = build_oampdu(olt_mac, FLAGS_STABLE, CODE_INFORMATION, &payload);
+            let n2 = zxpon_oam_dispatch(agent, f_stable.as_ptr(), f_stable.len(), tx.as_mut_ptr(), tx.len());
+            assert_eq!(n2, 60);
+            assert_eq!(zxpon_oam_tick(agent, tx.as_mut_ptr(), tx.len()), 60);
+
+            let n3 = zxpon_oam_dispatch(agent, f_0048.as_ptr(), f_0048.len(), tx.as_mut_ptr(), tx.len());
+            assert_eq!(n3, 60);
+            let p3 = OamPdu::parse(&tx[..n3 as usize]).unwrap();
+            assert_eq!(p3.flags, FLAGS_LOCAL_STABLE | FLAGS_REMOTE_EVAL); // 0x0030
+            assert_eq!(p3.payload[5], 0x00); // STATE_FWD
+
+            zxpon_oam_free(agent);
+        }
+    }
+
+    #[test]
     fn disabled_oam_returns_zero_frames() {
         let id = sample_identity(0, 0);
         unsafe {

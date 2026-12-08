@@ -23,6 +23,7 @@ pub const CLASS_ETHERNET_PM_HISTORY_DATA_2: u16 = 89;
 pub const CLASS_IEEE_8021P_MAPPER: u16 = 130;
 pub const CLASS_OLT_G: u16 = 131;
 pub const CLASS_ONU_POWER_SHEDDING: u16 = 133;
+pub const CLASS_IP_HOST_CONFIG_DATA: u16 = 134;
 pub const CLASS_EXTENDED_VLAN_TAGGING: u16 = 171;
 pub const CLASS_VENDOR_247: u16 = 247;
 pub const CLASS_ONU_G: u16 = 256;
@@ -269,6 +270,7 @@ const MAC_BRIDGE_PORT_ATTRIBUTES: &[AttributeDefinition] = &[
     AttributeDefinition::read_write(11, 2).with_default(UNUSED_U16),
     AttributeDefinition::read_write(12, 2).with_default(UNUSED_U16),
     AttributeDefinition::read_write(13, 1).required(13),
+    AttributeDefinition::read_write(14, 1).with_default(&[0]),
 ];
 
 const FILTER_PREASSIGN_ATTRIBUTES: &[AttributeDefinition] = &[

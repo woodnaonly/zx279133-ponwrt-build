@@ -2,7 +2,9 @@
 
 use super::config::OamConfig;
 use super::ctc::CtcSession;
-use super::frame::{FLAGS_LOCAL_EVAL, FLAGS_LOCAL_STABLE, FLAGS_REMOTE_EVAL, FLAGS_STABLE};
+use super::frame::{
+    FLAGS_LOCAL_EVAL, FLAGS_LOCAL_STABLE, FLAGS_REMOTE_EVAL, FLAGS_REMOTE_STABLE, FLAGS_STABLE,
+};
 
 const INFO_END: u8 = 0x00;
 const INFO_LOCAL: u8 = 0x01;
@@ -92,7 +94,7 @@ impl IeeeSession {
             } else {
                 0
             };
-            let local_bits = if (rx_flags & FLAGS_REMOTE_EVAL) != 0 {
+            let local_bits = if (rx_flags & (FLAGS_REMOTE_EVAL | FLAGS_REMOTE_STABLE)) != 0 {
                 FLAGS_LOCAL_STABLE
             } else {
                 FLAGS_LOCAL_EVAL

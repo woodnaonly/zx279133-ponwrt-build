@@ -56,7 +56,7 @@ function fixture(scenario) {
 		constructor(...args) { this.args = args; this.sections = []; maps.push(this); }
 		section(type, ...args) {
 			const section = {args, options: [], tab() {}, formvalue() {}, option(type, name, title) {
-				const option = {name, title, section: this, values: [], value(...v) { this.values.push(v); }, depends() {}};
+				const option = {name, title, section: this, values: [], deps: [], value(...v) { this.values.push(v); }, depends(...d) { this.deps.push(d); }};
 				this.options.push(option); return option;
 			}, taboption(tab, ...args) { return this.option(...args); }};
 			this.sections.push(section); return section;
@@ -301,6 +301,25 @@ assert.equal(views.length, 9);
 		['unset', 'network', 'dev_eth0', 'macaddr'],
 		['unset', 'pon', 'pon', 'mac_address']
 	]);
+
+	// ZWRT round-6: config.js mode-specific option.depends('pon_mode', ...) + retain
+	const cfgOpts = new Map(cfgTest.maps[0].sections[0].options.map(o => [o.name, o]));
+	const expectedDepends = {
+		gpon_password: [['pon_mode', 'gpon'], ['pon_mode', 'auto']],
+		registration_id_format: [['pon_mode', 'xgpon'], ['pon_mode', 'xgspon'], ['pon_mode', 'auto']],
+		registration_id: [['pon_mode', 'xgpon'], ['pon_mode', 'xgspon'], ['pon_mode', 'auto']],
+		omcc_version: [['pon_mode', 'gpon'], ['pon_mode', 'xgpon'], ['pon_mode', 'xgspon'], ['pon_mode', 'auto']],
+		disable_enhanced_security: [['pon_mode', 'gpon'], ['pon_mode', 'xgpon'], ['pon_mode', 'xgspon'], ['pon_mode', 'auto']],
+		omci_psk: [['pon_mode', 'gpon'], ['pon_mode', 'xgpon'], ['pon_mode', 'xgspon'], ['pon_mode', 'auto']],
+		oam_mode: [['pon_mode', 'epon'], ['pon_mode', '10gepon_asym'], ['pon_mode', '10gepon_sym'], ['pon_mode', 'auto']],
+		ctc_version: [['pon_mode', 'epon'], ['pon_mode', '10gepon_asym'], ['pon_mode', '10gepon_sym'], ['pon_mode', 'auto']]
+	};
+	for (const [optName, wantDeps] of Object.entries(expectedDepends)) {
+		const opt = cfgOpts.get(optName);
+		assert.ok(opt, `config.js option ${optName} present`);
+		assert.equal(opt.retain, true, `config.js option ${optName} must set retain = true`);
+		assert.deepEqual(opt.deps, wantDeps, `config.js option ${optName} depends mismatch`);
+	}
 
 	console.log(`PASS: ${renders} view renders, menu routes, refresh, protocol discovery, cpufreq control, read-only and credential redaction`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -82,6 +82,32 @@ skd840n_fix_linux73_symvers() {
 	' "$kernel_mk" >"$kernel_mk.tmp" && mv "$kernel_mk.tmp" "$kernel_mk"
 }
 skd840n_fix_linux73_symvers .
+# Defensive netifd handler_load() EOF spin fix (ported from fxfall/ZWRT 96e37856):
+# Break on null/empty f.read("line") at EOF so ucode fs.last_error == 0 does not spin.
+skd840n_fix_netifd_utils_eof() {
+	utils_uc="$1/package/network/config/netifd/files/lib/netifd/utils.uc"
+	[ -f "$utils_uc" ] || return 0
+	grep -q 'if (!line)' "$utils_uc" && return 0
+	awk '
+		/^[[:space:]]*let[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*trim\(f\.read\("line"\)\);[[:space:]]*$/ {
+			match($0, /^[[:space:]]*/)
+			indent = substr($0, RSTART, RLENGTH)
+			var = $0
+			sub(/^[[:space:]]*let[[:space:]]+/, "", var)
+			sub(/[[:space:]]*=.*/, "", var)
+			print indent "let line = f.read(\"line\");"
+			print indent "if (!line)"
+			print indent "\tbreak;"
+			if (var == "line")
+				print indent "line = trim(line);"
+			else
+				print indent "let " var " = trim(line);"
+			next
+		}
+		{ print }
+	' "$utils_uc" >"$utils_uc.tmp" && mv "$utils_uc.tmp" "$utils_uc"
+}
+skd840n_fix_netifd_utils_eof .
 # Native sysupgrade and standalone images must use the same compressor.
 cp "$SCRIPT_DIR/../tools/mkgzip.py" scripts/skd840n-mkgzip.py
 [ -f configs/zte_zx279133_sr1010_initramfs.config ] || { echo "no sr1010 base config" >&2; exit 1; }

@@ -101,6 +101,8 @@ return view.extend({
 		o = s.taboption('identity', form.Value, 'gpon_password', 'GPON 认证密码（10 字节）');
 		o.password = true;
 		o.retain = true;
+		o.depends('pon_mode', 'gpon');
+		o.depends('pon_mode', 'auto');
 		o.validate = function(section, value) {
 			if (value === '') return true;
 			if (/^[0-9a-fA-F]{20}$/.test(value)) return true;
@@ -113,10 +115,17 @@ return view.extend({
 		o.value('text', '文本（最多 36 字节）');
 		o.default = 'hex';
 		o.rmempty = false;
+		o.retain = true;
+		o.depends('pon_mode', 'xgpon');
+		o.depends('pon_mode', 'xgspon');
+		o.depends('pon_mode', 'auto');
 
 		o = s.taboption('identity', form.Value, 'registration_id', 'Registration ID（XG-PON / XGS-PON）');
 		o.password = true;
 		o.retain = true;
+		o.depends('pon_mode', 'xgpon');
+		o.depends('pon_mode', 'xgspon');
+		o.depends('pon_mode', 'auto');
 		o.validate = function(section, value) {
 			var format = this.section.formvalue(section, 'registration_id_format') || uci.get('pon', section, 'registration_id_format') || 'hex';
 			return format === 'text' ? bytes(36)(section, value) : value === '' || /^[0-9a-fA-F]{72}$/.test(value) || '请输入 72 位十六进制，或留空使用全零值。';
@@ -135,14 +144,28 @@ return view.extend({
 		o.value('0x86', '0x86（兼容模式）');
 		o.default = '0xb0';
 		o.rmempty = false;
+		o.retain = true;
+		o.depends('pon_mode', 'gpon');
+		o.depends('pon_mode', 'xgpon');
+		o.depends('pon_mode', 'xgspon');
+		o.depends('pon_mode', 'auto');
 
 		o = s.taboption('advanced', form.Flag, 'disable_enhanced_security', '禁用增强认证（Class 332）');
 		o.default = '0';
 		o.rmempty = false;
+		o.retain = true;
+		o.depends('pon_mode', 'gpon');
+		o.depends('pon_mode', 'xgpon');
+		o.depends('pon_mode', 'xgspon');
+		o.depends('pon_mode', 'auto');
 
 		o = s.taboption('advanced', form.Value, 'omci_psk', 'OMCI PSK');
 		o.password = true;
 		o.retain = true;
+		o.depends('pon_mode', 'gpon');
+		o.depends('pon_mode', 'xgpon');
+		o.depends('pon_mode', 'xgspon');
+		o.depends('pon_mode', 'auto');
 		o.validate = function(section, value) { return value === '' || /^[0-9a-fA-F]{32}$/.test(value) || '请输入 32 位十六进制或留空。'; };
 		o.description = '协议配置与硬件密钥下发状态分开显示。';
 
@@ -153,12 +176,22 @@ return view.extend({
 		o.value('off', '关闭 OAM 引擎');
 		o.default = 'auto';
 		o.rmempty = false;
+		o.retain = true;
+		o.depends('pon_mode', 'epon');
+		o.depends('pon_mode', '10gepon_asym');
+		o.depends('pon_mode', '10gepon_sym');
+		o.depends('pon_mode', 'auto');
 
 		o = s.taboption('oam', form.ListValue, 'ctc_version', 'CTC OAM 协议版本');
 		o.value('30', 'CTC 3.0（兼容 2.1）');
 		o.value('21', '仅 CTC 2.1');
 		o.default = '30';
 		o.rmempty = false;
+		o.retain = true;
+		o.depends('pon_mode', 'epon');
+		o.depends('pon_mode', '10gepon_asym');
+		o.depends('pon_mode', '10gepon_sym');
+		o.depends('pon_mode', 'auto');
 
 		return m.render().then(function(formEl) {
 			return ui.page('线路与认证', '支持全部 6 种 PON 协议制式配置与 OMCI/OAM 双协议引擎；配置态与实际光链路状态独立。',

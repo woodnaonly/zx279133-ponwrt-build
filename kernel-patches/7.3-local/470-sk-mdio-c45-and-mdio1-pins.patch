@@ -1,0 +1,144 @@
+From: SK-D840N <sk-d840n@local>
+Subject: [PATCH] net: mdio & pinctrl: fix ZX279133 C45 BIT(12)/write order and add mdio1 pinmux
+
+Port the MDIO Clause-45 fixes and mdio1 pinmux group from fxfall/ZWRT
+(1ab95e0c + 0dd007df, #86/#97):
+
+- Preserve non-command control bits and explicitly assert BIT(12)
+  (ZX279133_MDIO_CONTROL_FACTORY_BIT12) in zx279133_mdio_c45_control() so
+  pure C45 buses after hardware reset (SK-D840N &mdio1 @5 RTL8226B) do not
+  stall before any C22 transaction has run.
+- Load ZX279133_MDIO_WRITE_DATA before zx279133_mdio_c45_address() in
+  zx279133_mdio_write_c45() to match the vendor transfer sequence.
+- Expose only the mdio1 pinmux function (p2-0 / p2-1, pins 25..26, mux 0)
+  in pinctrl-zx279133.c without adding LED-conflicting i2c1 or unused
+  mdio0 groups.
+
+---
+diff --git a/drivers/net/mdio/mdio-zx279133.c b/drivers/net/mdio/mdio-zx279133.c
+index 2e7e66f..d7c1ab8 100644
+--- a/drivers/net/mdio/mdio-zx279133.c
++++ b/drivers/net/mdio/mdio-zx279133.c
+@@ -20,7 +20,7 @@
+ #define ZX279133_MDIO_CONTROL_REG	GENMASK(4, 0)
+ #define ZX279133_MDIO_CONTROL_PHY	GENMASK(9, 5)
+ #define ZX279133_MDIO_CONTROL_OP	GENMASK(11, 10)
+-#define ZX279133_MDIO_CONTROL_C22	BIT(12)
++#define ZX279133_MDIO_CONTROL_FACTORY_BIT12	BIT(12)
+ #define ZX279133_MDIO_CONTROL_C45	BIT(13)
+ #define ZX279133_MDIO_CONTROL_START	BIT(14)
+ 
+@@ -65,7 +65,7 @@ static int zx279133_mdio_c22_control(int addr, int regnum, u32 op, u32 *control)
+ 	if (addr < 0 || addr > 0x1f || regnum < 0 || regnum > 0x1f)
+ 		return -EINVAL;
+ 
+-	*control = ZX279133_MDIO_CONTROL_C22 |
++	*control = ZX279133_MDIO_CONTROL_FACTORY_BIT12 |
+ 		   FIELD_PREP(ZX279133_MDIO_CONTROL_OP, op) |
+ 		   FIELD_PREP(ZX279133_MDIO_CONTROL_PHY, addr) |
+ 		   FIELD_PREP(ZX279133_MDIO_CONTROL_REG, regnum);
+@@ -108,14 +108,26 @@ static int zx279133_mdio_write(struct mii_bus *bus, int addr, int regnum,
+ 	return zx279133_mdio_transfer(priv, control);
+ }
+ 
+-static int zx279133_mdio_c45_control(int addr, int devnum, u32 *control)
++static int zx279133_mdio_c45_control(struct zx279133_mdio *priv, int addr,
++				     int devnum, u32 *control)
+ {
+ 	if (addr < 0 || addr > 0x1f || devnum < 0 || devnum > 0x1f)
+ 		return -EINVAL;
+ 
+-	*control = ZX279133_MDIO_CONTROL_C45 |
+-		   FIELD_PREP(ZX279133_MDIO_CONTROL_PHY, addr) |
+-		   FIELD_PREP(ZX279133_MDIO_CONTROL_REG, devnum);
++	/*
++	 * The factory C45 sequence requires bit 12 set while preserving any
++	 * other non-command bits; set it explicitly so a C45-first bus after
++	 * hardware reset (before any C22 access) does not stall with bit 12=0.
++	 */
++	*control = readl(priv->base + ZX279133_MDIO_CONTROL);
++	*control &= ~(ZX279133_MDIO_CONTROL_REG |
++		      ZX279133_MDIO_CONTROL_PHY |
++		      ZX279133_MDIO_CONTROL_OP |
++		      ZX279133_MDIO_CONTROL_START);
++	*control |= ZX279133_MDIO_CONTROL_C45 |
++		    ZX279133_MDIO_CONTROL_FACTORY_BIT12 |
++		    FIELD_PREP(ZX279133_MDIO_CONTROL_PHY, addr) |
++		    FIELD_PREP(ZX279133_MDIO_CONTROL_REG, devnum);
+ 
+ 	return 0;
+ }
+@@ -140,7 +152,7 @@ static int zx279133_mdio_read_c45(struct mii_bus *bus, int addr, int devnum,
+ 	u32 control;
+ 	int ret;
+ 
+-	ret = zx279133_mdio_c45_control(addr, devnum, &control);
++	ret = zx279133_mdio_c45_control(priv, addr, devnum, &control);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -164,16 +176,20 @@ static int zx279133_mdio_write_c45(struct mii_bus *bus, int addr, int devnum,
+ 	u32 control;
+ 	int ret;
+ 
+-	ret = zx279133_mdio_c45_control(addr, devnum, &control);
++	if (regnum < 0 || regnum > 0xffff)
++		return -EINVAL;
++
++	ret = zx279133_mdio_c45_control(priv, addr, devnum, &control);
+ 	if (ret)
+ 		return ret;
+ 
++	/* Match the factory sequence by loading data before the address phase. */
++	writel(value, priv->base + ZX279133_MDIO_WRITE_DATA);
++
+ 	ret = zx279133_mdio_c45_address(priv, control, regnum);
+ 	if (ret)
+ 		return ret;
+ 
+-	writel(value, priv->base + ZX279133_MDIO_WRITE_DATA);
+-
+ 	control |= FIELD_PREP(ZX279133_MDIO_CONTROL_OP,
+ 			      ZX279133_MDIO_OP_WRITE);
+ 
+diff --git a/drivers/pinctrl/pinctrl-zx279133.c b/drivers/pinctrl/pinctrl-zx279133.c
+index c9a97ad..3e84005 100644
+--- a/drivers/pinctrl/pinctrl-zx279133.c
++++ b/drivers/pinctrl/pinctrl-zx279133.c
+@@ -70,11 +70,16 @@ static const char * const zx279133_i2c0_groups[] = {
+ 	"p0-6", "p0-7",
+ };
+ 
++static const char * const zx279133_mdio1_groups[] = {
++	"p2-0", "p2-1",
++};
++
+ enum zx279133_mux_function {
+ 	ZX279133_MUX_GPIO,
+ 	ZX279133_MUX_SPIFC,
+ 	ZX279133_MUX_PWM,
+ 	ZX279133_MUX_I2C0,
++	ZX279133_MUX_MDIO1,
+ };
+ 
+ static const struct pinfunction zx279133_functions[] = {
+@@ -86,6 +91,8 @@ static const struct pinfunction zx279133_functions[] = {
+ 			    ARRAY_SIZE(zx279133_pwm_groups)),
+ 	PINCTRL_PINFUNCTION("i2c0", zx279133_i2c0_groups,
+ 			    ARRAY_SIZE(zx279133_i2c0_groups)),
++	PINCTRL_PINFUNCTION("mdio1", zx279133_mdio1_groups,
++			    ARRAY_SIZE(zx279133_mdio1_groups)),
+ };
+ 
+ static const struct zx279133_mux_range zx279133_mux_ranges[][6] = {
+@@ -238,6 +245,10 @@ static int zx279133_set_mux(struct pinctrl_dev *pctldev,
+ 		if (group != 6 && group != 7)
+ 			return -EINVAL;
+ 		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_MDIO1:
++		if (group != 25 && group != 26)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
+ 	default:
+ 		return -EINVAL;
+ 	}

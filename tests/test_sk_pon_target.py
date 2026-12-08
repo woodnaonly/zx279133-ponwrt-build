@@ -33,7 +33,11 @@ def run(root, qemu):
     option omci_psk '000102030405060708090a0b0c0d0e0f'
 """
         check(valid, 0)
-        for mode in ('auto', 'gpon', 'xgpon', 'xgspon', 'epon', '10gepon_asym', '10gepon_sym'):
+        for mode in (
+            'auto', 'gpon', 'gpon-2g5', 'xgpon', 'xg-pon', 'xgspon', 'xgs-pon',
+            'epon', 'epon-1g', '10gepon_asym', '10gepon-asym', '10g-epon-asym',
+            '10gepon_sym', '10gepon-sym', '10g-epon-sym',
+        ):
             check(valid.replace("option pon_mode 'xgpon'", f"option pon_mode '{mode}'"), 0)
         for before, after in [
             ('TEST01020304', '5445535401020304'),

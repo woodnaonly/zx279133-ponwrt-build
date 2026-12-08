@@ -750,6 +750,162 @@ def test_new_zwrt_adoptions_round5() -> None:
         assert "saveenv" in (REPO / doc).read_text(encoding="utf-8")
 
 
+def test_new_zwrt_adoptions_round6() -> None:
+    sh = find_sh()
+    manifest = json.loads(
+        (REPO / "kernel-patches/7.3-local/MANIFEST.json").read_text(encoding="utf-8")
+    )
+    by_file = {entry["file"]: entry for entry in manifest["patches"]}
+    round6_patches = (
+        "330-sk-pon-serdes-all-modes.patch",
+        "460-sk-tx-completion-reclaim.patch",
+        "470-sk-mdio-c45-and-mdio1-pins.patch",
+        "480-sk-xhci-cold-boot-usb-bringup.patch",
+    )
+    for name in round6_patches:
+        assert name in by_file, f"missing {name} in MANIFEST.json"
+        path = REPO / "kernel-patches/7.3-local" / name
+        raw = path.read_bytes()
+        assert b"\r\n" not in raw, f"{name} must use LF line endings"
+        assert by_file[name]["bytes"] == len(raw), f"bytes mismatch for {name}"
+        assert by_file[name]["sha256"] == hashlib.sha256(raw).hexdigest(), (
+            f"sha256 mismatch for {name}"
+        )
+
+    p330 = (LOCAL_DIR / "330-sk-pon-serdes-all-modes.patch").read_text(encoding="utf-8")
+    for tok in ("#include <linux/delay.h>", "udelay(20)", "udelay(50)"):
+        assert tok in p330, f"missing {tok} in 330-sk-pon-serdes-all-modes.patch"
+
+    p460 = (LOCAL_DIR / "460-sk-tx-completion-reclaim.patch").read_text(encoding="utf-8")
+    for tok in ("likely(tx->pending)", "queue_delayed_work"):
+        assert tok in p460, f"missing {tok} in 460-sk-tx-completion-reclaim.patch"
+
+    p470 = (LOCAL_DIR / "470-sk-mdio-c45-and-mdio1-pins.patch").read_text(encoding="utf-8")
+    for tok in ("FACTORY_BIT12", "mdio1", "zx279133_mdio1_groups"):
+        assert tok in p470, f"missing {tok} in 470-sk-mdio-c45-and-mdio1-pins.patch"
+
+    p480 = (LOCAL_DIR / "480-sk-xhci-cold-boot-usb-bringup.patch").read_text(encoding="utf-8")
+    p480_diff = p480.split("diff --git ", 1)[1]
+    for tok in ("ZX279133_TOP_RESET_USB", "is_warm", "usb3@15010000"):
+        assert tok in p480_diff, f"missing {tok} in 480-sk-xhci-cold-boot-usb-bringup.patch"
+    assert "zx279132" not in p480_diff.lower(), "480 patch diff must stay ZX279133-only"
+    assert "usb2@15008000" not in p480_diff, "480 patch diff must not add usb2@15008000"
+
+    # Workflow kcheck --file coverage
+    wf = (REPO / ".github/workflows/build-sk-d840n-73.yml").read_text(encoding="utf-8")
+    assert "--file drivers/net/mdio/mdio-zx279133.c" in wf
+    assert "--file drivers/usb/host/xhci-plat.c" in wf
+
+    # Board DTS mdio1 pinctrl binding
+    dts = (REPO / "kernel-overlays-73/arch/arm64/boot/dts/zte/zx279133-sk-d840n.dts").read_text(
+        encoding="utf-8"
+    )
+    assert "mdio1_pins" in dts
+    assert "pinctrl-0 = <&mdio1_pins>" in dts
+
+    # platform.sh syntax + skd840n_part_writeable() sandboxed tests
+    plat = REPO / "overlays/target/linux/zte/zx279133/base-files/lib/upgrade/platform.sh"
+    plat_raw = plat.read_bytes()
+    assert b"\r\n" not in plat_raw, "platform.sh must use LF line endings"
+    res = subprocess.run([sh, "-n", str(plat)], capture_output=True, text=True)
+    assert res.returncode == 0, f"sh -n failed for platform.sh: {res.stderr}"
+    plat_txt = plat_raw.decode("utf-8")
+    fn_start = plat_txt.index("skd840n_part_writeable() {")
+    fn_end = plat_txt.index("\n}\n", fn_start) + 3
+    pw_fn = plat_txt[fn_start:fn_end]
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        proc_mtd = tdp / "proc_mtd"
+        sys_mtd = tdp / "sys_mtd"
+        (sys_mtd / "mtd1").mkdir(parents=True)
+        (sys_mtd / "mtd2").mkdir(parents=True)
+        (sys_mtd / "mtd3").mkdir(parents=True)
+        (sys_mtd / "mtd4").mkdir(parents=True)
+        proc_mtd.write_text(
+            'dev:    size   erasesize  name\n'
+            'mtd1: 00800000 00020000 "kernel"\n'
+            'mtd2: 00100000 00020000 "dtb"\n'
+            'mtd3: 02000000 00020000 "root"\n'
+            'mtd4: 00100000 00020000 "bad"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (sys_mtd / "mtd1" / "flags").write_text("0x400\n", encoding="utf-8", newline="\n")
+        (sys_mtd / "mtd2" / "flags").write_text("0x0\n", encoding="utf-8", newline="\n")
+        # mtd3 intentionally omits flags file (conservative allow)
+        (sys_mtd / "mtd4" / "flags").write_text("0xzz\n", encoding="utf-8", newline="\n")
+
+        patched_pw = pw_fn.replace("/proc/mtd", proc_mtd.as_posix()).replace(
+            "/sys/class/mtd", sys_mtd.as_posix()
+        )
+        runner = tdp / "pw.sh"
+        runner.write_text(
+            "#!/bin/sh\n"
+            + patched_pw
+            + 'skd840n_part_writeable kernel || exit 11\n'
+            + 'skd840n_part_writeable dtb && exit 12\n'
+            + 'skd840n_part_writeable root || exit 13\n'
+            + 'skd840n_part_writeable bad && exit 14\n'
+            + 'skd840n_part_writeable missing && exit 15\n'
+            + "exit 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        env = os.environ.copy()
+        env["PATH"] = str(Path(sh).parent) + os.pathsep + env.get("PATH", "")
+        r = subprocess.run([sh, str(runner)], capture_output=True, text=True, env=env)
+        assert r.returncode == 0, f"skd840n_part_writeable sandbox failed (rc={r.returncode}): {r.stderr}"
+
+    # configure-sk-d840n.sh skd840n_fix_netifd_utils_eof() idempotent sandbox test
+    cfg_path = REPO / "scripts/configure-sk-d840n.sh"
+    cfg_raw = cfg_path.read_bytes()
+    assert b"\r\n" not in cfg_raw, "configure-sk-d840n.sh must use LF line endings"
+    res = subprocess.run([sh, "-n", str(cfg_path)], capture_output=True, text=True)
+    assert res.returncode == 0, f"sh -n failed for configure-sk-d840n.sh: {res.stderr}"
+    cfg = cfg_raw.decode("utf-8")
+    assert "skd840n_fix_netifd_utils_eof()" in cfg
+    fn_start = cfg.index("skd840n_fix_netifd_utils_eof() {")
+    fn_end = cfg.index("\n}\n", fn_start) + 3
+    eof_fn = cfg[fn_start:fn_end]
+
+    for var_name, expected_trim in (
+        ("data", "let data = trim(line);"),
+        ("line", "line = trim(line);"),
+    ):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            uc_dir = tdp / "package/network/config/netifd/files/lib/netifd"
+            uc_dir.mkdir(parents=True)
+            utils_uc = uc_dir / "utils.uc"
+            utils_uc.write_text(
+                "function handler_load(path) {\n"
+                "\twhile (!f.error()) {\n"
+                f'\t\tlet {var_name} = trim(f.read("line"));\n'
+                "\t}\n"
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            runner = tdp / "eof.sh"
+            runner.write_text(
+                "#!/bin/sh\nset -eu\n"
+                + eof_fn
+                + f'skd840n_fix_netifd_utils_eof "{tdp.as_posix()}"\n'
+                + f'skd840n_fix_netifd_utils_eof "{tdp.as_posix()}"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            env = os.environ.copy()
+            env["PATH"] = str(Path(sh).parent) + os.pathsep + env.get("PATH", "")
+            r = subprocess.run([sh, str(runner)], capture_output=True, text=True, env=env)
+            assert r.returncode == 0, f"skd840n_fix_netifd_utils_eof failed: {r.stderr}"
+            out = utils_uc.read_text(encoding="utf-8")
+            assert out.count("if (!line)") == 1, f"not idempotent for {var_name}: {out}"
+            assert 'let line = f.read("line");' in out
+            assert expected_trim in out
+
+
 def main() -> int:
     tests = (
         test_local_manifest_and_patches,
@@ -763,6 +919,7 @@ def main() -> int:
         test_new_zwrt_adoptions_round3,
         test_new_zwrt_adoptions_round4,
         test_new_zwrt_adoptions_round5,
+        test_new_zwrt_adoptions_round6,
     )
     for fn in tests:
         fn()

@@ -9,9 +9,9 @@
       "path": "src/mib.rs",
       "upstream_path": "airoha-pon-daemons/src/src/omci/mib.rs",
       "upstream_blob": "56e3c6c5f676d87a8fc86c2ac5ca609d80ae51b7",
-      "local_blob": "8382f6abde6850ae570e2cd5762e6539eb955b82",
-      "local_sha256": "0365cb197b8e70cacd634ef564682c5abd5283a374762f8700b9e0b0bf0b5c48",
-      "local_changes": "TCONT 预算 16->31、GEM 端口 256->248（板子的 TCONT 与端口数）；新增 enhanced_security_enabled / reset_security_session / loid_auth_status / update_queue_bindings；GRAPH_CLASSES 10->13；新增 valid_extended_vlan_row 与 VLAN 档位默认值；修复 ME 309 ACL 仅解析 Part 0（防 IPv6 Part 1/2 污染 MVLAN）与 G.988 表控制删行（ME 281/309/310）；补齐 ME 332 HMAC-SHA-256 协商与 32B 双向认证"
+      "local_blob": "f0862330c9c737e93202780e47dba7c0864d1438",
+      "local_sha256": "501395c661a8d23aec96b63331cd0918ccc11a790b5bcf7a6af1974c66ed48e6",
+      "local_changes": "TCONT 预算 16->31、GEM 端口 256->248（板子的 TCONT 与端口数）；新增 enhanced_security_enabled / reset_security_session / loid_auth_status / update_queue_bindings；GRAPH_CLASSES 10->13；新增 valid_extended_vlan_row 与 VLAN 档位默认值；修复 ME 309 ACL 仅解析 Part 0（防 IPv6 Part 1/2 污染 MVLAN）与 G.988 表控制删行（ME 281/309/310）；补齐 ME 332 HMAC-SHA-256 协商与 32B 双向认证；补齐 ME 171 assoc_type=3 (IP Host) 与 ME 84 forward_op 0x15..0x1b 映射及 ME 47 Attr 14 / ME 171 / ME 84 单元测试（ZWRT 215cfde2）"
     },
     {
       "path": "src/protocol.rs",
@@ -33,9 +33,9 @@
       "path": "src/schema.rs",
       "upstream_path": "airoha-pon-daemons/src/src/omci/schema.rs",
       "upstream_blob": "b1dfe8eb9a1afd1f793a7cc21869fcd7b4b6aee8",
-      "local_blob": "582f351b64749febc1b98017906d7be73db6d751",
-      "local_sha256": "546916cae8ce5a317603af6a94168456a4985f6086e2a5886f0c945658446563",
-      "local_changes": "补齐华为 OLT 组播 G.988 表定义：ME 281 attr 10（24B IPv6 组播表）、ME 310 attr 6/7（20B/22B 表及 GET_NEXT）、ME 309 attr 9（10B）与 ME 311 attr 5/6（24B/58B）只读表行长"
+      "local_blob": "c4176493a622508084a34b135070b1a849f932e1",
+      "local_sha256": "59802eaec9a388cd95c9c99ccc65353fcc180acaff4bdbef52b21340ec90b1c8",
+      "local_changes": "补齐华为 OLT 组播 G.988 表定义：ME 281 attr 10（24B IPv6 组播表）、ME 310 attr 6/7（20B/22B 表及 GET_NEXT）、ME 309 attr 9（10B）与 ME 311 attr 5/6（24B/58B）只读表行长；补齐 ME 47 Attr 14（LAN FCS ind, 1B RW 默认 0）及 CLASS_IP_HOST_CONFIG_DATA (ME 134) 常量（ZWRT 215cfde2）"
     },
     {
       "path": "src/security.rs",
@@ -73,9 +73,9 @@
       "path": "src/oam/ieee.rs",
       "upstream_path": "airoha-pon-daemons/src/src/oam/ieee.rs",
       "upstream_blob": "1f5625284db7357f3d767b69851c092a5cd33d07",
-      "local_blob": "d431c384df8c4679e1c67d1631c990f8da440402",
-      "local_sha256": "ee2cad7d0bdd60a278b8c77939f031db9d9219056da6297fb33a7aa27026f57e",
-      "local_changes": "补齐 IEEE 802.3ah Discovery 握手状态机（0x0008->0x0028->0x0030->0x0050、State 0x06/0x00、revision 演进与 OLT 重启发现联动复位 CTC），新增带缓存 Remote Info TLV 的 build_keepalive()（ZWRT #40/#47）"
+      "local_blob": "647225d38a4a2356fb8eac89a586a4995fa7fe23",
+      "local_sha256": "30e872cf358636de0b44c985cae00540f654a8e491fd165c73cb66f3080f4eac",
+      "local_changes": "补齐 IEEE 802.3ah Discovery 握手状态机（0x0008->0x0028->0x0030->0x0050、State 0x06/0x00、revision 演进与 OLT 重启发现联动复位 CTC），修复 0x0048 握手帧同时检查 FLAGS_REMOTE_EVAL | FLAGS_REMOTE_STABLE 防止 LOCAL_STABLE 误降级（ZWRT 99850945），新增带缓存 Remote Info TLV 的 build_keepalive()（ZWRT #40/#47）"
     }
   ],
   "local_sources": [
@@ -105,9 +105,9 @@
     },
     {
       "path": "src/oam_ffi.rs",
-      "local_blob": "1c362f3d7f32382b5331a7cdc82e10a07237ea78",
-      "local_sha256": "1ddac5b9568a9b7af4cf4e83e3778438189cec7f6768028565eab940b3f8f9b1",
-      "local_changes": "我们自己的 IEEE 802.3ah 与 CTC 2.1/3.0 OAM C ABI 桥接层：透传 rx_flags/tx_flags、稳态门控并携带 Remote Info TLV 的 tick() 保活、全零 MAC 使用本地管理单播占位 02:00:00:00:00:01，以及全流程与握手重启单元测试"
+      "local_blob": "67fac16fa75be86daf7e2a2d3ea1afd696033659",
+      "local_sha256": "f241c9b19ae9fe9350ba7a918fb0c3ff7a9b74c5c17d3816551c3db6f085c1e6",
+      "local_changes": "我们自己的 IEEE 802.3ah 与 CTC 2.1/3.0 OAM C ABI 桥接层：透传 rx_flags/tx_flags、稳态门控并携带 Remote Info TLV 的 tick() 保活、全零 MAC 使用本地管理单播占位 02:00:00:00:00:01，以及全流程、握手重启与 0x0048 保持 LOCAL_STABLE 单元测试"
     }
   ],
   "not_taken": [

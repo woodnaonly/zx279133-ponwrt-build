@@ -29,6 +29,22 @@ skd840n_part_size() { # label -> size in bytes, from the running kernel
 	printf '%s\n' "$size"
 }
 
+skd840n_part_writeable() { # label -> 0 if MTD_WRITEABLE (0x400) or sysfs flags absent
+	local idx flags
+	idx=$(awk -F'"' -v name="$1" '$2 == name {
+		sub(/^mtd/, "", $1); sub(/:.*/, "", $1); print $1
+	}' /proc/mtd)
+	case "$idx" in ''|*[!0-9]*) return 1 ;; esac
+	[ -r "/sys/class/mtd/mtd${idx}/flags" ] || return 0
+	flags=$(cat "/sys/class/mtd/mtd${idx}/flags" 2>/dev/null) || return 0
+	case "$flags" in
+	0[xX]|0[xX]*[!0-9a-fA-F]*) return 1 ;;
+	0[xX]*) ;;
+	''|*[!0-9]*) return 1 ;;
+	esac
+	[ $(( flags & 0x400 )) -ne 0 ]
+}
+
 # Read the actual aliases/geometry, not just a label or the root capacity alone.
 # Unknown layouts fail closed. Layout migration is a separate DTB-only procedure.
 skd840n_live_layout() {
@@ -142,6 +158,10 @@ skd840n_validate_parts() { # directory containing kernel, dtb and root
 			v "Invalid image: $part partition capacity is unavailable"
 			return 1
 		}
+		if ! skd840n_part_writeable "$part"; then
+			v "Invalid image: $part partition is read-only"
+			return 1
+		fi
 		size=0
 		if [ ! -f "$1/$part" ] || [ -L "$1/$part" ]; then
 			v "Invalid image: $part size=$size capacity=$capacity: not a regular file"

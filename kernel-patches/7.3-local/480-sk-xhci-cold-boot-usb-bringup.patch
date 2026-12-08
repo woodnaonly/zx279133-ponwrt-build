@@ -1,0 +1,238 @@
+From: SK-D840N <sk-d840n@local>
+Subject: [PATCH] usb: xhci: add ZX279133-only cold-boot USB3 wrapper/PHY bringup
+
+Port the ZX279133 USB3 (usb3@15010000) cold-boot wrapper/PHY bringup from
+fxfall/ZWRT (#104, 1c5bb77f), trimmed strictly to ZX279133 and the single
+USB3 controller used on SK-D840N (no ZX279132 branch, no usb2@15008000):
+
+- Export ZX279133_TOP_RESET_USB (bit 7 of 0x10e10060) in
+  include/dt-bindings/reset/zte,zx279133-topcrm.h.
+- Add usb_top@15000000 and usb3_phy@1500c000 syscons in zx279133.dtsi and
+  wire resets, zte,usb-top, and zte,usb3-phy on usb3@15010000.
+- Before usb_add_hcd() in xhci_plat_probe(), check USB-TOP port 1 state:
+  return immediately with zero register writes when warm from bootloader,
+  and otherwise pulse TOP_RESET_USB and execute the OEM cold-boot mode,
+  staged PHY release, local clk/reset, xHCI wrapper +0x20b0 BIT(26), PHY
+  trim +0x14 BIT(6), and AXI coherency (0x00020002 fallback) bringup.
+
+---
+diff --git a/arch/arm64/boot/dts/zte/zx279133.dtsi b/arch/arm64/boot/dts/zte/zx279133.dtsi
+index 16cb084..ee4e379 100644
+--- a/arch/arm64/boot/dts/zte/zx279133.dtsi
++++ b/arch/arm64/boot/dts/zte/zx279133.dtsi
+@@ -408,6 +408,16 @@
+ 			};
+ 		};
+ 
++		usb_top: syscon@15000000 {
++			compatible = "zte,zx279133-usb-top", "syscon";
++			reg = <0x0 0x15000000 0x0 0x100>;
++		};
++
++		usb3_phy: syscon@1500c000 {
++			compatible = "zte,zx279133-usb-phy", "syscon";
++			reg = <0x0 0x1500c000 0x0 0x1000>;
++		};
++
+ 		usb3: usb3@15010000 {
+ 			compatible = "zte,zx279133-xhci";
+ 			reg = <0x0 0x15010000 0x0 0x4000>;
+@@ -416,6 +426,9 @@
+ 				 <&topcrm ZX279133_TOPCRM_CLK_USB_PCLK>,
+ 				 <&topcrm ZX279133_TOPCRM_CLK_USB_CCI_ACLK>;
+ 			clock-names = "core", "reg", "cci";
++			resets = <&top_reset ZX279133_TOP_RESET_USB>;
++			zte,usb-top = <&usb_top>;
++			zte,usb3-phy = <&usb3_phy>;
+ 			dma-coherent;
+ 			status = "disabled";
+ 		};
+diff --git a/drivers/usb/host/xhci-plat.c b/drivers/usb/host/xhci-plat.c
+index 1fbe3d1..9de5318 100644
+--- a/drivers/usb/host/xhci-plat.c
++++ b/drivers/usb/host/xhci-plat.c
+@@ -8,9 +8,15 @@
+  * A lot of code borrowed from the Linux xHCI driver.
+  */
+ 
++#include <linux/bits.h>
+ #include <linux/clk.h>
++#include <linux/delay.h>
+ #include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/mfd/syscon.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/regmap.h>
+ #include <linux/pci.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+@@ -174,6 +180,146 @@ static void xhci_plat_disable_extra_clk(struct xhci_hcd *xhci)
+ 	clk_disable_unprepare(priv->extra_clk);
+ }
+ 
++/* ZTE ZX279133 USB3 (usb3@15010000) subsystem wrapper & PHY cold-boot glue */
++#define ZX279133_USB_TOP_PORT1_CLK_RST		0x08
++#define ZX279133_USB_TOP_PORT1_PHY_CTRL		0x0c
++#define ZX279133_USB_TOP_MODE			0x14
++#define ZX279133_USB_TOP_AXI1			0x20
++
++#define ZX279133_USB_CLK_RST_ENABLE		0x07U
++#define ZX279133_USB_PHY_CTRL_STEP1		0x70U
++#define ZX279133_USB_PHY_CTRL_STEP2		0x72U
++#define ZX279133_USB_PHY_CTRL_STEP3		0x0cU
++#define ZX279133_USB_PHY_CTRL_STEP4		0x0dU
++#define ZX279133_USB_PHY_CTRL_READY_MASK	0x7fU
++#define ZX279133_USB_MODE_MASK			0x1fU
++#define ZX279133_USB_MODE_VAL			0x07U
++#define ZX279133_USB_AXI_EL1_DEFAULT		0x00020002U
++
++#define ZX279133_USB_XHCI_WRAPPER_OFF		0x20b0
++#define ZX279133_USB_XHCI_WRAPPER_BIT		BIT(26)
++
++#define ZX279133_USB_PHY_TRIM_OFF		0x14
++#define ZX279133_USB_PHY_TRIM_BIT		BIT(6)
++
++static DEFINE_MUTEX(zx279133_usb_init_lock);
++
++static int xhci_zx279133_pre_hcd_init(struct platform_device *pdev,
++				      struct usb_hcd *hcd)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node;
++	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
++	struct regmap *usb_top;
++	struct regmap *usb_phy;
++	u32 clk_rst = 0, phy_ctrl = 0, mode = 0, axi1 = 0;
++	u32 v0, v1, val, axi_val;
++	bool is_warm;
++	int ret;
++
++	if (!np || !of_device_is_compatible(np, "zte,zx279133-xhci"))
++		return 0;
++
++	usb_top = syscon_regmap_lookup_by_phandle(np, "zte,usb-top");
++	if (IS_ERR(usb_top)) {
++		ret = PTR_ERR(usb_top);
++		if (ret == -ENOENT || ret == -ENODEV || ret == -ENOTSUPP)
++			return 0;
++		return ret;
++	}
++
++	usb_phy = syscon_regmap_lookup_by_phandle(np, "zte,usb3-phy");
++	if (IS_ERR(usb_phy))
++		usb_phy = syscon_regmap_lookup_by_phandle(np, "zte,usb-phy");
++	if (IS_ERR(usb_phy))
++		usb_phy = NULL;
++
++	mutex_lock(&zx279133_usb_init_lock);
++
++	regmap_read(usb_top, ZX279133_USB_TOP_PORT1_CLK_RST, &clk_rst);
++	regmap_read(usb_top, ZX279133_USB_TOP_PORT1_PHY_CTRL, &phy_ctrl);
++	regmap_read(usb_top, ZX279133_USB_TOP_MODE, &mode);
++	regmap_read(usb_top, ZX279133_USB_TOP_AXI1, &axi1);
++
++	is_warm = ((clk_rst & ZX279133_USB_CLK_RST_ENABLE) ==
++		   ZX279133_USB_CLK_RST_ENABLE) &&
++		  ((phy_ctrl & ZX279133_USB_PHY_CTRL_READY_MASK) ==
++		   ZX279133_USB_PHY_CTRL_READY_MASK) &&
++		  ((mode & ZX279133_USB_MODE_VAL) == ZX279133_USB_MODE_VAL);
++	if (is_warm) {
++		dev_dbg(dev,
++			"USB3 already warm from bootloader (rst=0x%x phy=0x%x mode=0x%x axi=0x%x)\n",
++			clk_rst, phy_ctrl, mode, axi1);
++		mutex_unlock(&zx279133_usb_init_lock);
++		return 0;
++	}
++
++	dev_info(dev,
++		 "USB3 cold/gated (rst=0x%x phy=0x%x mode=0x%x axi=0x%x), running cold-boot init\n",
++		 clk_rst, phy_ctrl, mode, axi1);
++
++	axi_val = axi1 ? axi1 : ZX279133_USB_AXI_EL1_DEFAULT;
++
++	if (xhci->reset) {
++		ret = reset_control_assert(xhci->reset);
++		if (ret)
++			goto out_unlock;
++		usleep_range(1600, 2000);
++		ret = reset_control_deassert(xhci->reset);
++		if (ret)
++			goto out_unlock;
++		usleep_range(100, 200);
++	}
++
++	regmap_read(usb_top, ZX279133_USB_TOP_MODE, &val);
++	val = (val & ~ZX279133_USB_MODE_MASK) | ZX279133_USB_MODE_VAL;
++	regmap_write(usb_top, ZX279133_USB_TOP_MODE, val);
++	usleep_range(1600, 2000);
++
++	/* Staged PHY power/POR/PLL release (matches OEM U-Boot init) */
++	regmap_read(usb_top, ZX279133_USB_TOP_PORT1_PHY_CTRL, &v0);
++	regmap_write(usb_top, ZX279133_USB_TOP_PORT1_PHY_CTRL,
++		     v0 | ZX279133_USB_PHY_CTRL_STEP1);
++	usleep_range(1600, 2000);
++	regmap_write(usb_top, ZX279133_USB_TOP_PORT1_PHY_CTRL,
++		     v0 | ZX279133_USB_PHY_CTRL_STEP2);
++	usleep_range(1600, 2000);
++
++	regmap_read(usb_top, ZX279133_USB_TOP_PORT1_PHY_CTRL, &v1);
++	regmap_write(usb_top, ZX279133_USB_TOP_PORT1_PHY_CTRL,
++		     v1 | ZX279133_USB_PHY_CTRL_STEP3);
++	msleep(16);
++	regmap_write(usb_top, ZX279133_USB_TOP_PORT1_PHY_CTRL,
++		     v1 | ZX279133_USB_PHY_CTRL_STEP4);
++	msleep(16);
++
++	/* Release local USB controller clock/reset gate before xHCI MMIO */
++	regmap_write(usb_top, ZX279133_USB_TOP_PORT1_CLK_RST,
++		     ZX279133_USB_CLK_RST_ENABLE);
++	usleep_range(100, 200);
++
++	/* Configure xHCI wrapper (+0x20b0 BIT(26)) */
++	if (hcd->rsrc_len >= ZX279133_USB_XHCI_WRAPPER_OFF + 4) {
++		val = readl(hcd->regs + ZX279133_USB_XHCI_WRAPPER_OFF);
++		writel(val | ZX279133_USB_XHCI_WRAPPER_BIT,
++		       hcd->regs + ZX279133_USB_XHCI_WRAPPER_OFF);
++	}
++
++	/* ZX279133 PHY trim (+0x14 BIT(6)) */
++	if (usb_phy)
++		regmap_update_bits(usb_phy, ZX279133_USB_PHY_TRIM_OFF,
++				   ZX279133_USB_PHY_TRIM_BIT,
++				   ZX279133_USB_PHY_TRIM_BIT);
++
++	/* Restore or set USB AXI DMA coherency attributes (EL1 NS fallback) */
++	regmap_write(usb_top, ZX279133_USB_TOP_AXI1, axi_val);
++	ret = 0;
++
++out_unlock:
++	mutex_unlock(&zx279133_usb_init_lock);
++	return ret;
++}
++
+ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const struct xhci_plat_priv *priv_match)
+ {
+ 	const struct hc_driver	*driver;
+@@ -279,6 +425,10 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
+ 	if (ret)
+ 		goto disable_reg_clk;
+ 
++	ret = xhci_zx279133_pre_hcd_init(pdev, hcd);
++	if (ret)
++		goto disable_clk;
++
+ 	device_set_wakeup_capable(&pdev->dev, true);
+ 
+ 	xhci->main_hcd = hcd;
+diff --git a/include/dt-bindings/reset/zte,zx279133-topcrm.h b/include/dt-bindings/reset/zte,zx279133-topcrm.h
+index 42814ab..d33b56a 100644
+--- a/include/dt-bindings/reset/zte,zx279133-topcrm.h
++++ b/include/dt-bindings/reset/zte,zx279133-topcrm.h
+@@ -7,4 +7,6 @@
+ #define ZX279133_LOCAL_RESET_UNI_SERDES_RX	4
+ #define ZX279133_LOCAL_RESET_UNI_SERDES_TX	5
+ 
++#define ZX279133_TOP_RESET_USB			7
++
+ #endif

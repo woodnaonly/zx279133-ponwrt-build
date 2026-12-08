@@ -141,16 +141,33 @@ int zx_gpon_password(const char *text, uint8_t output[10])
 int zx_pon_mode(const char *text, uint8_t *output)
 {
 	if (!output) return -EINVAL;
-	if (!text || !text[0] || !strcmp(text, "xgpon")) {
+	if (!text || !text[0] || !strcmp(text, "xgpon") || !strcmp(text, "xg-pon")) {
 		*output = ZXPON_MODE_XGPON;
 		return 0;
 	}
 	if (!strcmp(text, "auto")) { *output = ZXPON_MODE_AUTO; return 0; }
-	if (!strcmp(text, "gpon")) { *output = ZXPON_MODE_GPON; return 0; }
-	if (!strcmp(text, "xgspon")) { *output = ZXPON_MODE_XGSPON; return 0; }
-	if (!strcmp(text, "epon")) { *output = ZXPON_MODE_EPON; return 0; }
-	if (!strcmp(text, "10gepon_asym")) { *output = ZXPON_MODE_10GEPON_ASYM; return 0; }
-	if (!strcmp(text, "10gepon_sym")) { *output = ZXPON_MODE_10GEPON_SYM; return 0; }
+	if (!strcmp(text, "gpon") || !strcmp(text, "gpon-2g5")) {
+		*output = ZXPON_MODE_GPON;
+		return 0;
+	}
+	if (!strcmp(text, "xgspon") || !strcmp(text, "xgs-pon")) {
+		*output = ZXPON_MODE_XGSPON;
+		return 0;
+	}
+	if (!strcmp(text, "epon") || !strcmp(text, "epon-1g")) {
+		*output = ZXPON_MODE_EPON;
+		return 0;
+	}
+	if (!strcmp(text, "10gepon_asym") || !strcmp(text, "10gepon-asym") ||
+	    !strcmp(text, "10g-epon-asym")) {
+		*output = ZXPON_MODE_10GEPON_ASYM;
+		return 0;
+	}
+	if (!strcmp(text, "10gepon_sym") || !strcmp(text, "10gepon-sym") ||
+	    !strcmp(text, "10g-epon-sym")) {
+		*output = ZXPON_MODE_10GEPON_SYM;
+		return 0;
+	}
 	return -EINVAL;
 }
 

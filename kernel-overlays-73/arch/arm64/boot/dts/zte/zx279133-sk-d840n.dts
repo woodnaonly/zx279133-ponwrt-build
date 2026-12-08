@@ -880,7 +880,16 @@
 	};
 };
 
+&pinctrl {
+	mdio1_pins: mdio1-pins {
+		function = "mdio1";
+		pins = "p2-0", "p2-1";
+	};
+};
+
 &mdio1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio1_pins>;
 	status = "okay";
 
 	/* The one external PHY on this board. Evidence from the running unit:

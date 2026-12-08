@@ -25,7 +25,8 @@ pub use super::schema::{
     CLASS_ETHERNET_PM_HISTORY_DATA, CLASS_ETHERNET_PM_HISTORY_DATA_2,
     CLASS_ETHERNET_PM_HISTORY_DATA_3, CLASS_EXTENDED_VLAN_TAGGING, CLASS_FEC_PM_HISTORY_DATA,
     CLASS_GAL_ETHERNET_PROFILE, CLASS_GEM_INTERWORKING_TP, CLASS_GEM_PORT_NETWORK_CTP,
-    CLASS_GEM_PORT_PM_HISTORY_DATA, CLASS_IEEE_8021P_MAPPER, CLASS_MAC_BRIDGE_PORT_CONFIG_DATA,
+    CLASS_GEM_PORT_PM_HISTORY_DATA, CLASS_IEEE_8021P_MAPPER, CLASS_IP_HOST_CONFIG_DATA,
+    CLASS_MAC_BRIDGE_PORT_CONFIG_DATA,
     CLASS_MAC_BRIDGE_PORT_FILTER_PREASSIGN_DATA, CLASS_MAC_BRIDGE_PORT_PM_HISTORY_DATA,
     CLASS_MAC_BRIDGE_SERVICE_PROFILE, CLASS_MULTICAST_GEM_INTERWORKING_TP,
     CLASS_MULTICAST_OPERATIONS_PROFILE, CLASS_MULTICAST_SUBSCRIBER_CONFIG,
@@ -1301,6 +1302,7 @@ impl Mib {
                 0 => CLASS_MAC_BRIDGE_PORT_CONFIG_DATA,
                 1 => CLASS_IEEE_8021P_MAPPER,
                 2 => CLASS_PPTP_ETHERNET_UNI,
+                3 => CLASS_IP_HOST_CONFIG_DATA,
                 5 => CLASS_GEM_INTERWORKING_TP,
                 6 => CLASS_MULTICAST_GEM_INTERWORKING_TP,
                 10 => CLASS_VEIP,
@@ -1577,13 +1579,13 @@ impl Mib {
             let mode = match operation {
                 0x00 | 0x05 | 0x09 | 0x0d => 0,
                 0x01 => 1,
-                0x02 | 0x06 | 0x0a | 0x0e => 2,
-                0x03 | 0x0f | 0x1c => 3,
-                0x07 | 0x11 | 0x1e => 4,
-                0x0b | 0x13 | 0x20 => 5,
-                0x04 | 0x10 | 0x1d => 6,
-                0x08 | 0x12 | 0x1f => 7,
-                0x0c | 0x14 | 0x21 => 8,
+                0x02 | 0x06 | 0x0a | 0x0e | 0x15 => 2,
+                0x03 | 0x0f | 0x16 | 0x1c => 3,
+                0x07 | 0x11 | 0x18 | 0x1e => 4,
+                0x0b | 0x13 | 0x1a | 0x20 => 5,
+                0x04 | 0x10 | 0x17 | 0x1d => 6,
+                0x08 | 0x12 | 0x19 | 0x1f => 7,
+                0x0c | 0x14 | 0x1b | 0x21 => 8,
                 _ => continue,
             };
             if mode <= 2 {
@@ -2863,5 +2865,148 @@ mod tests {
             mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)].attributes[&4].value,
             vec![1]
         );
+    }
+
+    #[test]
+    fn mac_bridge_port_attr14_lan_fcs_ind_defaults_zero_and_is_rw() {
+        let mut mib = Mib::from_identity(&IdentityConfig::default());
+        let create_payload = vec![0u8; 14];
+        let create = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 40,
+            message_type: 0x44,
+            action: ACTION_CREATE,
+            class_id: CLASS_MAC_BRIDGE_PORT_CONFIG_DATA,
+            entity_id: 0x101,
+            attribute_mask: 0,
+            payload: &create_payload,
+            content: &create_payload,
+        };
+        assert_eq!(mib.dispatch(&create).result(), Some(RESULT_SUCCESS));
+        assert_eq!(
+            mib.entities[&(CLASS_MAC_BRIDGE_PORT_CONFIG_DATA, 0x101)].attributes[&14].value,
+            vec![0]
+        );
+
+        let get_attr14 = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 41,
+            message_type: 0x49,
+            action: ACTION_GET,
+            class_id: CLASS_MAC_BRIDGE_PORT_CONFIG_DATA,
+            entity_id: 0x101,
+            attribute_mask: attribute_bit(14).unwrap(),
+            payload: &[],
+            content: &[],
+        };
+        let get_resp = mib.dispatch(&get_attr14);
+        assert_eq!(get_resp.result(), Some(RESULT_SUCCESS));
+        assert_eq!(get_resp.as_bytes()[11], 0);
+
+        let set_attr14 = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 42,
+            message_type: 0x48,
+            action: ACTION_SET,
+            class_id: CLASS_MAC_BRIDGE_PORT_CONFIG_DATA,
+            entity_id: 0x101,
+            attribute_mask: attribute_bit(14).unwrap(),
+            payload: &[1],
+            content: &[1],
+        };
+        assert_eq!(mib.dispatch(&set_attr14).result(), Some(RESULT_SUCCESS));
+        assert_eq!(
+            mib.entities[&(CLASS_MAC_BRIDGE_PORT_CONFIG_DATA, 0x101)].attributes[&14].value,
+            vec![1]
+        );
+
+        let get_resp2 = mib.dispatch(&get_attr14);
+        assert_eq!(get_resp2.result(), Some(RESULT_SUCCESS));
+        assert_eq!(get_resp2.as_bytes()[11], 1);
+    }
+
+    #[test]
+    fn extended_vlan_me171_assoc_type_3_ip_host_is_captured() {
+        let mut mib = Mib::from_identity(&IdentityConfig::default());
+        let create_payload = [3u8, 0x00, 0x01];
+        let create = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 43,
+            message_type: 0x44,
+            action: ACTION_CREATE,
+            class_id: CLASS_EXTENDED_VLAN_TAGGING,
+            entity_id: 0x201,
+            attribute_mask: 0,
+            payload: &create_payload,
+            content: &create_payload,
+        };
+        assert_eq!(mib.dispatch(&create).result(), Some(RESULT_SUCCESS));
+        let snapshot = mib.provisioning_snapshot();
+        assert!(snapshot.vlan_profiles.iter().any(|p| p.entity_id == 0x201));
+    }
+
+    #[test]
+    fn vlan_filter_me84_forward_ops_0x15_to_0x1b_resolve_expected_paths() {
+        let make_mib = |forward_op: u8| {
+            let mut mib = empty_mib();
+            mib.insert(
+                CLASS_TCONT,
+                0x8000,
+                ManagedEntity::default().read_write(1, 0x0100u16.to_be_bytes().to_vec()),
+            );
+            mib.insert(
+                CLASS_GEM_PORT_NETWORK_CTP,
+                0x110,
+                ManagedEntity::default()
+                    .read_write(1, 1001u16.to_be_bytes().to_vec())
+                    .read_write(2, 0x8000u16.to_be_bytes().to_vec())
+                    .read_write(3, vec![3]),
+            );
+            mib.insert(
+                CLASS_GEM_INTERWORKING_TP,
+                0x210,
+                ManagedEntity::default().read_write(1, 0x110u16.to_be_bytes().to_vec()),
+            );
+            mib.insert(
+                CLASS_MAC_BRIDGE_PORT_CONFIG_DATA,
+                0x310,
+                ManagedEntity::default()
+                    .read_write(1, 1u16.to_be_bytes().to_vec())
+                    .read_write(3, vec![5])
+                    .read_write(4, 0x210u16.to_be_bytes().to_vec()),
+            );
+            let tci: u16 = (3 << 13) | 100;
+            let mut vlan_list = vec![0; 24];
+            vlan_list[..2].copy_from_slice(&tci.to_be_bytes());
+            mib.insert(
+                CLASS_VLAN_TAGGING_FILTER,
+                0x310,
+                ManagedEntity::default()
+                    .read_write(1, vlan_list)
+                    .read_write(2, vec![forward_op])
+                    .read_write(3, vec![1]),
+            );
+            mib
+        };
+
+        let cases: &[(u8, Vec<(u16, u8)>)] = &[
+            (0x15, vec![(DATA_PATH_VLAN_TAGGED, u8::MAX)]),
+            (0x16, vec![(100, u8::MAX), (DATA_PATH_VLAN_UNTAGGED, u8::MAX)]),
+            (0x17, vec![(100, u8::MAX)]),
+            (0x18, vec![(DATA_PATH_VLAN_TAGGED, 1 << 3), (DATA_PATH_VLAN_UNTAGGED, u8::MAX)]),
+            (0x19, vec![(DATA_PATH_VLAN_TAGGED, 1 << 3)]),
+            (0x1a, vec![(100, 1 << 3), (DATA_PATH_VLAN_UNTAGGED, u8::MAX)]),
+            (0x1b, vec![(100, 1 << 3)]),
+        ];
+
+        for &(op, ref expected) in cases {
+            let paths: Vec<(u16, u8)> = make_mib(op)
+                .provisioning_snapshot()
+                .data_paths
+                .into_iter()
+                .map(|p| (p.vlan_id, p.downstream_pbits))
+                .collect();
+            assert_eq!(&paths, expected, "unexpected paths for ME 84 forward_op=0x{op:02x}");
+        }
     }
 }

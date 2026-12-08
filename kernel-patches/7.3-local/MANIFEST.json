@@ -148,9 +148,9 @@
     },
     {
       "file": "330-sk-pon-serdes-all-modes.patch",
-      "sha256": "6f7d6b6acba44e4ee2202e8de1fbbcc128b34f9b6659f1ec098b40f482ad54f7",
-      "bytes": 24766,
-      "what": "Extend phy-zx279133-pon-serdes.c with all six ZX279133 (current_cputype == 8) PON SerDes 49-word profiles extracted from np_133.ko (GPON, XG-PON, XGS-PON, EPON, 10G-EPON asymmetric, 10G-EPON symmetric), EPON/GPON TOPCRM PLL sequences, exported mode/status API in include/linux/phy/phy-zx279133-pon.h, and read-only /sys/kernel/debug/zx279133-pon-serdes/serdes diagnostics."
+      "sha256": "340adfa5c6a1f04d3f9bd19d0f3bbc993569432cb86578ce5973391d0f921b9a",
+      "bytes": 25199,
+      "what": "Extend phy-zx279133-pon-serdes.c with all six ZX279133 (current_cputype == 8) PON SerDes 49-word profiles extracted from np_133.ko (GPON, XG-PON, XGS-PON, EPON, 10G-EPON asymmetric, 10G-EPON symmetric), EPON/GPON TOPCRM PLL sequences with posted-write readback barriers and udelay(20)/udelay(50) settle delays (ZWRT 292fdf7e), exported mode/status API in include/linux/phy/phy-zx279133-pon.h, and read-only /sys/kernel/debug/zx279133-pon-serdes/serdes diagnostics."
     },
     {
       "file": "340-sk-zx279133-bosa-optical.patch",
@@ -223,6 +223,24 @@
       "what": "Key flow_indir_dev_list by (data, dev) and remove failed TC_SETUP_FT indirect probes with empty bo->cb_list in net/core/flow_offload.c to prevent stale flowtable/netdev leaks on fw4 per-device probes (ported from fxfall/ZWRT #51 2768eb4e).",
       "sha256": "37c0459a608d5b6ce180f088997576055c08671e6a9e6cd1de77630563016207",
       "bytes": 2595
+    },
+    {
+      "file": "460-sk-tx-completion-reclaim.patch",
+      "what": "Reclaim completed TX descriptors at the initial tx_lock acquisition in zx279133_start_xmit_common() whenever tx->pending is non-zero (preserving 370 pre/post unavailable double checks and 160 tx_fault_queues quarantine), and use queue_delayed_work() instead of mod_delayed_work() for the 10 ms backstop reclaim worker (ported from fxfall/ZWRT #93 790f20ac).",
+      "sha256": "62a12c8742d952f1cd986f23ea235496eb9b6b38b0668788c835470eaf16f0c4",
+      "bytes": 2334
+    },
+    {
+      "file": "470-sk-mdio-c45-and-mdio1-pins.patch",
+      "what": "Preserve non-command bits and explicitly set BIT(12) (ZX279133_MDIO_CONTROL_FACTORY_BIT12) in zx279133_mdio_c45_control(), load ZX279133_MDIO_WRITE_DATA before zx279133_mdio_c45_address() in zx279133_mdio_write_c45(), and add only the mdio1 pinmux group (p2-0/p2-1, mux 0) in pinctrl-zx279133.c (ported from fxfall/ZWRT 1ab95e0c + 0dd007df, #86/#97).",
+      "sha256": "51ec00a215e346552c73404ceae57c4e5872723b5675db40495e4e3082ceb4db",
+      "bytes": 5268
+    },
+    {
+      "file": "480-sk-xhci-cold-boot-usb-bringup.patch",
+      "what": "Add ZX279133-only cold-boot USB3 (usb3@15010000) wrapper and PHY bringup: export ZX279133_TOP_RESET_USB (7), declare usb_top@15000000 and usb3_phy@1500c000 syscons with resets/zte,usb-top/zte,usb3-phy on usb3@15010000, and check USB-TOP warm state before usb_add_hcd() in xhci-plat.c (zero writes when warm, OEM cold-boot reset/PHY/wrapper/trim/AXI bringup when gated; ported from fxfall/ZWRT #104 1c5bb77f).",
+      "sha256": "59ec59f366383e4ac508c08ed7e75ea4a5b8a3566489b99b0a349892dbb00690",
+      "bytes": 8121
     }
   ]
 }
