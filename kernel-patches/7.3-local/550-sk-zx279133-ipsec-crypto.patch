@@ -1,0 +1,54 @@
+Subject: [PATCH] crypto: zx279133: enable multi-slot async IPsec crypto driver
+
+Wire the silicon-verified multi-slot async ZX279133 IPsec engine driver
+(ecb/cbc/ctr/rfc3686/gcm/rfc4106/authenc/hmac-sha256) and enable the
+crypto@12000000 DT node (using a dynamic 2 MiB DMA32 arena while keeping
+the static ipsec_reserved region disabled).
+
+--- a/drivers/crypto/Kconfig
++++ b/drivers/crypto/Kconfig
+@@ -843,4 +843,26 @@
+ 	  zx279133_ipsec_kat.enable=1 on the kernel command line. This does
+ 	  not register algorithms unless zx279133_ipsec_kat.provider=1 is set.
+ 
++config CRYPTO_DEV_ZX279133_IPSEC
++	tristate "ZX279133 hardware IPsec cryptographic accelerator"
++	depends on ARM64 && OF && !CRYPTO_DEV_ZX279133_IPSEC_KAT
++	select CRYPTO_SKCIPHER
++	select CRYPTO_AEAD
++	select CRYPTO_HASH
++	select CRYPTO_AES
++	select CRYPTO_ECB
++	select CRYPTO_CBC
++	select CRYPTO_CTR
++	select CRYPTO_GCM
++	select CRYPTO_AUTHENC
++	select CRYPTO_HMAC
++	select CRYPTO_SHA1
++	select CRYPTO_SHA256
++	help
++	  Multi-slot asynchronous Crypto API driver for the Sanechips/ZTE
++	  ZX279133 IPsec hardware engine (ipsec@12000000). Accelerates
++	  ecb/cbc/ctr/rfc3686(ctr)/gcm/rfc4106(gcm)(aes),
++	  authenc(hmac(sha256|sha1),cbc(aes)), and hmac(sha256) with
++	  automatic software fallback for oversized or streaming requests.
++
+ endif # CRYPTO_HW
+--- a/drivers/crypto/Makefile
++++ b/drivers/crypto/Makefile
+@@ -53,3 +53,4 @@
+ obj-y += cavium/
+ obj-y += ti/
+ obj-$(CONFIG_CRYPTO_DEV_ZX279133_IPSEC_KAT) += zx279133-ipsec-kat.o
++obj-$(CONFIG_CRYPTO_DEV_ZX279133_IPSEC) += zx279133-ipsec.o
+--- a/arch/arm64/boot/dts/zte/zx279133.dtsi
++++ b/arch/arm64/boot/dts/zte/zx279133.dtsi
+@@ -175,7 +175,7 @@
+ 			clock-names = "wclk", "aclk", "sec_hclk", "sec_wclk";
+ 			resets = <&top_reset 13>;
+ 			reset-names = "ipsec";
+-			status = "disabled";
++			status = "okay";
+ 		};
+ 
+ 		topcrm: clock-controller@10e10000 {

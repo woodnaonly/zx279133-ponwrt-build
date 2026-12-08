@@ -259,6 +259,30 @@
       "sha256": "9e0e0d66a30d8d7a0246dcc57084fecc276e0e101441b559f4276f6d1b32e43f",
       "bytes": 24552,
       "what": "Enable 802.1Q IPv4/IPv6 VLAN L3 routing on ONU ACL #164: expand SE multi-hash slot 0 to 4 sub-tables (0x8800..0x8803 / 0x8600..0x8603 separating tag_cnt=0 untagged from tag_cnt=2 + 12-bit outer_vid), fix spec.vlan_outer_en to 0xb8 (TPID|PCP|DEI|VID per PC 2477-2481), add refcounted ERAM #111 deduplication, and key entry->key/reply_key by ingress/egress VID."
+    },
+    {
+      "file": "520-sk-acl164-pppoe-offload.patch",
+      "sha256": "55fbccd0b405750571708c9e35ffa8bfd17b15e1f1bc26e60db5765c57146634",
+      "bytes": 31842,
+      "what": "Enable ONU ACL #164 IPv4/IPv6 PPPoE hardware offload (including PPPoE-over-VLAN) on electrical WAN ports via ERAM #116 (SDT 0x74, 64x64-bit): add atomic np_ind_lock-serialized zx279133_eram_write64(), refcounted pppoe_slots deduplication, r[0] BIT(10)/r[1] pppoe_idx<<26 packing, SE parser k_pppoe_flag (0x00080000U -> 0x004f0000U/0x002f0000U) hardware isolation, paired reply_flows decap validation with acl164_pppoe_offload runtime toggle and fail-closed tombstones, and accurate pre-decap/pre-encap STAT #49 byte accounting."
+    },
+    {
+      "file": "530-sk-acl164-qinq.patch",
+      "sha256": "95968af83b1eec0e07f5a5a1bac66d76e74ae1dc89a6b102028fe1fcbc648d4c",
+      "bytes": 37654,
+      "what": "Enable double-tag VLAN (QinQ) hardware offload on ONU ACL #164: expand SE multi-hash slot 0 from 4 to 6 sub-tables (0x8804/0x8805, 0x8604/0x8605) matching vlan_tag_cnt=3, outer VID, and inner VID (config[4]=0x004f0fffU/0x002f0fffU) with k_pppoe_flag isolation; wire FLOW_DISSECTOR_KEY_CVLAN (nf_flow_table_offload and tc flower, 802.1Q/802.1ad), 2-tag stack editing covering all 11 ERAM #111 microcode VLAN actions (0..10), microcode PPPoE encap guards for PUSH2/PUSH1_MOD_INNER/POP1_MOD_INNER and dual-PPPoE tombstones, 2-VID key/reply_key encoding, and exact ingress VLAN tag count STAT #49 byte deduction."
+    },
+    {
+      "file": "540-sk-acl164-policer.patch",
+      "sha256": "b2f06c947c42a38ff24bd561aa61e32c67b5797fe2dbf51ae51e585786ecd842",
+      "bytes": 18152,
+      "what": "Enable ONU ACL #164 hardware byte-rate policing (FLOW_ACTION_POLICE via 64 managed PLCR SDT 252 SRAM flow IDs 64..127, r[0] BIT(24) + r[4][19:14], calibrated PLCR clock 344000/1000/24/16000) and per-flow QoS egress queue override (FLOW_ACTION_PRIORITY 0..7 via dedicated qos_que_en/qos_que -> r[0] BIT(21) + r[3][5:1] keeping r[5][31:23] TM/PON out_qid clean and C-12b ONU ssch_*_set guards intact), fixing latent words[0..2] readback in zx279133_plcr_binding_io(id < 128) and meter_binding_restore() with full meter lease cleanup on error/remove/retire paths."
+    },
+    {
+      "file": "550-sk-zx279133-ipsec-crypto.patch",
+      "sha256": "95fccf2030397b440ce5c0e34bdd6e7246f92ee5dd29be01654111a74d843733",
+      "bytes": 1876,
+      "what": "Wire CONFIG_CRYPTO_DEV_ZX279133_IPSEC (32-slot async hardware Crypto API driver for ecb/cbc/ctr/rfc3686(ctr)/gcm/rfc4106(gcm)(aes), authenc(hmac(sha256|sha1),cbc(aes)), and hmac(sha256) with !CRYPTO_DEV_ZX279133_IPSEC_KAT guard) into drivers/crypto/{Kconfig,Makefile} and enable ipsec: crypto@12000000 in zx279133.dtsi while keeping 270 KAT and ipsec_reserved untouched."
     }
   ]
 }

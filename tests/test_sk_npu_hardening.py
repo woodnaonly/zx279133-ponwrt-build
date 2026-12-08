@@ -43,6 +43,7 @@ REQUIRED_FILES = [
     f"{ZTE_ETH}/zx279133-lan.h",
     f"{ZTE_ETH}/zx279133-switch.c",
     f"{ZTE_ETH}/zx279133-idm.c",
+    f"{ZTE_ETH}/zx279133-meter.c",
     f"{ZTE_ETH}/zx279133-native.c",
     f"{ZTE_ETH}/zx279133-host.c",
     f"{ZTE_ETH}/zx279133-netdev.c",
@@ -77,7 +78,7 @@ ALLOW_PATCH_RE = re.compile(
     r"|include/linux/(phy/phy-)?zx279133"
     r"|include/net/dsa_zx279133"
     r"|net/dsa/tag_zx279133"
-    r"|include/linux/zte-nppt)"
+    r"|include/linux/zte[_-]nppt)"
 )
 
 # (name, rel_file, pattern_regex, replacement, expected_failed_check)
@@ -90,11 +91,11 @@ MUTATIONS = [
         "C-01a: zx279133_dev_has_ppp_rcu detects PPP interfaces and upper devices",
     ),
     (
-        "C-01b: drop downstream peer->pppoe rejection in ACL #164 replace",
+        "C-01b: drop downstream peer->pppoe check in ACL #164 replace",
         f"{ZTE_ETH}/zx279133-offload.c",
         r"(static\s+int\s+zx279133_acl164_flow_replace\s*\([\s\S]*?zx279133_flow_peer_validate\([\s\S]*?if\s*\([^)]*?)peer->pppoe",
         r"\1false",
-        "C-01b: zx279133_acl164_flow_replace blocks downstream PPPoE via peer validation",
+        "C-01b: zx279133_acl164_flow_replace guards downstream PPPoE via peer validation and ERAM #116 decap",
     ),
     (
         "C-02: drop ZX279133_SPA_IPV6_CRC_BIT set in ONU mode",
@@ -270,6 +271,27 @@ MUTATIONS = [
         r"st->vlan_slots\[\w+\]\.refcount\+\+;",
         "/* vlan dedup removed */",
         "C-24: ACL #164 ERAM #111 uses refcounted dedup and 4-subtable VLAN SE masks",
+    ),
+    (
+        "C-25: drop pppoe_slots refcount deduplication in zx279133-acl164.c",
+        f"{ZTE_ETH}/zx279133-acl164.c",
+        r"st->pppoe_slots\[\w+\]\.refcount\+\+;",
+        "/* pppoe dedup removed */",
+        "C-25: ACL #164 ERAM #116 PPPoE uses locked 64-bit RMW, refcounted dedup, and decap key isolation",
+    ),
+    (
+        "C-26: drop QinQ inner VID mask in zx279133_acl164_program_parser",
+        f"{ZTE_ETH}/zx279133-acl164.c",
+        r"0x004f0fffU",
+        "0x004f0000U",
+        "C-26: ACL #164 QinQ configures 6-subtable SE inner VID masks, CVLAN actions, and PPPoE encap guards",
+    ),
+    (
+        "C-27: drop ACL #164 policer BIT(24) enable in zx279133_acl164_entry_build",
+        f"{ZTE_ETH}/zx279133-acl164.c",
+        r"spec->meter_en\s*\?\s*BIT\(24\)\s*:\s*0",
+        "0",
+        "C-27: ACL #164 hardware policer (PLCR 64..127) and QoS queue override pack bits cleanly and release meter leases",
     ),
 ]
 

@@ -1,0 +1,799 @@
+From: SK-D840N Build Maintainer <maintainer@sk-d840n.local>
+Subject: [PATCH] net: zte: zx279133: enable ONU ACL #164 PPPoE hardware offload via ERAM #116
+
+Enable IPv4 and IPv6 PPPoE hardware offload (including PPPoE-over-VLAN) on
+SK-D840N electrical WAN ports via stock ONU microcode ERAM #116 (SDT 0x74,
+64x64-bit) without patching microcode instructions:
+
+1. Add zx279133_eram_write64() in zx279133-np.c to perform atomic 64-bit
+   read-modify-write updates under eth->np_ind_lock (even index in SMMU0
+   words 0..1, odd index in words 2..3; high word -> r40, low word -> r41).
+2. Wire ERAM #116 refcounted deduplication (pppoe_slots[64]) in
+   zx279133-acl164.c, pack r[0] BIT(10) and r[1] pppoe_idx[5:0] << 26
+   (mcode_133.bin PC 753 / 2294-2307 / 2325-2330), and add k_pppoe_flag
+   (0x00080000U, r8.25 -> sub_key[18] BIT(3)) to SE parser config[4] across
+   all 4 sub-tables (0x004f0000U IPv4, 0x002f0000U IPv6) so plain IPoE and
+   PPPoE decap rules are mutually isolated in hardware.
+3. Add acl164_pppoe_offload (default true) in zx279133-offload.c, track
+   ingress PPP upper (ppp_idev) so downstream PPPoE always validates its
+   upstream peer in reply_flows and attaches ERAM #116 decap (failing closed
+   with refused tombstones if disabled or unsupported), and subtract 8B
+   PPPoE header overhead in zx279133_flow_ip_bytes() only for ACL #164
+   decap rules (STAT #49 runs at PC 752 before both decap and encap).
+
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-acl164.c b/drivers/net/ethernet/zte/zx279133-acl164.c
+index cd68d9e..6cc19c5 100644
+--- a/drivers/net/ethernet/zte/zx279133-acl164.c
++++ b/drivers/net/ethernet/zte/zx279133-acl164.c
+@@ -90,6 +90,7 @@ struct zx279133_acl164_rule {
+ 	u16 src_idx;
+ 	u16 nh_idx;
+ 	u16 v6mac_idx;
++	u16 pppoe_idx;
+ 	u16 stat_idx;
+ };
+ 
+@@ -147,6 +148,17 @@ struct zx279133_acl164_vlan_slot {
+ 	u32 refcount;
+ };
+ 
++struct zx279133_acl164_pppoe_key {
++	bool encap;
++	bool decap;
++	u16 sid;
++};
++
++struct zx279133_acl164_pppoe_slot {
++	struct zx279133_acl164_pppoe_key key;
++	u32 refcount;
++};
++
+ struct zx279133_acl164_state {
+ 	struct zx279133_eth *eth;
+ 	struct mutex lock;
+@@ -168,6 +180,7 @@ struct zx279133_acl164_state {
+ 	DECLARE_BITMAP(src_used, ZX279133_ACL164_SRC_DEPTH);
+ 	DECLARE_BITMAP(nh_used, ZX279133_ACL164_NH_DEPTH);
+ 	DECLARE_BITMAP(v6mac_used, ZX279133_ACL164_V6MAC_DEPTH);
++	DECLARE_BITMAP(pppoe_used, ZX279133_ACL164_PPPOE_DEPTH);
+ 	DECLARE_BITMAP(stat49_used, ZX279133_ACL164_STAT49_DEPTH);
+ 	DECLARE_BITMAP(age_used, ZX279133_ACL164_AGE_DEPTH);
+ 
+@@ -175,6 +188,7 @@ struct zx279133_acl164_state {
+ 	struct zx279133_acl164_src_slot src_slots[ZX279133_ACL164_SRC_DEPTH];
+ 	struct zx279133_acl164_nh_slot nh_slots[ZX279133_ACL164_NH_DEPTH];
+ 	struct zx279133_acl164_v6mac_slot v6mac_slots[ZX279133_ACL164_V6MAC_DEPTH];
++	struct zx279133_acl164_pppoe_slot pppoe_slots[ZX279133_ACL164_PPPOE_DEPTH];
+ 
+ #ifdef CONFIG_DEBUG_FS
+ 	struct dentry *debugfs;
+@@ -763,6 +777,8 @@ static void zx279133_acl164_subkey_build(const struct zx279133_acl164_rule_spec
+ 			       ZX279133_ACL164_SUBTBL_V6_VLAN_TBL_ID :
+ 			       ZX279133_ACL164_SUBTBL_V4_VLAN_TBL_ID;
+ 	}
++	if (spec->pppoe_decap)
++		sub_key[18] |= ZX279133_ACL164_KEY_PPPOE;
+ }
+ 
+ static void zx279133_acl164_entry_build(const struct zx279133_acl164_rule *rule,
+@@ -788,9 +804,11 @@ static void zx279133_acl164_entry_build(const struct zx279133_acl164_rule *rule,
+ 	       (spec->snat_ip ? BIT(15) : 0) |
+ 	       (spec->rewrite_smac ? BIT(14) : 0) |
+ 	       (spec->dnat_ip ? BIT(13) : 0) |
+-	       (spec->rewrite_dmac ? BIT(12) : 0);
++	       (spec->rewrite_dmac ? BIT(12) : 0) |
++	       (rule->pppoe_idx ? BIT(10) : 0);
+ 
+-	r[1] = (((u32)(spec->vlan_action & 0x0fU)) << 14) |
++	r[1] = (((u32)(rule->pppoe_idx & 0x3fU)) << 26) |
++	       (((u32)(spec->vlan_action & 0x0fU)) << 14) |
+ 	       (((u32)(rule->vlan_idx & 0x3ffU)) << 4);
+ 
+ 	r[2] = (((u32)(spec->snat_port ? ntohs(spec->new_sport) : 0)) << 16) |
+@@ -892,6 +910,15 @@ zx279133_acl164_vlan_key_equal(const struct zx279133_acl164_vlan_key *a,
+ 	       a->inner_en == b->inner_en;
+ }
+ 
++static bool
++zx279133_acl164_pppoe_key_equal(const struct zx279133_acl164_pppoe_key *a,
++				const struct zx279133_acl164_pppoe_key *b)
++{
++	return a->encap == b->encap &&
++	       a->decap == b->decap &&
++	       a->sid == b->sid;
++}
++
+ static int zx279133_acl164_src_get(struct zx279133_acl164_state *st,
+ 				   const struct zx279133_acl164_rule_spec *spec,
+ 				   u16 *out)
+@@ -1217,6 +1244,76 @@ static void zx279133_acl164_vlan_put(struct zx279133_acl164_state *st, u16 idx,
+ 	clear_bit(idx, st->vlan_used);
+ }
+ 
++static int zx279133_acl164_pppoe_get(struct zx279133_acl164_state *st,
++				     const struct zx279133_acl164_rule_spec *spec,
++				     u16 *out)
++{
++	struct zx279133_acl164_pppoe_key key = {
++		.encap = spec->pppoe_encap,
++		.decap = spec->pppoe_decap,
++		.sid = spec->pppoe_encap ? spec->pppoe_sid : 0,
++	};
++	unsigned long bit;
++	u32 r40 = 0;
++	u16 idx;
++	int ret;
++
++	bit = 1;
++	for_each_set_bit_from(bit, st->pppoe_used, ZX279133_ACL164_PPPOE_DEPTH) {
++		if (!st->pppoe_slots[bit].refcount)
++			continue;
++		if (!zx279133_acl164_pppoe_key_equal(&st->pppoe_slots[bit].key,
++						     &key))
++			continue;
++		if (st->pppoe_slots[bit].refcount == U32_MAX)
++			return -EOVERFLOW;
++		st->pppoe_slots[bit].refcount++;
++		*out = (u16)bit;
++		return 0;
++	}
++
++	ret = zx279133_acl164_idx_alloc(st->pppoe_used,
++					ZX279133_ACL164_PPPOE_DEPTH, &idx);
++	if (ret)
++		return ret;
++
++	if (key.encap)
++		r40 |= ZX279133_ACL164_PPPOE_R40_ENCAP_EN |
++		       ZX279133_ACL164_PPPOE_R40_ENCAP_PPPOE |
++		       (u32)key.sid;
++	if (key.decap)
++		r40 |= ZX279133_ACL164_PPPOE_R40_DECAP_EN |
++		       ZX279133_ACL164_PPPOE_R40_DECAP_PPPOE;
++
++	ret = zx279133_eram_write64(st->eth, ZX279133_ACL164_SDT_PPPOE,
++				    idx, r40, 0);
++	if (ret) {
++		clear_bit(idx, st->pppoe_used);
++		return ret;
++	}
++
++	st->pppoe_slots[idx].key = key;
++	st->pppoe_slots[idx].refcount = 1;
++	*out = idx;
++	return 0;
++}
++
++static void zx279133_acl164_pppoe_put(struct zx279133_acl164_state *st, u16 idx,
++				      bool clear_hw)
++{
++	if (!idx || WARN_ON_ONCE(idx >= ZX279133_ACL164_PPPOE_DEPTH))
++		return;
++	if (WARN_ON_ONCE(!st->pppoe_slots[idx].refcount))
++		return;
++	if (--st->pppoe_slots[idx].refcount)
++		return;
++	if (clear_hw)
++		zx279133_eram_write64(st->eth, ZX279133_ACL164_SDT_PPPOE,
++				      idx, 0, 0);
++	memset(&st->pppoe_slots[idx], 0, sizeof(st->pppoe_slots[idx]));
++	clear_bit(idx, st->pppoe_used);
++}
++
+ static int zx279133_acl164_write_vlan_stat(struct zx279133_eth *eth,
+ 					   const struct zx279133_acl164_rule *rule)
+ {
+@@ -1246,6 +1343,10 @@ static void zx279133_acl164_release_rule_res(struct zx279133_acl164_state *st,
+ 		zx279133_acl164_v6mac_put(st, rule->v6mac_idx, clear_hw_aux);
+ 		rule->v6mac_idx = 0;
+ 	}
++	if (rule->pppoe_idx) {
++		zx279133_acl164_pppoe_put(st, rule->pppoe_idx, clear_hw_aux);
++		rule->pppoe_idx = 0;
++	}
+ 	if (rule->stat_idx) {
+ 		if (clear_hw_aux)
+ 			zx279133_acl164_stat49_clear(st->eth, rule->stat_idx);
+@@ -1286,7 +1387,7 @@ static int zx279133_acl164_rule_add_locked(struct zx279133_acl164_state *st,
+ 	u8 hash_input[ZX279133_ACL164_HASH_INPUT_LEN] = {};
+ 	struct zx279133_acl164_rule *rule, *existing;
+ 	u32 table[16];
+-	bool need_src, need_nh, need_v6mac, need_vlan;
++	bool need_src, need_nh, need_v6mac, need_vlan, need_pppoe;
+ 	bool slot_allocated = false;
+ 	int ret;
+ 
+@@ -1299,6 +1400,9 @@ static int zx279133_acl164_rule_add_locked(struct zx279133_acl164_state *st,
+ 		return -EINVAL;
+ 	if (spec->vlan_tagged && (!spec->ingress_vid || spec->ingress_vid >= 4095))
+ 		return -EINVAL;
++	if ((spec->pppoe_encap && spec->pppoe_decap) ||
++	    (spec->pppoe_encap && !spec->pppoe_sid))
++		return -EINVAL;
+ 
+ 	rule = kzalloc(sizeof(*rule), GFP_KERNEL);
+ 	if (!rule)
+@@ -1326,8 +1430,9 @@ static int zx279133_acl164_rule_add_locked(struct zx279133_acl164_state *st,
+ 	need_nh = spec->ipv6 ? spec->dnat_ip : (spec->dnat_ip || spec->rewrite_dmac);
+ 	need_v6mac = spec->ipv6 && (spec->rewrite_smac || spec->rewrite_dmac);
+ 	need_vlan = spec->vlan_action >= ZX279133_ACL164_VLAN_PUSH1;
++	need_pppoe = spec->pppoe_encap || spec->pppoe_decap;
+ 
+-	/* Acquire/dedup ERAM #112/#113/#114 before publishing the #164 hash row. */
++	/* Acquire/dedup ERAM #111..#114/#116 before publishing the #164 hash row. */
+ 	if (need_src) {
+ 		ret = zx279133_acl164_src_get(st, spec, &rule->src_idx);
+ 		if (ret)
+@@ -1348,6 +1453,11 @@ static int zx279133_acl164_rule_add_locked(struct zx279133_acl164_state *st,
+ 		if (ret)
+ 			goto err_res;
+ 	}
++	if (need_pppoe) {
++		ret = zx279133_acl164_pppoe_get(st, spec, &rule->pppoe_idx);
++		if (ret)
++			goto err_res;
++	}
+ 	if (spec->use_stat) {
+ 		ret = zx279133_acl164_idx_alloc(st->stat49_used,
+ 						ZX279133_ACL164_STAT49_DEPTH,
+@@ -1695,30 +1805,33 @@ static int zx279133_acl164_program_parser(struct zx279133_eth *eth)
+ 	 *   config[2] = K[24..27] = k_l4_dport + k_l4_sport
+ 	 *   config[3] = K[28]     = k_ip_protocol, K[30..31][11:0] = outer_vid (0x0fff0000)
+ 	 *   config[4] = K[34] bit 6 (0x00400000) IPv4, bit 5 (0x00200000) IPv6,
++	 *               bit 3 (0x00080000) k_pppoe_flag (r8.25),
+ 	 *               bits 2:0 (0x00070000) vlan_tag_cnt (0=untagged, 2=1-tag)
+ 	 *
+ 	 * Untagged sub-tables (0/1) mask vlan_tag_cnt=0 without masking outer_vid
+ 	 * so untagged flows never depend on h3+52 contents; 1-tag sub-tables (2/3)
+-	 * mask both vlan_tag_cnt=2 and 12-bit outer_vid.
++	 * mask both vlan_tag_cnt=2 and 12-bit outer_vid. All 4 sub-tables mask
++	 * k_pppoe_flag so plain IPoE rules never match PPPoE frames and PPPoE
++	 * decap rules never strip plain IPoE frames.
+ 	 */
+ 	static const u32 cfg_v4[13] = {
+ 		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x000000ffU,
+-		0x00470000U, 0, 0, 0, 0, 0, 0, 0,
++		0x004f0000U, 0, 0, 0, 0, 0, 0, 0,
+ 		ZX279133_ACL164_SUBTBL_V4_CFG12,
+ 	};
+ 	static const u32 cfg_v6[13] = {
+ 		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x000000ffU,
+-		0x00270000U, 0, 0, 0, 0, 0, 0, 0,
++		0x002f0000U, 0, 0, 0, 0, 0, 0, 0,
+ 		ZX279133_ACL164_SUBTBL_V6_CFG12,
+ 	};
+ 	static const u32 cfg_v4_vlan[13] = {
+ 		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x0fff00ffU,
+-		0x00470000U, 0, 0, 0, 0, 0, 0, 0,
++		0x004f0000U, 0, 0, 0, 0, 0, 0, 0,
+ 		ZX279133_ACL164_SUBTBL_V4_VLAN_CFG12,
+ 	};
+ 	static const u32 cfg_v6_vlan[13] = {
+ 		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x0fff00ffU,
+-		0x00270000U, 0, 0, 0, 0, 0, 0, 0,
++		0x002f0000U, 0, 0, 0, 0, 0, 0, 0,
+ 		ZX279133_ACL164_SUBTBL_V6_VLAN_CFG12,
+ 	};
+ 	u32 idx_v4 = ZX279133_ACL164_SUBTBL_V4_IDX;
+@@ -1790,12 +1903,14 @@ static void zx279133_acl164_clear_shadows_locked(struct zx279133_acl164_state *s
+ 	bitmap_zero(st->src_used, ZX279133_ACL164_SRC_DEPTH);
+ 	bitmap_zero(st->nh_used, ZX279133_ACL164_NH_DEPTH);
+ 	bitmap_zero(st->v6mac_used, ZX279133_ACL164_V6MAC_DEPTH);
++	bitmap_zero(st->pppoe_used, ZX279133_ACL164_PPPOE_DEPTH);
+ 	bitmap_zero(st->stat49_used, ZX279133_ACL164_STAT49_DEPTH);
+ 	bitmap_zero(st->age_used, ZX279133_ACL164_AGE_DEPTH);
+ 	memset(st->vlan_slots, 0, sizeof(st->vlan_slots));
+ 	memset(st->src_slots, 0, sizeof(st->src_slots));
+ 	memset(st->nh_slots, 0, sizeof(st->nh_slots));
+ 	memset(st->v6mac_slots, 0, sizeof(st->v6mac_slots));
++	memset(st->pppoe_slots, 0, sizeof(st->pppoe_slots));
+ 	st->acl164_zcam_count = 0;
+ 	st->acl164_ddr_count = 0;
+ 	st->mac50_moves = 0;
+@@ -1842,13 +1957,14 @@ int zx279133_acl164_init(struct zx279133_eth *eth)
+ 	}
+ 
+ 	dev_info(eth->dev,
+-		 "ACL164: ONU #164 multi-hash ready (v4=0x%08x v6=0x%08x, eram #111=%u #112=%u #113=%u #114=%u)\n",
++		 "ACL164: ONU #164 multi-hash ready (v4=0x%08x v6=0x%08x, eram #111=%u #112=%u #113=%u #114=%u #116=%u)\n",
+ 		 ZX279133_ACL164_SUBTBL_V4_CFG12,
+ 		 ZX279133_ACL164_SUBTBL_V6_CFG12,
+ 		 zx279133_eram_base_of(ZX279133_ACL164_SDT_VLAN),
+ 		 zx279133_eram_base_of(ZX279133_ACL164_SDT_SRC),
+ 		 zx279133_eram_base_of(ZX279133_ACL164_SDT_NH),
+-		 zx279133_eram_base_of(ZX279133_ACL164_SDT_V6MAC));
++		 zx279133_eram_base_of(ZX279133_ACL164_SDT_V6MAC),
++		 zx279133_eram_base_of(ZX279133_ACL164_SDT_PPPOE));
+ 	return 0;
+ }
+ 
+@@ -1949,7 +2065,7 @@ static int zx279133_acl164_show(struct seq_file *s, void *unused)
+ 	seq_printf(s, "onu_active: %d initialized: %d ppu_crc32: 0x%08x\n",
+ 		   zx279133_acl164_eth_active(eth), st->initialized,
+ 		   READ_ONCE(eth->ppu_firmware_crc32));
+-	seq_printf(s, "parser: 0x8800=0x%08x(v4,m4=0x00470000) 0x8801=0x%08x(v6,m4=0x00270000) 0x8802=0x%08x(v4v,m3=0x0fff00ff) 0x8803=0x%08x(v6v,m3=0x0fff00ff)\n",
++	seq_printf(s, "parser: 0x8800=0x%08x(v4,m4=0x004f0000) 0x8801=0x%08x(v6,m4=0x002f0000) 0x8802=0x%08x(v4v,m3=0x0fff00ff) 0x8803=0x%08x(v6v,m3=0x0fff00ff)\n",
+ 		   ZX279133_ACL164_SUBTBL_V4_CFG12,
+ 		   ZX279133_ACL164_SUBTBL_V6_CFG12,
+ 		   ZX279133_ACL164_SUBTBL_V4_VLAN_CFG12,
+@@ -1959,20 +2075,22 @@ static int zx279133_acl164_show(struct seq_file *s, void *unused)
+ 		   ZX279133_ACL164_SUBTBL_V6_IDX,
+ 		   ZX279133_ACL164_SUBTBL_V4_VLAN_IDX,
+ 		   ZX279133_ACL164_SUBTBL_V6_VLAN_IDX);
+-	seq_printf(s, "eram_base: #111=%u #112=%u #113=%u #114=%u stat: #48=0x%x #49=0x%x\n",
++	seq_printf(s, "eram_base: #111=%u #112=%u #113=%u #114=%u #116=%u stat: #48=0x%x #49=0x%x\n",
+ 		   zx279133_eram_base_of(ZX279133_ACL164_SDT_VLAN),
+ 		   zx279133_eram_base_of(ZX279133_ACL164_SDT_SRC),
+ 		   zx279133_eram_base_of(ZX279133_ACL164_SDT_NH),
+ 		   zx279133_eram_base_of(ZX279133_ACL164_SDT_V6MAC),
++		   zx279133_eram_base_of(ZX279133_ACL164_SDT_PPPOE),
+ 		   ZX279133_ACL164_STAT48_BASE,
+ 		   ZX279133_ACL164_STAT49_BASE);
+-	seq_printf(s, "usage: zcam=%u acl164_zcam=%u acl164_ddr=%u eram=#111:%u #112:%u #113:%u #114:%u mac50_moves=%u\n",
++	seq_printf(s, "usage: zcam=%u acl164_zcam=%u acl164_ddr=%u eram=#111:%u #112:%u #113:%u #114:%u #116:%u mac50_moves=%u\n",
+ 		   bitmap_weight(st->zcam_used, ZX279133_ACL164_ZCAM_SLOTS),
+ 		   st->acl164_zcam_count, st->acl164_ddr_count,
+ 		   bitmap_weight(st->vlan_used, ZX279133_ACL164_VLAN_DEPTH),
+ 		   bitmap_weight(st->src_used, ZX279133_ACL164_SRC_DEPTH),
+ 		   bitmap_weight(st->nh_used, ZX279133_ACL164_NH_DEPTH),
+ 		   bitmap_weight(st->v6mac_used, ZX279133_ACL164_V6MAC_DEPTH),
++		   bitmap_weight(st->pppoe_used, ZX279133_ACL164_PPPOE_DEPTH),
+ 		   st->mac50_moves);
+ 
+ 	seq_puts(s, "\n[mac50]\n");
+@@ -2004,15 +2122,19 @@ static int zx279133_acl164_show(struct seq_file *s, void *unused)
+ 		}
+ 		if (rule->spec.vlan_tagged)
+ 			seq_printf(s, " ivid=%u", rule->spec.ingress_vid);
++		if (rule->spec.pppoe_encap)
++			seq_printf(s, " pppoe=encap:%u", rule->spec.pppoe_sid);
++		else if (rule->spec.pppoe_decap)
++			seq_puts(s, " pppoe=decap");
+ 		if (rule->in_ddr)
+ 			seq_printf(s, " ddr=%u", rule->ddr_bucket);
+ 		else
+ 			seq_printf(s, " zcam=%u/%u/%u", rule->zblock,
+ 				   rule->zcell, rule->zaddr);
+-		seq_printf(s, " #112=%u #113=%u #114=%u #111=%u #49=%u age=%u pkts=%llu bytes=%llu\n",
++		seq_printf(s, " #112=%u #113=%u #114=%u #111=%u #116=%u #49=%u age=%u pkts=%llu bytes=%llu\n",
+ 			   rule->src_idx, rule->nh_idx, rule->v6mac_idx,
+-			   rule->vlan_idx, rule->stat_idx, rule->age_idx,
+-			   pkts, bytes);
++			   rule->vlan_idx, rule->pppoe_idx, rule->stat_idx,
++			   rule->age_idx, pkts, bytes);
+ 	}
+ 
+ 	if (st->last_msg[0])
+diff --git a/drivers/net/ethernet/zte/zx279133-acl164.h b/drivers/net/ethernet/zte/zx279133-acl164.h
+index a4b3904..7dc0da2 100644
+--- a/drivers/net/ethernet/zte/zx279133-acl164.h
++++ b/drivers/net/ethernet/zte/zx279133-acl164.h
+@@ -21,6 +21,7 @@ struct zte_nppt;
+ #define ZX279133_ACL164_SDT_SRC			0x70
+ #define ZX279133_ACL164_SDT_NH			0x71
+ #define ZX279133_ACL164_SDT_V6MAC		0x72
++#define ZX279133_ACL164_SDT_PPPOE		0x74
+ #define ZX279133_ACL164_SDT_HGU			0xa4
+ 
+ /* Verified STAT RAM bases (128-bit blocks) and depths */
+@@ -34,6 +35,7 @@ struct zte_nppt;
+ #define ZX279133_ACL164_SRC_DEPTH		512U
+ #define ZX279133_ACL164_NH_DEPTH		512U
+ #define ZX279133_ACL164_V6MAC_DEPTH		512U
++#define ZX279133_ACL164_PPPOE_DEPTH		64U
+ 
+ /* SE parser commands & metadata for #164 (multi-hash slot 0, 16-slot block 0..15) */
+ #define ZX279133_ACL164_SUBTBL_V4_CFG_CMD	0x8800U
+@@ -76,6 +78,13 @@ struct zte_nppt;
+ /* mcode_133.bin r15[26:24]: 0=untagged, 2=single 802.1Q tag, 3=QinQ */
+ #define ZX279133_ACL164_VLAN_TAG_CNT_NONE	0U
+ #define ZX279133_ACL164_VLAN_TAG_CNT_SINGLE	2U
++/* mcode_133.bin PC 725/977: r8.25 -> HGU_KEY byte 13 bit 3 -> sub_key[18] BIT(3) */
++#define ZX279133_ACL164_KEY_PPPOE		BIT(3)
++/* mcode_133.bin PC 753/2294-2306/2325-2330: ERAM #116 (SDT 0x74, 64x64b) r40 */
++#define ZX279133_ACL164_PPPOE_R40_ENCAP_EN	BIT(31)
++#define ZX279133_ACL164_PPPOE_R40_ENCAP_PPPOE	BIT(30)
++#define ZX279133_ACL164_PPPOE_R40_DECAP_EN	BIT(23)
++#define ZX279133_ACL164_PPPOE_R40_DECAP_PPPOE	BIT(22)
+ 
+ struct zx279133_acl164_rule_spec {
+ 	bool ipv6;
+@@ -120,6 +129,9 @@ struct zx279133_acl164_rule_spec {
+ 
+ 	bool dscp_en;
+ 	u8 dscp;
++	bool pppoe_encap;
++	bool pppoe_decap;
++	u16 pppoe_sid;
+ 	bool use_stat;
+ };
+ 
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index cb8c3da..da8cda1 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -695,6 +695,47 @@ static int zx279133_eram_window_patch(struct zx279133_eth *eth, u32 sdt_id,
+ 	return ret;
+ }
+ 
++/*
++ * Write one 64-bit ERAM entry (width=2, two entries per 128-bit SMMU0 block).
++ * Even index lives in words 0..1 and odd index in words 2..3; within each
++ * 64-bit pair the hardware loads the high word (word_idx + 1) into r40/r32
++ * and the low word (word_idx) into r41/r33, matching READ64 and 128-bit ERAM.
++ */
++int zx279133_eram_write64(struct zx279133_eth *eth, u32 sdt_id,
++			  u32 index, u32 hi, u32 lo)
++{
++	u32 base = zx279133_eram_base_of(sdt_id);
++	u32 bit_len = zx279133_eram_bit_len_of(sdt_id);
++	u32 bit_off, addr, word_idx;
++	u32 window[ZX279133_SMMU0_WORDS];
++	int ret;
++
++	if (!eth || !base || bit_len != 64)
++		return -EINVAL;
++	if (index >= zx279133_eram[sdt_id].num)
++		return -EINVAL;
++
++	bit_off = bit_len * index;
++	addr = (base << 7) + (bit_off & ~0x7fu);
++	word_idx = (bit_off >> 5) & (ZX279133_SMMU0_WORDS - 1);
++	if (word_idx + 1 >= ZX279133_SMMU0_WORDS)
++		return -EINVAL;
++
++	mutex_lock(&eth->np_ind_lock);
++	ret = __zx279133_smmu0_read(eth, addr, window, ZX279133_SMMU0_WORDS,
++				    ZX279133_SMMU0_CMD_READ);
++	if (!ret) {
++		window[word_idx] = lo;
++		window[word_idx + 1] = hi;
++		ret = __zx279133_smmu0_write(eth, addr, window,
++					     ZX279133_SMMU0_WORDS,
++					     ZX279133_SMMU0_CMD_WRITE);
++	}
++	mutex_unlock(&eth->np_ind_lock);
++
++	return ret;
++}
++
+ /*
+  * SPA port-attribute updates recovered from np.ko, entry 71 (memory
+  * address 19), byte 2: mf_port_iswanport_set(0, 1) sets bit 1 on mem_id
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index eb37515..972dcb5 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -45,6 +45,10 @@ MODULE_PARM_DESC(vlan_offload, "Admit single-tag LAN/WAN IPv4 rules when the NPU
+ module_param_named(experimental_vlan, vlan_offload, bool, 0644);
+ MODULE_PARM_DESC(experimental_vlan, "Compatibility alias for vlan_offload");
+ 
++static bool acl164_pppoe_offload = true;
++module_param(acl164_pppoe_offload, bool, 0644);
++MODULE_PARM_DESC(acl164_pppoe_offload, "Offload PPPoE IPv4/IPv6 sessions on ONU ACL #164 via ERAM #116");
++
+ static bool zx279133_vlan_enabled(struct zte_nppt *np)
+ {
+ 	struct zte_nppt_info info;
+@@ -199,6 +203,7 @@ struct zx279133_flow_entry {
+ 	bool in_ddr;
+ 	bool acl164;
+ 	bool acl164_mac50;
++	bool acl164_pppoe_decap;
+ 	u32 acl164_rule_id;
+ 	u8 acl164_dmac[ETH_ALEN];
+ };
+@@ -884,7 +889,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		    enum zx279133_flow_port *ingress,
+ 		    enum zx279133_flow_port *egress, u16 *igemport_out,
+ 		    u16 *gemport, u8 *ip_proto, u16 *pppoe_sid, bool *ipv6,
+-		    bool *ppp_dev, bool *ingress_bridge_port,
++		    bool *ppp_dev, bool *ppp_idev, bool *ingress_bridge_port,
+ 		    bool *egress_bridge_port)
+ {
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+@@ -913,6 +918,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		BIT_ULL(FLOW_DISSECTOR_KEY_VLAN);
+ 
+ 	*ppp_dev = false;
++	*ppp_idev = false;
+ 	*ingress_bridge_port = false;
+ 	*egress_bridge_port = false;
+ 	*igemport_out = 0;
+@@ -985,8 +991,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		*ingress = zte_nppt_dev_port(offload->np, idev,
+ 						  &igemport);
+ 		if (zx279133_dev_has_ppp_rcu(idev, data->vlan.tagged ?
+-						   data->vlan.vid : 0))
++						   data->vlan.vid : 0)) {
+ 			*ppp_dev = true;
++			*ppp_idev = true;
++		}
+ 		*ingress_bridge_port = idev && netif_is_bridge_port(idev);
+ 		rcu_read_unlock();
+ 	} else {
+@@ -994,8 +1002,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		*ingress = zte_nppt_dev_port(offload->np, idev,
+ 						  &igemport);
+ 		if (zx279133_dev_has_ppp_rcu(idev, data->vlan.tagged ?
+-						   data->vlan.vid : 0))
++						   data->vlan.vid : 0)) {
+ 			*ppp_dev = true;
++			*ppp_idev = true;
++		}
+ 		*ingress_bridge_port = idev && netif_is_bridge_port(idev);
+ 		rcu_read_unlock();
+ 	}
+@@ -1329,7 +1339,12 @@ static u64 zx279133_flow_ip_bytes(const struct zx279133_flow_entry *entry,
+ {
+ 	u64 frame = ETH_HLEN + ETH_FCS_LEN;
+ 
+-	if (entry->pppoe)
++	/*
++	 * ONU ACL #164 STAT #49 runs at PC 752 -> 2286 before both PPPoE decap
++	 * (PC 753) and PPPoE encap (PC 841), so only decap rules include the
++	 * 8-byte PPPoE session header in raw wire bytes.
++	 */
++	if (entry->pppoe && (!entry->acl164 || entry->acl164_pppoe_decap))
+ 		frame += PPPOE_SES_HLEN;
+ 	if (entry->wan_vlan)
+ 		frame += VLAN_HLEN;
+@@ -1542,32 +1557,48 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 					enum zx279133_flow_port egress,
+ 					u16 igemport, u16 gemport, u8 ip_proto,
+ 					u16 pppoe_sid, bool ipv6, bool ppp_dev,
+-					bool ingress_bridge_port,
++					bool ppp_idev, bool ingress_bridge_port,
+ 					bool egress_bridge_port)
+ {
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+ 	struct zx279133_acl164_rule_spec spec = {};
+ 	struct zx279133_flow_entry *entry, *existing, *peer;
+-	bool is_pppoe;
++	bool pppoe_on = READ_ONCE(acl164_pppoe_offload);
++	bool unsupported_encap, refuse_pppoe, install_first;
+ 	u32 rule_id = 0;
+ 	u8 out_port = 0;
+ 	int ret;
+ 
+-	is_pppoe = pppoe_sid || ppp_dev ||
+-		   flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PPPOE) ||
+-		   flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_CONTROL);
++	unsupported_encap =
++		flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PPPOE) ||
++		flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_CONTROL);
++	refuse_pppoe = unsupported_encap ||
++		       (!pppoe_on && (pppoe_sid || ppp_dev));
+ 
+-	if (!is_pppoe) {
++	if (!refuse_pppoe) {
+ 		if (data->police_set) {
+-			NL_SET_ERR_MSG_MOD(f->common.extack,
+-					   "ONU ACL164 backend does not offload policers yet");
+-			return -EOPNOTSUPP;
+-		}
+-		ret = zx279133_acl164_out_port(egress, gemport, &out_port);
+-		if (ret) {
+-			NL_SET_ERR_MSG_MOD(f->common.extack,
+-					   "ONU ACL164 unsupported egress port mapping");
+-			return ret;
++			if (pppoe_sid) {
++				refuse_pppoe = true;
++			} else {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "ONU ACL164 backend does not offload policers yet");
++				return -EOPNOTSUPP;
++			}
++		} else if (pppoe_sid && data->vlan_push &&
++			   !(data->vlan_tci & VLAN_VID_MASK)) {
++			refuse_pppoe = true;
++		} else {
++			ret = zx279133_acl164_out_port(egress, gemport,
++						       &out_port);
++			if (ret) {
++				if (pppoe_sid) {
++					refuse_pppoe = true;
++				} else {
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++							   "ONU ACL164 unsupported egress port mapping");
++					return ret;
++				}
++			}
+ 		}
+ 	}
+ 
+@@ -1592,7 +1623,7 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 	write_pnet(&entry->net, dev_net(block->ndev));
+ 	entry->fblock = block->fblock;
+ 	entry->flowtable = block->flowtable;
+-	if (!is_pppoe && entry->snat && block->flowtable &&
++	if (!refuse_pppoe && entry->snat && block->flowtable &&
+ 	    !zx279133_ipv4_local_active(dev_net(block->ndev),
+ 					xlate->src_addr)) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack,
+@@ -1639,6 +1670,7 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 		}
+ 		if (existing->acl164 && !existing->retired && !existing->stale &&
+ 		    existing->fblock == block->fblock &&
++		    existing->refused == refuse_pppoe &&
+ 		    zx279133_flow_spec_equal(&existing->spec, &entry->spec)) {
+ 			ret = existing->refused ? -EOPNOTSUPP : 0;
+ 			if (existing->refused) {
+@@ -1647,7 +1679,7 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 					list_move_tail(&existing->refused_node,
+ 						       &offload->refused_list);
+ 				NL_SET_ERR_MSG_MOD(f->common.extack,
+-						   "ONU ACL164 backend does not offload PPPoE");
++						   "ONU ACL164 backend refused PPPoE rule");
+ 			}
+ 			mutex_unlock(&offload->lock);
+ 			kfree(entry);
+@@ -1665,14 +1697,14 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 	}
+ 
+ 	/*
+-	 * Refuse PPPoE in both directions. For upstream/LAN-routed PPPoE, keep
+-	 * a bounded refused tombstone indexed by reply_key so the downstream
+-	 * half is refused too instead of slipping into ACL #164 without PPPoE
+-	 * decapsulation.
++	 * When PPPoE offload is disabled (or an upstream PPPoE rule carries an
++	 * unsupported action such as a policer or VID 0 push), keep a bounded
++	 * refused tombstone indexed by reply_key so the downstream half is
++	 * refused too instead of slipping into ACL #164 without PPPoE decap.
+ 	 */
+-	if (is_pppoe) {
++	if (refuse_pppoe) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack,
+-				   "ONU ACL164 backend does not offload PPPoE");
++				   "ONU ACL164 backend refused PPPoE rule");
+ 		if (entry->upstream || entry->lan_routed) {
+ 			if (!zx279133_refused_tombstone_insert_locked(offload,
+ 								      entry,
+@@ -1685,35 +1717,55 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 	}
+ 
+ 	/*
+-	 * Allow a bridge-ingress LAN-routed half or, when both panel ports are
+-	 * detached from any bridge, the lower-port direction (igemport < gemport,
+-	 * or key <= reply_key on same-port detached hairpin/VLAN) to install first
+-	 * and seed reply_flows. This breaks the mutual -EAGAIN deadlock on
+-	 * dual-detached L3 LAN2LAN while keeping C-01b peer PPPoE validation
+-	 * intact on the reverse direction and all WAN/WAN2->LAN flows.
++	 * Upstream PPPoE (explicit FLOW_ACTION_PPPOE_PUSH) always installs
++	 * first and seeds reply_flows with entry->pppoe = true. A flow whose
++	 * ingress device has an active ARPHRD_PPP upper (ppp_idev) must never
++	 * install first without validating its upstream peer in reply_flows so
++	 * downstream PPPoE always receives ERAM #116 decapsulation (or fails
++	 * closed if the upstream peer is missing, refused, or disabled).
+ 	 */
+-	if (entry->lan_routed &&
+-	    (ingress_bridge_port ||
+-	     (!egress_bridge_port &&
+-	      (igemport < gemport ||
+-	       (igemport == gemport &&
+-		memcmp(entry->key, entry->reply_key,
+-		       sizeof(entry->key)) <= 0))))) {
++	install_first = !ppp_idev &&
++			(entry->upstream ||
++			 (entry->lan_routed &&
++			  (ingress_bridge_port ||
++			   (!egress_bridge_port &&
++			    (igemport < gemport ||
++			     (igemport == gemport &&
++			      memcmp(entry->key, entry->reply_key,
++				     sizeof(entry->key)) <= 0))))));
++
++	if (pppoe_sid) {
++		spec.pppoe_encap = true;
++		spec.pppoe_sid = pppoe_sid;
++		entry->pppoe = true;
++	} else if (install_first) {
+ 		peer = rhashtable_lookup_fast(&offload->reply_flows, entry->key,
+ 					      zx279133_flow_reply_ht_params);
+-		if (peer && (peer->pppoe || peer->refused)) {
++		if (peer && peer->refused) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+-					   "ONU ACL164 peer PPPoE flow is unsupported");
++					   "ONU ACL164 peer PPPoE flow is refused");
+ 			mutex_unlock(&offload->lock);
+ 			kfree(entry);
+ 			return -EOPNOTSUPP;
+ 		}
+-	} else if (!entry->upstream) {
++		if (peer && peer->pppoe) {
++			if (!pppoe_on) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "ONU ACL164 peer PPPoE flow is disabled");
++				mutex_unlock(&offload->lock);
++				kfree(entry);
++				return -EOPNOTSUPP;
++			}
++			spec.pppoe_decap = true;
++			entry->pppoe = true;
++			entry->acl164_pppoe_decap = true;
++		}
++	} else {
+ 		/*
+-		 * A downstream WAN->LAN (or WAN2->LAN from a non-bridge panel
+-		 * port) rule does not carry FLOW_ACTION_PPPOE_PUSH and may not
+-		 * match FLOW_DISSECTOR_KEY_PPPOE. Require the upstream peer in
+-		 * reply_flows to confirm this connection is not PPPoE.
++		 * Downstream WAN->LAN, WAN2->LAN, or any ingress with an active
++		 * ARPHRD_PPP upper does not carry FLOW_ACTION_PPPOE_POP.
++		 * Require the upstream peer in reply_flows and attach ERAM #116
++		 * decapsulation whenever peer->pppoe is set.
+ 		 */
+ 		peer = rhashtable_lookup_fast(&offload->reply_flows, entry->key,
+ 					      zx279133_flow_reply_ht_params);
+@@ -1726,11 +1778,16 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 			return ret;
+ 		}
+ 		if (peer->pppoe) {
+-			NL_SET_ERR_MSG_MOD(f->common.extack,
+-					   "ONU ACL164 downstream PPPoE flow is unsupported");
+-			mutex_unlock(&offload->lock);
+-			kfree(entry);
+-			return -EOPNOTSUPP;
++			if (!pppoe_on) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "ONU ACL164 downstream PPPoE flow is disabled");
++				mutex_unlock(&offload->lock);
++				kfree(entry);
++				return -EOPNOTSUPP;
++			}
++			spec.pppoe_decap = true;
++			entry->pppoe = true;
++			entry->acl164_pppoe_decap = true;
+ 		}
+ 	}
+ 
+@@ -1835,7 +1892,7 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 		return ret;
+ 	}
+ 
+-	if (entry->upstream || entry->lan_routed) {
++	if ((entry->upstream || entry->lan_routed) && !spec.pppoe_decap) {
+ 		struct zx279133_flow_entry *stale;
+ 
+ 		stale = rhashtable_lookup_fast(&offload->reply_flows,
+@@ -1868,7 +1925,7 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	u8 fast[ZX279133_FAST_DATA_SIZE];
+ 	u32 ikey[ZX279133_FAST_IKEY_SIZE / sizeof(u32)];
+ 	u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
+-	bool ipv6, pppoe, full, snat, ppp_dev, ingress_bridge_port;
++	bool ipv6, pppoe, full, snat, ppp_dev, ppp_idev, ingress_bridge_port;
+ 	bool egress_bridge_port;
+ 	unsigned int table_words;
+ 	u16 igemport, gemport, pppoe_sid = 0;
+@@ -1884,7 +1941,8 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	ret = zx279133_flow_parse(offload, bind_dev, f, &data, &xlate,
+ 				  &ingress, &egress, &igemport, &gemport,
+ 				  &ip_proto, &pppoe_sid, &ipv6, &ppp_dev,
+-				  &ingress_bridge_port, &egress_bridge_port);
++				  &ppp_idev, &ingress_bridge_port,
++				  &egress_bridge_port);
+ 	if (ret) {
+ 		int remove_ret = 0;
+ 
+@@ -1908,6 +1966,7 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 						    &xlate, ingress, egress,
+ 						    igemport, gemport, ip_proto,
+ 						    pppoe_sid, ipv6, ppp_dev,
++						    ppp_idev,
+ 						    ingress_bridge_port,
+ 						    egress_bridge_port);
+ 
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index f06d657..50de98d 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1044,6 +1044,8 @@ void zx279133_tm_restore(struct zx279133_eth *eth);
+ int zx279133_np_prepare(struct zx279133_eth *eth);
+ void zx279133_np_restore(struct zx279133_eth *eth);
+ u32 zx279133_eram_base_of(u32 sdt_id);
++int zx279133_eram_write64(struct zx279133_eth *eth, u32 sdt_id,
++			  u32 index, u32 hi, u32 lo);
+ void zx279133_route_set(struct zx279133_eth *eth, bool enabled);
+ int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
+ int zx279133_wan_port_bringup(struct zx279133_eth *eth);

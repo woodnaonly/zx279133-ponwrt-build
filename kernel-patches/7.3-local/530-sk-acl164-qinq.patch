@@ -1,0 +1,915 @@
+From: SK-D840N NPU Offload Team <npu-dev@sk-d840n.local>
+Subject: [PATCH] net: zx279133: add ONU ACL #164 QinQ (double-tag VLAN) hardware offload
+
+Extend ONU ACL #164 (mcode_133.bin) multi-hash SE parser slot 0 from 4 to
+6 consecutive sub-tables (0x8804/0x8805, 0x8604/0x8605) matching
+vlan_tag_cnt=3 (double-tag QinQ), outer VID (K[30..31][11:0]), and inner
+VID (K[32..33][11:0], config[4]=0x004f0fff/0x002f0fff) with k_pppoe_flag
+isolation preserved across all 6 sub-tables.
+
+Wire FLOW_DISSECTOR_KEY_CVLAN, 802.1Q/802.1ad TPIDs, 2-tag stack editing,
+and all 11 verified microcode ERAM #111 VLAN actions (0..10: NONE, POP1,
+POP2, POP_INNER, PUSH1, PUSH2, PUSH1_MOD_INNER, MOD_OUTER, MOD_INNER,
+MOD_BOTH, POP1_MOD_INNER). Reject PPPoE encap paired with PUSH2,
+PUSH1_MOD_INNER, or POP1_MOD_INNER (where mcode_133.bin PC 2440/2469/2545
+does not adjust L3/L4 PPPoE offsets by the exact tag delta), reject
+dual-PPPoE ingress+egress, encode both outer+inner VIDs in reply_key, and
+account for exact ingress VLAN tag count in STAT #49 IP byte deduction.
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-acl164.c b/drivers/net/ethernet/zte/zx279133-acl164.c
+index 6cc19c5..890e4af 100644
+--- a/drivers/net/ethernet/zte/zx279133-acl164.c
++++ b/drivers/net/ethernet/zte/zx279133-acl164.c
+@@ -770,7 +770,15 @@ static void zx279133_acl164_subkey_build(const struct zx279133_acl164_rule_spec
+ 	put_unaligned_le16(ntohs(spec->dport), &sub_key[8]);
+ 	put_unaligned_le16(ntohs(spec->sport), &sub_key[10]);
+ 	sub_key[12] = spec->ip_proto;
+-	if (spec->vlan_tagged) {
++	if (spec->vlan_qinq) {
++		put_unaligned_le16(spec->ingress_vid & 0x0fffU, &sub_key[14]);
++		put_unaligned_le16(spec->ingress_inner_vid & 0x0fffU,
++				   &sub_key[16]);
++		sub_key[18] |= ZX279133_ACL164_VLAN_TAG_CNT_QINQ;
++		*hash_tbl_id = spec->ipv6 ?
++			       ZX279133_ACL164_SUBTBL_V6_QINQ_TBL_ID :
++			       ZX279133_ACL164_SUBTBL_V4_QINQ_TBL_ID;
++	} else if (spec->vlan_tagged) {
+ 		put_unaligned_le16(spec->ingress_vid & 0x0fffU, &sub_key[14]);
+ 		sub_key[18] |= ZX279133_ACL164_VLAN_TAG_CNT_SINGLE;
+ 		*hash_tbl_id = spec->ipv6 ?
+@@ -1398,11 +1406,29 @@ static int zx279133_acl164_rule_add_locked(struct zx279133_acl164_state *st,
+ 	if (spec->ipv6 && spec->rewrite_dmac &&
+ 	    !spec->rewrite_smac && !spec->snat_ip)
+ 		return -EINVAL;
+-	if (spec->vlan_tagged && (!spec->ingress_vid || spec->ingress_vid >= 4095))
++	if (spec->vlan_qinq) {
++		if (!spec->ingress_vid || spec->ingress_vid >= 4095 ||
++		    !spec->ingress_inner_vid || spec->ingress_inner_vid >= 4095)
++			return -EINVAL;
++	} else if (spec->vlan_tagged &&
++		   (!spec->ingress_vid || spec->ingress_vid >= 4095)) {
+ 		return -EINVAL;
++	}
++	if (spec->vlan_action > ZX279133_ACL164_VLAN_POP1_MOD_INNER)
++		return -EOPNOTSUPP;
+ 	if ((spec->pppoe_encap && spec->pppoe_decap) ||
+ 	    (spec->pppoe_encap && !spec->pppoe_sid))
+ 		return -EINVAL;
++	/*
++	 * mcode_133.bin PC 2440-2442 (PUSH2) adds +4 instead of +8 to PPPoE
++	 * L3/L4 offsets, and PC 2469 (PUSH1_MOD_INNER) / PC 2545
++	 * (POP1_MOD_INNER) skip the PPPoE offset update entirely.
++	 */
++	if (spec->pppoe_encap &&
++	    (spec->vlan_action == ZX279133_ACL164_VLAN_PUSH2 ||
++	     spec->vlan_action == ZX279133_ACL164_VLAN_PUSH1_MOD_INNER ||
++	     spec->vlan_action == ZX279133_ACL164_VLAN_POP1_MOD_INNER))
++		return -EOPNOTSUPP;
+ 
+ 	rule = kzalloc(sizeof(*rule), GFP_KERNEL);
+ 	if (!rule)
+@@ -1804,15 +1830,16 @@ static int zx279133_acl164_program_parser(struct zx279133_eth *eth)
+ 	 *   config[1] = K[20..23] = k_dip (v4) / k_dip32 (v6)
+ 	 *   config[2] = K[24..27] = k_l4_dport + k_l4_sport
+ 	 *   config[3] = K[28]     = k_ip_protocol, K[30..31][11:0] = outer_vid (0x0fff0000)
+-	 *   config[4] = K[34] bit 6 (0x00400000) IPv4, bit 5 (0x00200000) IPv6,
++	 *   config[4] = K[32..33][11:0] = inner_vid (0x00000fff, QinQ only),
++	 *               K[34] bit 6 (0x00400000) IPv4, bit 5 (0x00200000) IPv6,
+ 	 *               bit 3 (0x00080000) k_pppoe_flag (r8.25),
+-	 *               bits 2:0 (0x00070000) vlan_tag_cnt (0=untagged, 2=1-tag)
++	 *               bits 2:0 (0x00070000) vlan_tag_cnt (0=untagged, 2=1-tag, 3=QinQ)
+ 	 *
+-	 * Untagged sub-tables (0/1) mask vlan_tag_cnt=0 without masking outer_vid
+-	 * so untagged flows never depend on h3+52 contents; 1-tag sub-tables (2/3)
+-	 * mask both vlan_tag_cnt=2 and 12-bit outer_vid. All 4 sub-tables mask
+-	 * k_pppoe_flag so plain IPoE rules never match PPPoE frames and PPPoE
+-	 * decap rules never strip plain IPoE frames.
++	 * Untagged sub-tables (0/1) mask vlan_tag_cnt=0 without masking VIDs;
++	 * 1-tag sub-tables (2/3) mask vlan_tag_cnt=2 and 12-bit outer_vid;
++	 * 2-tag QinQ sub-tables (4/5) mask vlan_tag_cnt=3, outer_vid, and
++	 * 12-bit inner_vid. All 6 sub-tables mask k_pppoe_flag so plain IPoE
++	 * rules never match PPPoE frames and vice versa.
+ 	 */
+ 	static const u32 cfg_v4[13] = {
+ 		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x000000ffU,
+@@ -1834,10 +1861,22 @@ static int zx279133_acl164_program_parser(struct zx279133_eth *eth)
+ 		0x002f0000U, 0, 0, 0, 0, 0, 0, 0,
+ 		ZX279133_ACL164_SUBTBL_V6_VLAN_CFG12,
+ 	};
++	static const u32 cfg_v4_qinq[13] = {
++		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x0fff00ffU,
++		0x004f0fffU, 0, 0, 0, 0, 0, 0, 0,
++		ZX279133_ACL164_SUBTBL_V4_QINQ_CFG12,
++	};
++	static const u32 cfg_v6_qinq[13] = {
++		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x0fff00ffU,
++		0x002f0fffU, 0, 0, 0, 0, 0, 0, 0,
++		ZX279133_ACL164_SUBTBL_V6_QINQ_CFG12,
++	};
+ 	u32 idx_v4 = ZX279133_ACL164_SUBTBL_V4_IDX;
+ 	u32 idx_v6 = ZX279133_ACL164_SUBTBL_V6_IDX;
+ 	u32 idx_v4_vlan = ZX279133_ACL164_SUBTBL_V4_VLAN_IDX;
+ 	u32 idx_v6_vlan = ZX279133_ACL164_SUBTBL_V6_VLAN_IDX;
++	u32 idx_v4_qinq = ZX279133_ACL164_SUBTBL_V4_QINQ_IDX;
++	u32 idx_v6_qinq = ZX279133_ACL164_SUBTBL_V6_QINQ_IDX;
+ 	u32 zero = 0;
+ 	int ret;
+ 
+@@ -1872,6 +1911,18 @@ static int zx279133_acl164_program_parser(struct zx279133_eth *eth)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = zx279133_se_parser_write_raw(eth,
++					   ZX279133_ACL164_SUBTBL_V4_QINQ_CFG_CMD,
++					   cfg_v4_qinq, ARRAY_SIZE(cfg_v4_qinq));
++	if (ret)
++		return ret;
++
++	ret = zx279133_se_parser_write_raw(eth,
++					   ZX279133_ACL164_SUBTBL_V6_QINQ_CFG_CMD,
++					   cfg_v6_qinq, ARRAY_SIZE(cfg_v6_qinq));
++	if (ret)
++		return ret;
++
+ 	ret = zx279133_se_parser_write_raw(eth,
+ 					   ZX279133_ACL164_SUBTBL_V4_IDX_CMD,
+ 					   &idx_v4, 1);
+@@ -1890,9 +1941,21 @@ static int zx279133_acl164_program_parser(struct zx279133_eth *eth)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = zx279133_se_parser_write_raw(eth,
++					   ZX279133_ACL164_SUBTBL_V6_VLAN_IDX_CMD,
++					   &idx_v6_vlan, 1);
++	if (ret)
++		return ret;
++
++	ret = zx279133_se_parser_write_raw(eth,
++					   ZX279133_ACL164_SUBTBL_V4_QINQ_IDX_CMD,
++					   &idx_v4_qinq, 1);
++	if (ret)
++		return ret;
++
+ 	return zx279133_se_parser_write_raw(eth,
+-					    ZX279133_ACL164_SUBTBL_V6_VLAN_IDX_CMD,
+-					    &idx_v6_vlan, 1);
++					    ZX279133_ACL164_SUBTBL_V6_QINQ_IDX_CMD,
++					    &idx_v6_qinq, 1);
+ }
+ 
+ static void zx279133_acl164_clear_shadows_locked(struct zx279133_acl164_state *st)
+@@ -2065,16 +2128,20 @@ static int zx279133_acl164_show(struct seq_file *s, void *unused)
+ 	seq_printf(s, "onu_active: %d initialized: %d ppu_crc32: 0x%08x\n",
+ 		   zx279133_acl164_eth_active(eth), st->initialized,
+ 		   READ_ONCE(eth->ppu_firmware_crc32));
+-	seq_printf(s, "parser: 0x8800=0x%08x(v4,m4=0x004f0000) 0x8801=0x%08x(v6,m4=0x002f0000) 0x8802=0x%08x(v4v,m3=0x0fff00ff) 0x8803=0x%08x(v6v,m3=0x0fff00ff)\n",
++	seq_printf(s, "parser: 0x8800=0x%08x(v4,m4=0x004f0000) 0x8801=0x%08x(v6,m4=0x002f0000) 0x8802=0x%08x(v4v,m3=0x0fff00ff) 0x8803=0x%08x(v6v,m3=0x0fff00ff) 0x8804=0x%08x(v4q,m4=0x004f0fff) 0x8805=0x%08x(v6q,m4=0x002f0fff)\n",
+ 		   ZX279133_ACL164_SUBTBL_V4_CFG12,
+ 		   ZX279133_ACL164_SUBTBL_V6_CFG12,
+ 		   ZX279133_ACL164_SUBTBL_V4_VLAN_CFG12,
+-		   ZX279133_ACL164_SUBTBL_V6_VLAN_CFG12);
+-	seq_printf(s, "parser_idx: 0x8600=0x%08x 0x8601=0x%08x 0x8602=0x%08x 0x8603=0x%08x\n",
++		   ZX279133_ACL164_SUBTBL_V6_VLAN_CFG12,
++		   ZX279133_ACL164_SUBTBL_V4_QINQ_CFG12,
++		   ZX279133_ACL164_SUBTBL_V6_QINQ_CFG12);
++	seq_printf(s, "parser_idx: 0x8600=0x%08x 0x8601=0x%08x 0x8602=0x%08x 0x8603=0x%08x 0x8604=0x%08x 0x8605=0x%08x\n",
+ 		   ZX279133_ACL164_SUBTBL_V4_IDX,
+ 		   ZX279133_ACL164_SUBTBL_V6_IDX,
+ 		   ZX279133_ACL164_SUBTBL_V4_VLAN_IDX,
+-		   ZX279133_ACL164_SUBTBL_V6_VLAN_IDX);
++		   ZX279133_ACL164_SUBTBL_V6_VLAN_IDX,
++		   ZX279133_ACL164_SUBTBL_V4_QINQ_IDX,
++		   ZX279133_ACL164_SUBTBL_V6_QINQ_IDX);
+ 	seq_printf(s, "eram_base: #111=%u #112=%u #113=%u #114=%u #116=%u stat: #48=0x%x #49=0x%x\n",
+ 		   zx279133_eram_base_of(ZX279133_ACL164_SDT_VLAN),
+ 		   zx279133_eram_base_of(ZX279133_ACL164_SDT_SRC),
+@@ -2120,8 +2187,13 @@ static int zx279133_acl164_show(struct seq_file *s, void *unused)
+ 				   &rule->spec.dip4, ntohs(rule->spec.dport),
+ 				   rule->spec.out_port);
+ 		}
+-		if (rule->spec.vlan_tagged)
++		if (rule->spec.vlan_qinq)
++			seq_printf(s, " ivid=%u.%u", rule->spec.ingress_vid,
++				   rule->spec.ingress_inner_vid);
++		else if (rule->spec.vlan_tagged)
+ 			seq_printf(s, " ivid=%u", rule->spec.ingress_vid);
++		if (rule->spec.vlan_action)
++			seq_printf(s, " vact=%u", rule->spec.vlan_action);
+ 		if (rule->spec.pppoe_encap)
+ 			seq_printf(s, " pppoe=encap:%u", rule->spec.pppoe_sid);
+ 		else if (rule->spec.pppoe_decap)
+diff --git a/drivers/net/ethernet/zte/zx279133-acl164.h b/drivers/net/ethernet/zte/zx279133-acl164.h
+index 7dc0da2..1a3d661 100644
+--- a/drivers/net/ethernet/zte/zx279133-acl164.h
++++ b/drivers/net/ethernet/zte/zx279133-acl164.h
+@@ -42,42 +42,57 @@ struct zte_nppt;
+ #define ZX279133_ACL164_SUBTBL_V6_CFG_CMD	0x8801U
+ #define ZX279133_ACL164_SUBTBL_V4_VLAN_CFG_CMD	0x8802U
+ #define ZX279133_ACL164_SUBTBL_V6_VLAN_CFG_CMD	0x8803U
++#define ZX279133_ACL164_SUBTBL_V4_QINQ_CFG_CMD	0x8804U
++#define ZX279133_ACL164_SUBTBL_V6_QINQ_CFG_CMD	0x8805U
+ #define ZX279133_ACL164_SUBTBL_V4_IDX_CMD	0x8600U
+ #define ZX279133_ACL164_SUBTBL_V6_IDX_CMD	0x8601U
+ #define ZX279133_ACL164_SUBTBL_V4_VLAN_IDX_CMD	0x8602U
+ #define ZX279133_ACL164_SUBTBL_V6_VLAN_IDX_CMD	0x8603U
++#define ZX279133_ACL164_SUBTBL_V4_QINQ_IDX_CMD	0x8604U
++#define ZX279133_ACL164_SUBTBL_V6_QINQ_IDX_CMD	0x8605U
+ #define ZX279133_ACL164_SR1010_STALE_IDX_CMD	0x8630U
+ 
+ #define ZX279133_ACL164_SUBTBL_V4_TBL_ID	0U
+ #define ZX279133_ACL164_SUBTBL_V6_TBL_ID	1U
+ #define ZX279133_ACL164_SUBTBL_V4_VLAN_TBL_ID	2U
+ #define ZX279133_ACL164_SUBTBL_V6_VLAN_TBL_ID	3U
+-/* age_en=1, as_en=0, hash_id=1(DDR), hash_tbl_id=0..3, width=3(512b), key_size=8(32B), key_loc=2(K[16..47]) */
++#define ZX279133_ACL164_SUBTBL_V4_QINQ_TBL_ID	4U
++#define ZX279133_ACL164_SUBTBL_V6_QINQ_TBL_ID	5U
++/* age_en=1, as_en=0, hash_id=1(DDR), hash_tbl_id=0..5, width=3(512b), key_size=8(32B), key_loc=2(K[16..47]) */
+ #define ZX279133_ACL164_SUBTBL_V4_CFG12		0x010041c2U
+ #define ZX279133_ACL164_SUBTBL_V6_CFG12		0x010043c2U
+ #define ZX279133_ACL164_SUBTBL_V4_VLAN_CFG12	0x010045c2U
+ #define ZX279133_ACL164_SUBTBL_V6_VLAN_CFG12	0x010047c2U
+-/* 4 consecutive sub-tables: multi_num=4..1, cfg_tbl_idx=0..3 */
+-#define ZX279133_ACL164_SUBTBL_V4_IDX		0x00020000U
+-#define ZX279133_ACL164_SUBTBL_V6_IDX		0x00018200U
+-#define ZX279133_ACL164_SUBTBL_V4_VLAN_IDX	0x00010400U
+-#define ZX279133_ACL164_SUBTBL_V6_VLAN_IDX	0x00008600U
+-
+-/* #164 r_vlan_action codes */
++#define ZX279133_ACL164_SUBTBL_V4_QINQ_CFG12	0x010049c2U
++#define ZX279133_ACL164_SUBTBL_V6_QINQ_CFG12	0x01004bc2U
++/* 6 consecutive sub-tables: multi_num=6..1, cfg_tbl_idx=0..5 */
++#define ZX279133_ACL164_SUBTBL_V4_IDX		0x00030000U
++#define ZX279133_ACL164_SUBTBL_V6_IDX		0x00028200U
++#define ZX279133_ACL164_SUBTBL_V4_VLAN_IDX	0x00020400U
++#define ZX279133_ACL164_SUBTBL_V6_VLAN_IDX	0x00018600U
++#define ZX279133_ACL164_SUBTBL_V4_QINQ_IDX	0x00010800U
++#define ZX279133_ACL164_SUBTBL_V6_QINQ_IDX	0x00008a00U
++
++/* #164 r_vlan_action codes (mcode_133.bin PC 825..835 -> 2346..2546) */
+ #define ZX279133_ACL164_VLAN_NONE		0U
+ #define ZX279133_ACL164_VLAN_POP1		1U
+ #define ZX279133_ACL164_VLAN_POP2		2U
+ #define ZX279133_ACL164_VLAN_POP_INNER		3U
+ #define ZX279133_ACL164_VLAN_PUSH1		4U
+ #define ZX279133_ACL164_VLAN_PUSH2		5U
++#define ZX279133_ACL164_VLAN_PUSH1_MOD_INNER	6U
+ #define ZX279133_ACL164_VLAN_MOD_OUTER		7U
+ #define ZX279133_ACL164_VLAN_MOD_INNER		8U
++#define ZX279133_ACL164_VLAN_MOD_BOTH		9U
++#define ZX279133_ACL164_VLAN_POP1_MOD_INNER	10U
+ 
+-/* mcode_133.bin PC 2477-2481 (MOD_OUTER): r0.31=TPID, r0.29=PCP, r0.28=DEI, r0.27=VID */
++/* mcode_133.bin PC 2477-2481 (MOD_OUTER) & 2463-2466 (MOD_INNER): TPID|PCP|DEI|VID */
+ #define ZX279133_ACL164_VLAN_EN_OUTER_ALL	0xb8U
+-/* mcode_133.bin r15[26:24]: 0=untagged, 2=single 802.1Q tag, 3=QinQ */
++#define ZX279133_ACL164_VLAN_EN_INNER_ALL	0xb8U
++/* mcode_133.bin r15[26:24]: 0=untagged, 2=single tag, 3=double tag (QinQ) */
+ #define ZX279133_ACL164_VLAN_TAG_CNT_NONE	0U
+ #define ZX279133_ACL164_VLAN_TAG_CNT_SINGLE	2U
++#define ZX279133_ACL164_VLAN_TAG_CNT_QINQ	3U
+ /* mcode_133.bin PC 725/977: r8.25 -> HGU_KEY byte 13 bit 3 -> sub_key[18] BIT(3) */
+ #define ZX279133_ACL164_KEY_PPPOE		BIT(3)
+ /* mcode_133.bin PC 753/2294-2306/2325-2330: ERAM #116 (SDT 0x74, 64x64b) r40 */
+@@ -96,7 +111,9 @@ struct zx279133_acl164_rule_spec {
+ 	__be16 sport;
+ 	__be16 dport;
+ 	bool vlan_tagged;
++	bool vlan_qinq;
+ 	u16 ingress_vid;
++	u16 ingress_inner_vid;
+ 
+ 	u8 out_port;
+ 	u16 out_que;
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index e9f966b..36b0068 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -115,17 +115,29 @@ struct zx279133_flow_tuple {
+ 	struct in6_addr dst_v6;
+ };
+ 
++struct zx279133_acl164_vlan_tag {
++	u16 tpid;
++	u16 tci;
++	u8 orig_idx;
++	bool orig;
++};
++
+ struct zx279133_flow_data {
+ 	struct ethhdr eth;
+ 	struct zx279133_flow_tuple tuple;
+ 	struct in6_addr src_v6;
+ 	struct in6_addr dst_v6;
+ 	struct zx279133_vlan_plan vlan;
++	struct zx279133_acl164_vlan_tag vlan_in[2];
++	struct zx279133_acl164_vlan_tag vlan_out[2];
+ 	struct zte_nppt_plcr_profile police;
+ 	u32 police_index;
+ 	bool police_set;
+ 	u8 meter_bucket;
+ 	u16 vlan_tci;
++	u8 vlan_in_cnt;
++	u8 vlan_out_cnt;
++	bool vlan_modified;
+ 	u8 traffic_class;
+ 	bool vlan_push;
+ 	bool traffic_class_set;
+@@ -204,6 +216,7 @@ struct zx279133_flow_entry {
+ 	bool acl164;
+ 	bool acl164_mac50;
+ 	bool acl164_pppoe_decap;
++	u8 acl164_vlan_tags;
+ 	u32 acl164_rule_id;
+ 	u8 acl164_dmac[ETH_ALEN];
+ };
+@@ -499,6 +512,59 @@ static void zx279133_fast_key_vid(u8 *key, u16 vid)
+ 	put_unaligned_le16(vid, key);
+ }
+ 
++static void zx279133_fast_key_vids(u8 *key, u16 outer_vid, u16 inner_vid)
++{
++	/*
++	 * Encode outer (12b) + inner (12b) VIDs into the 3 reserved bytes
++	 * key[0..2]. When inner_vid == 0 this is byte-identical to
++	 * zx279133_fast_key_vid(key, outer_vid).
++	 */
++	put_unaligned_le16((outer_vid & VLAN_VID_MASK) |
++			   ((inner_vid & 0x0fU) << 12), key);
++	key[2] = (inner_vid >> 4) & 0xffU;
++}
++
++static u16 zx279133_acl164_in_outer_vid(const struct zx279133_flow_data *data)
++{
++	return data->vlan_in_cnt >= 1 ?
++	       (data->vlan_in[0].tci & VLAN_VID_MASK) : 0;
++}
++
++static u16 zx279133_acl164_in_inner_vid(const struct zx279133_flow_data *data)
++{
++	return data->vlan_in_cnt >= 2 ?
++	       (data->vlan_in[1].tci & VLAN_VID_MASK) : 0;
++}
++
++static u16 zx279133_acl164_out_outer_vid(const struct zx279133_flow_data *data)
++{
++	return data->vlan_out_cnt >= 1 ?
++	       (data->vlan_out[0].tci & VLAN_VID_MASK) : 0;
++}
++
++static u16 zx279133_acl164_out_inner_vid(const struct zx279133_flow_data *data)
++{
++	return data->vlan_out_cnt >= 2 ?
++	       (data->vlan_out[1].tci & VLAN_VID_MASK) : 0;
++}
++
++static bool zx279133_acl164_has_zero_egress_vid(const struct zx279133_flow_data *data)
++{
++	u8 i;
++
++	for (i = 0; i < data->vlan_out_cnt; i++) {
++		if (!data->vlan_out[i].orig &&
++		    !(data->vlan_out[i].tci & VLAN_VID_MASK))
++			return true;
++	}
++	return false;
++}
++
++static bool zx279133_acl164_vlan_tpid_ok(__be16 proto)
++{
++	return proto == htons(ETH_P_8021Q) || proto == htons(ETH_P_8021AD);
++}
++
+ #define ZX279133_IPV6_CRC_POLY		0x04c11db7
+ 
+ static u32 zx279133_ipv6_crc32(u32 crc, const u8 *data, size_t len)
+@@ -840,23 +906,59 @@ static int zx279133_upper_is_ppp(struct net_device *dev,
+ 	return dev->type == ARPHRD_PPP && (dev->flags & IFF_UP);
+ }
+ 
+-static bool zx279133_dev_has_ppp_rcu(struct net_device *dev, u16 vid)
++static bool zx279133_dev_has_ppp_rcu(struct net_device *dev, u16 vid,
++				     u16 inner_vid)
+ {
+ 	struct netdev_nested_priv priv = {};
+-	struct net_device *upper;
+-	struct list_head *iter;
++	struct net_device *upper, *inner;
++	struct list_head *iter, *inner_iter;
+ 
+ 	if (!dev)
+ 		return false;
+ 	if (dev->type == ARPHRD_PPP)
+ 		return true;
+ 	if (is_vlan_dev(dev)) {
++		if (inner_vid) {
++			if (vlan_dev_vlan_id(dev) == inner_vid)
++				return !!netdev_walk_all_upper_dev_rcu(dev,
++								       zx279133_upper_is_ppp,
++								       &priv);
++			if (vid && vlan_dev_vlan_id(dev) != vid)
++				return false;
++			netdev_for_each_upper_dev_rcu(dev, inner, inner_iter) {
++				if (!is_vlan_dev(inner) ||
++				    vlan_dev_vlan_id(inner) != inner_vid)
++					continue;
++				if (netdev_walk_all_upper_dev_rcu(inner,
++								  zx279133_upper_is_ppp,
++								  &priv))
++					return true;
++			}
++			return false;
++		}
+ 		if (vid && vlan_dev_vlan_id(dev) != vid)
+ 			return false;
+ 		return !!netdev_walk_all_upper_dev_rcu(dev,
+ 						       zx279133_upper_is_ppp,
+ 						       &priv);
+ 	}
++	if (vid && inner_vid) {
++		netdev_for_each_upper_dev_rcu(dev, upper, iter) {
++			if (!is_vlan_dev(upper) ||
++			    vlan_dev_vlan_id(upper) != vid)
++				continue;
++			netdev_for_each_upper_dev_rcu(upper, inner, inner_iter) {
++				if (!is_vlan_dev(inner) ||
++				    vlan_dev_vlan_id(inner) != inner_vid)
++					continue;
++				if (netdev_walk_all_upper_dev_rcu(inner,
++								  zx279133_upper_is_ppp,
++								  &priv))
++					return true;
++			}
++		}
++		return false;
++	}
+ 	if (vid) {
+ 		netdev_for_each_upper_dev_rcu(dev, upper, iter) {
+ 			if (!is_vlan_dev(upper) ||
+@@ -905,6 +1007,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 	struct net_device *odev = NULL;
+ 	bool vlan_inner_ipv4 = false;
+ 	bool vlan_inner_ipv6 = false;
++	bool vlan_tpid_masked = false;
+ 	bool acl164_on = zx279133_acl164_active(offload->np);
+ 	u16 igemport;
+ 	int i, ret;
+@@ -915,7 +1018,8 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) |
+ 		BIT_ULL(FLOW_DISSECTOR_KEY_TCP) |
+ 		BIT_ULL(FLOW_DISSECTOR_KEY_META) |
+-		BIT_ULL(FLOW_DISSECTOR_KEY_VLAN);
++		BIT_ULL(FLOW_DISSECTOR_KEY_VLAN) |
++		(acl164_on ? BIT_ULL(FLOW_DISSECTOR_KEY_CVLAN) : 0);
+ 
+ 	*ppp_dev = false;
+ 	*ppp_idev = false;
+@@ -925,11 +1029,16 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 
+ 	/* Normalize exact VID policy first; do not equate SDT0 with a VID key. */
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN)) {
+-		NL_SET_ERR_MSG_MOD(f->common.extack, "NPPT stacked VLAN classification is unsupported");
+-		return -EOPNOTSUPP;
++		if (!acl164_on ||
++		    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "NPPT stacked VLAN classification requires ONU ACL164 and outer VLAN key");
++			return -EOPNOTSUPP;
++		}
+ 	}
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
+ 		struct flow_match_vlan vlan;
++		bool has_cvlan = flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN);
+ 
+ 		flow_rule_match_vlan(rule, &vlan);
+ 		ret = zx279133_vlan_match(&data->vlan, true, vlan.key->vlan_id,
+@@ -939,20 +1048,79 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		if ((!acl164_on && !zx279133_vlan_enabled(offload->np)) ||
+ 		    !data->vlan.vid ||
+ 		    vlan.mask->vlan_priority || vlan.mask->vlan_dei ||
+-		    vlan.mask->vlan_tpid != htons(0xffff) ||
+-		    vlan.key->vlan_tpid != htons(ETH_P_8021Q) ||
+-		    (vlan.mask->vlan_eth_type &&
+-		     (vlan.mask->vlan_eth_type != htons(0xffff) ||
+-		      (vlan.key->vlan_eth_type != htons(ETH_P_IP) &&
+-		       !(acl164_on && vlan.key->vlan_eth_type == htons(ETH_P_IPV6)))))) {
++		    (acl164_on ?
++		     (vlan.mask->vlan_tpid &&
++		      (vlan.mask->vlan_tpid != htons(0xffff) ||
++		       !zx279133_acl164_vlan_tpid_ok(vlan.key->vlan_tpid))) :
++		     (vlan.mask->vlan_tpid != htons(0xffff) ||
++		      vlan.key->vlan_tpid != htons(ETH_P_8021Q)))) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+-				"NPPT VLAN offload requires active VID keys, exact nonzero VID, IPv4/IPv6 and no PCP/DEI match");
++				"NPPT VLAN offload requires active VID keys, exact nonzero VID, valid TPID and no PCP/DEI match");
+ 			return -EOPNOTSUPP;
+ 		}
+-		vlan_inner_ipv4 = vlan.mask->vlan_eth_type == htons(0xffff) &&
+-				  vlan.key->vlan_eth_type == htons(ETH_P_IP);
+-		vlan_inner_ipv6 = vlan.mask->vlan_eth_type == htons(0xffff) &&
+-				  vlan.key->vlan_eth_type == htons(ETH_P_IPV6);
++		vlan_tpid_masked = vlan.mask->vlan_tpid == htons(0xffff);
++		data->vlan_in[0].tpid = vlan_tpid_masked ?
++					be16_to_cpu(vlan.key->vlan_tpid) :
++					ETH_P_8021Q;
++		data->vlan_in[0].tci = data->vlan.vid;
++		data->vlan_in[0].orig = true;
++		data->vlan_in[0].orig_idx = 0;
++		data->vlan_in_cnt = 1;
++
++		if (has_cvlan) {
++			struct flow_match_vlan cvlan;
++
++			flow_rule_match_cvlan(rule, &cvlan);
++			if (cvlan.mask->vlan_id != VLAN_VID_MASK ||
++			    !cvlan.key->vlan_id ||
++			    cvlan.key->vlan_id >= VLAN_VID_MASK ||
++			    cvlan.mask->vlan_priority || cvlan.mask->vlan_dei ||
++			    (cvlan.mask->vlan_tpid &&
++			     (cvlan.mask->vlan_tpid != htons(0xffff) ||
++			      !zx279133_acl164_vlan_tpid_ok(cvlan.key->vlan_tpid))) ||
++			    (vlan.mask->vlan_eth_type &&
++			     (vlan.mask->vlan_eth_type != htons(0xffff) ||
++			      !zx279133_acl164_vlan_tpid_ok(vlan.key->vlan_eth_type) ||
++			      (cvlan.mask->vlan_tpid &&
++			       vlan.key->vlan_eth_type != cvlan.key->vlan_tpid))) ||
++			    (cvlan.mask->vlan_eth_type &&
++			     (cvlan.mask->vlan_eth_type != htons(0xffff) ||
++			      (cvlan.key->vlan_eth_type != htons(ETH_P_IP) &&
++			       cvlan.key->vlan_eth_type != htons(ETH_P_IPV6))))) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++					"ONU ACL164 QinQ requires exact nonzero inner VID, valid TPID, IPv4/IPv6 and no PCP/DEI match");
++				return -EOPNOTSUPP;
++			}
++			data->vlan_in[1].tpid =
++				cvlan.mask->vlan_tpid ?
++				be16_to_cpu(cvlan.key->vlan_tpid) :
++				(vlan.mask->vlan_eth_type ?
++				 be16_to_cpu(vlan.key->vlan_eth_type) :
++				 ETH_P_8021Q);
++			data->vlan_in[1].tci = cvlan.key->vlan_id;
++			data->vlan_in[1].orig = true;
++			data->vlan_in[1].orig_idx = 1;
++			data->vlan_in_cnt = 2;
++			vlan_inner_ipv4 = cvlan.mask->vlan_eth_type == htons(0xffff) &&
++					  cvlan.key->vlan_eth_type == htons(ETH_P_IP);
++			vlan_inner_ipv6 = cvlan.mask->vlan_eth_type == htons(0xffff) &&
++					  cvlan.key->vlan_eth_type == htons(ETH_P_IPV6);
++		} else {
++			if (vlan.mask->vlan_eth_type &&
++			    (vlan.mask->vlan_eth_type != htons(0xffff) ||
++			     (vlan.key->vlan_eth_type != htons(ETH_P_IP) &&
++			      !(acl164_on && vlan.key->vlan_eth_type == htons(ETH_P_IPV6))))) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++					"NPPT VLAN offload requires IPv4/IPv6 inner ethertype");
++				return -EOPNOTSUPP;
++			}
++			vlan_inner_ipv4 = vlan.mask->vlan_eth_type == htons(0xffff) &&
++					  vlan.key->vlan_eth_type == htons(ETH_P_IP);
++			vlan_inner_ipv6 = vlan.mask->vlan_eth_type == htons(0xffff) &&
++					  vlan.key->vlan_eth_type == htons(ETH_P_IPV6);
++		}
++		memcpy(data->vlan_out, data->vlan_in, sizeof(data->vlan_out));
++		data->vlan_out_cnt = data->vlan_in_cnt;
+ 	}
+ 	if (rule->match.dissector->used_keys & ~supported_keys) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported NPPT match key");
+@@ -990,8 +1158,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 					    meta.key->ingress_ifindex);
+ 		*ingress = zte_nppt_dev_port(offload->np, idev,
+ 						  &igemport);
+-		if (zx279133_dev_has_ppp_rcu(idev, data->vlan.tagged ?
+-						   data->vlan.vid : 0)) {
++		if (zx279133_dev_has_ppp_rcu(idev,
++					     acl164_on ? zx279133_acl164_in_outer_vid(data) :
++							 (data->vlan.tagged ? data->vlan.vid : 0),
++					     acl164_on ? zx279133_acl164_in_inner_vid(data) : 0)) {
+ 			*ppp_dev = true;
+ 			*ppp_idev = true;
+ 		}
+@@ -1001,8 +1171,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		rcu_read_lock();
+ 		*ingress = zte_nppt_dev_port(offload->np, idev,
+ 						  &igemport);
+-		if (zx279133_dev_has_ppp_rcu(idev, data->vlan.tagged ?
+-						   data->vlan.vid : 0)) {
++		if (zx279133_dev_has_ppp_rcu(idev,
++					     acl164_on ? zx279133_acl164_in_outer_vid(data) :
++							 (data->vlan.tagged ? data->vlan.vid : 0),
++					     acl164_on ? zx279133_acl164_in_inner_vid(data) : 0)) {
+ 			*ppp_dev = true;
+ 			*ppp_idev = true;
+ 		}
+@@ -1033,7 +1205,11 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 	flow_rule_match_basic(rule, &basic);
+ 	if ((basic.key->n_proto != htons(*ipv6 ? ETH_P_IPV6 : ETH_P_IP) &&
+ 	     !(data->vlan.tagged &&
+-	       basic.key->n_proto == htons(ETH_P_8021Q) &&
++	       (acl164_on ?
++		(zx279133_acl164_vlan_tpid_ok(basic.key->n_proto) &&
++		 (!vlan_tpid_masked ||
++		  basic.key->n_proto == htons(data->vlan_in[0].tpid))) :
++		basic.key->n_proto == htons(ETH_P_8021Q)) &&
+ 	       ((vlan_inner_ipv4 && !*ipv6) ||
+ 		(acl164_on && vlan_inner_ipv6 && *ipv6)))) ||
+ 	    basic.mask->n_proto != htons(0xffff) ||
+@@ -1043,6 +1219,11 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "only exact IPv4/IPv6 TCP/UDP");
+ 		return -EOPNOTSUPP;
+ 	}
++	if (acl164_on && data->vlan_in_cnt && !vlan_tpid_masked &&
++	    zx279133_acl164_vlan_tpid_ok(basic.key->n_proto)) {
++		data->vlan_in[0].tpid = be16_to_cpu(basic.key->n_proto);
++		data->vlan_out[0].tpid = data->vlan_in[0].tpid;
++	}
+ 	*ip_proto = basic.key->ip_proto;
+ 
+ 	if (*ipv6) {
+@@ -1100,19 +1281,74 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 			*pppoe_sid = act->pppoe.sid;
+ 			break;
+ 		case FLOW_ACTION_VLAN_PUSH:
++			if (acl164_on) {
++				if (data->vlan_out_cnt >= 2 ||
++				    !zx279133_acl164_vlan_tpid_ok(act->vlan.proto) ||
++				    act->vlan.vid >= VLAN_VID_MASK ||
++				    act->vlan.prio > 7) {
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++							   "ONU ACL164 supports up to two 802.1Q/802.1ad egress tags");
++					return -EOPNOTSUPP;
++				}
++				if (data->vlan_out_cnt == 1)
++					data->vlan_out[1] = data->vlan_out[0];
++				data->vlan_out[0].tpid = be16_to_cpu(act->vlan.proto);
++				data->vlan_out[0].tci = act->vlan.vid |
++					(act->vlan.prio << VLAN_PRIO_SHIFT);
++				data->vlan_out[0].orig = false;
++				data->vlan_out[0].orig_idx = 0;
++				data->vlan_out_cnt++;
++				data->vlan_modified = true;
++				data->vlan_push = true;
++				data->vlan_tci = data->vlan_out[0].tci;
++				break;
++			}
+ 			ret = zx279133_flow_vlan_push(act, data, f->common.extack);
+ 			if (ret)
+ 				return ret;
+ 			break;
+ 		case FLOW_ACTION_VLAN_POP:
+-			if (!acl164_on && !zx279133_vlan_enabled(offload->np))
++			if (acl164_on) {
++				if (!data->vlan_out_cnt) {
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++							   "ONU ACL164 VLAN pop underflow");
++					return -EOPNOTSUPP;
++				}
++				if (data->vlan_out_cnt == 2)
++					data->vlan_out[0] = data->vlan_out[1];
++				memset(&data->vlan_out[data->vlan_out_cnt - 1], 0,
++				       sizeof(data->vlan_out[0]));
++				data->vlan_out_cnt--;
++				data->vlan_modified = true;
++				break;
++			}
++			if (!zx279133_vlan_enabled(offload->np))
+ 				return -EOPNOTSUPP;
+ 			ret = zx279133_vlan_edit(&data->vlan, ZX_VLAN_POP, 0, 0);
+ 			if (ret)
+ 				return ret;
+ 			break;
+ 		case FLOW_ACTION_VLAN_MANGLE:
+-			if ((!acl164_on && !zx279133_vlan_enabled(offload->np)) ||
++			if (acl164_on) {
++				if (!data->vlan_out_cnt ||
++				    !zx279133_acl164_vlan_tpid_ok(act->vlan.proto) ||
++				    act->vlan.vid >= VLAN_VID_MASK ||
++				    act->vlan.prio > 7) {
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++							   "ONU ACL164 invalid VLAN mangle");
++					return -EOPNOTSUPP;
++				}
++				data->vlan_out[0].tpid = be16_to_cpu(act->vlan.proto);
++				data->vlan_out[0].tci = act->vlan.vid |
++					(act->vlan.prio << VLAN_PRIO_SHIFT);
++				data->vlan_out[0].orig = false;
++				data->vlan_out[0].orig_idx = 0;
++				data->vlan_modified = true;
++				data->vlan_push = true;
++				data->vlan_tci = data->vlan_out[0].tci;
++				break;
++			}
++			if (!zx279133_vlan_enabled(offload->np) ||
+ 			    act->vlan.vid >= VLAN_VID_MASK || act->vlan.prio > 7)
+ 				return -EOPNOTSUPP;
+ 			ret = zx279133_vlan_edit(&data->vlan, ZX_VLAN_REPLACE,
+@@ -1166,7 +1402,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		return -EOPNOTSUPP;
+ 	}
+ 	rcu_read_lock();
+-	if (zx279133_dev_has_ppp_rcu(odev, zx279133_vlan_egress_vid(data)))
++	if (zx279133_dev_has_ppp_rcu(odev,
++				     acl164_on ? zx279133_acl164_out_outer_vid(data) :
++						 zx279133_vlan_egress_vid(data),
++				     acl164_on ? zx279133_acl164_out_inner_vid(data) : 0))
+ 		*ppp_dev = true;
+ 	*egress_bridge_port = odev && netif_is_bridge_port(odev);
+ 	rcu_read_unlock();
+@@ -1195,8 +1434,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 	 * to zx279133_acl164_flow_replace() so its tombstone is recorded.
+ 	 */
+ 	if (acl164_on) {
+-		if (data->vlan_push && !*pppoe_sid &&
+-		    !(data->vlan_tci & VLAN_VID_MASK)) {
++		if (!*pppoe_sid && zx279133_acl164_has_zero_egress_vid(data)) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+ 					   "ONU ACL164 VLAN egress push requires nonzero VID");
+ 			return -EOPNOTSUPP;
+@@ -1320,6 +1558,11 @@ static bool zx279133_flow_spec_equal(const struct zx279133_flow_spec *a,
+ 	       a->data.vlan.tci == b->data.vlan.tci &&
+ 	       a->data.vlan_tci == b->data.vlan_tci &&
+ 	       a->data.vlan_push == b->data.vlan_push &&
++	       a->data.vlan_in_cnt == b->data.vlan_in_cnt &&
++	       a->data.vlan_out_cnt == b->data.vlan_out_cnt &&
++	       a->data.vlan_modified == b->data.vlan_modified &&
++	       !memcmp(a->data.vlan_in, b->data.vlan_in, sizeof(a->data.vlan_in)) &&
++	       !memcmp(a->data.vlan_out, b->data.vlan_out, sizeof(a->data.vlan_out)) &&
+ 	       a->data.traffic_class == b->data.traffic_class &&
+ 	       a->data.traffic_class_set == b->data.traffic_class_set &&
+ 	       !memcmp(&a->xlate, &b->xlate, sizeof(a->xlate)) &&
+@@ -1346,7 +1589,9 @@ static u64 zx279133_flow_ip_bytes(const struct zx279133_flow_entry *entry,
+ 	 */
+ 	if (entry->pppoe && (!entry->acl164 || entry->acl164_pppoe_decap))
+ 		frame += PPPOE_SES_HLEN;
+-	if (entry->wan_vlan)
++	if (entry->acl164)
++		frame += (u64)entry->acl164_vlan_tags * VLAN_HLEN;
++	else if (entry->wan_vlan)
+ 		frame += VLAN_HLEN;
+ 	frame *= packets;
+ 
+@@ -1573,8 +1818,79 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 		flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PPPOE) ||
+ 		flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_CONTROL);
+ 	refuse_pppoe = unsupported_encap ||
++		       (pppoe_sid && ppp_idev) ||
+ 		       (!pppoe_on && (pppoe_sid || ppp_dev));
+ 
++	if (data->vlan_modified) {
++		const struct zx279133_acl164_vlan_tag *inner_tag = &data->vlan_out[1];
++		bool set_outer_mod = false, set_outer_push = false;
++		bool set_inner = false;
++
++		if (data->vlan_in_cnt == 0 && data->vlan_out_cnt == 1) {
++			spec.vlan_action = ZX279133_ACL164_VLAN_PUSH1;
++			set_outer_push = true;
++		} else if (data->vlan_in_cnt == 0 && data->vlan_out_cnt == 2) {
++			spec.vlan_action = ZX279133_ACL164_VLAN_PUSH2;
++			set_outer_push = true;
++			set_inner = true;
++		} else if (data->vlan_in_cnt == 1 && data->vlan_out_cnt == 0) {
++			spec.vlan_action = ZX279133_ACL164_VLAN_POP1;
++		} else if (data->vlan_in_cnt == 1 && data->vlan_out_cnt == 1) {
++			spec.vlan_action = ZX279133_ACL164_VLAN_MOD_OUTER;
++			set_outer_mod = true;
++		} else if (data->vlan_in_cnt == 1 && data->vlan_out_cnt == 2) {
++			if (data->vlan_out[1].orig) {
++				spec.vlan_action = ZX279133_ACL164_VLAN_PUSH1;
++				set_outer_push = true;
++			} else {
++				spec.vlan_action = ZX279133_ACL164_VLAN_PUSH1_MOD_INNER;
++				set_outer_push = true;
++				set_inner = true;
++			}
++		} else if (data->vlan_in_cnt == 2 && data->vlan_out_cnt == 0) {
++			spec.vlan_action = ZX279133_ACL164_VLAN_POP2;
++		} else if (data->vlan_in_cnt == 2 && data->vlan_out_cnt == 1) {
++			if (data->vlan_out[0].orig && data->vlan_out[0].orig_idx == 1) {
++				spec.vlan_action = ZX279133_ACL164_VLAN_POP1;
++			} else if (data->vlan_out[0].orig && data->vlan_out[0].orig_idx == 0) {
++				spec.vlan_action = ZX279133_ACL164_VLAN_POP_INNER;
++			} else {
++				spec.vlan_action = ZX279133_ACL164_VLAN_POP1_MOD_INNER;
++				inner_tag = &data->vlan_out[0];
++				set_inner = true;
++			}
++		} else if (data->vlan_in_cnt == 2 && data->vlan_out_cnt == 2) {
++			if (data->vlan_out[0].orig && data->vlan_out[0].orig_idx == 0 &&
++			    data->vlan_out[1].orig && data->vlan_out[1].orig_idx == 1) {
++				spec.vlan_action = ZX279133_ACL164_VLAN_NONE;
++			} else if (data->vlan_out[1].orig && data->vlan_out[1].orig_idx == 1) {
++				spec.vlan_action = ZX279133_ACL164_VLAN_MOD_OUTER;
++				set_outer_mod = true;
++			} else if (data->vlan_out[0].orig && data->vlan_out[0].orig_idx == 0) {
++				spec.vlan_action = ZX279133_ACL164_VLAN_MOD_INNER;
++				set_inner = true;
++			} else {
++				spec.vlan_action = ZX279133_ACL164_VLAN_MOD_BOTH;
++				set_outer_mod = true;
++				set_inner = true;
++			}
++		}
++		if (set_outer_mod) {
++			spec.vlan_outer_tpid = data->vlan_out[0].tpid;
++			spec.vlan_outer_tci = data->vlan_out[0].tci;
++			spec.vlan_outer_en = ZX279133_ACL164_VLAN_EN_OUTER_ALL;
++		} else if (set_outer_push) {
++			spec.vlan_outer_tpid = data->vlan_out[0].tpid;
++			spec.vlan_outer_tci = data->vlan_out[0].tci;
++			spec.vlan_outer_en = ZX279133_ACL164_VLAN_EN_OUTER_ALL;
++		}
++		if (set_inner) {
++			spec.vlan_inner_tpid = inner_tag->tpid;
++			spec.vlan_inner_tci = inner_tag->tci;
++			spec.vlan_inner_en = ZX279133_ACL164_VLAN_EN_INNER_ALL;
++		}
++	}
++
+ 	if (!refuse_pppoe) {
+ 		if (data->police_set) {
+ 			if (pppoe_sid) {
+@@ -1584,8 +1900,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 						   "ONU ACL164 backend does not offload policers yet");
+ 				return -EOPNOTSUPP;
+ 			}
+-		} else if (pppoe_sid && data->vlan_push &&
+-			   !(data->vlan_tci & VLAN_VID_MASK)) {
++		} else if (pppoe_sid &&
++			   (zx279133_acl164_has_zero_egress_vid(data) ||
++			    spec.vlan_action == ZX279133_ACL164_VLAN_PUSH2 ||
++			    spec.vlan_action == ZX279133_ACL164_VLAN_PUSH1_MOD_INNER ||
++			    spec.vlan_action == ZX279133_ACL164_VLAN_POP1_MOD_INNER)) {
+ 			refuse_pppoe = true;
+ 		} else {
+ 			ret = zx279133_acl164_out_port(egress, gemport,
+@@ -1615,8 +1934,10 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 		zx279133_fast_key_build_v6(entry->key, data, ip_proto);
+ 	else
+ 		zx279133_fast_key_build(entry->key, &data->tuple, ip_proto);
+-	if (data->vlan.tagged)
+-		zx279133_fast_key_vid(entry->key, data->vlan.vid);
++	if (data->vlan_in_cnt)
++		zx279133_fast_key_vids(entry->key,
++				       zx279133_acl164_in_outer_vid(data),
++				       zx279133_acl164_in_inner_vid(data));
+ 
+ 	entry->acl164 = true;
+ 	entry->snat = !ipv6 && xlate->src_addr != data->tuple.src_addr;
+@@ -1652,10 +1973,14 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 			  egress == ZX279133_FLOW_PORT_WAN;
+ 	entry->lan_routed = ingress == ZX279133_FLOW_PORT_LAN &&
+ 			    egress == ZX279133_FLOW_PORT_LAN;
+-	if (entry->upstream || entry->lan_routed)
++	if (entry->upstream || entry->lan_routed) {
+ 		zx279133_fast_reply_key_build(entry->reply_key, data, xlate,
+-					      ip_proto, ipv6,
+-					      zx279133_vlan_egress_vid(data));
++					      ip_proto, ipv6, 0);
++		if (data->vlan_out_cnt)
++			zx279133_fast_key_vids(entry->reply_key,
++					       zx279133_acl164_out_outer_vid(data),
++					       zx279133_acl164_out_inner_vid(data));
++	}
+ 
+ 	mutex_lock(&offload->lock);
+ 	zx279133_refused_tombstones_gc_locked(offload);
+@@ -1798,8 +2123,10 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 	spec.use_stat = true;
+ 	spec.sport = data->tuple.src_port;
+ 	spec.dport = data->tuple.dst_port;
+-	spec.vlan_tagged = data->vlan.tagged;
+-	spec.ingress_vid = data->vlan.tagged ? data->vlan.vid : 0;
++	spec.vlan_tagged = data->vlan_in_cnt >= 1;
++	spec.vlan_qinq = data->vlan_in_cnt == 2;
++	spec.ingress_vid = zx279133_acl164_in_outer_vid(data);
++	spec.ingress_inner_vid = zx279133_acl164_in_inner_vid(data);
+ 	if (ipv6) {
+ 		spec.sip6 = data->src_v6;
+ 		spec.dip6 = data->dst_v6;
+@@ -1836,26 +2163,14 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 	spec.rewrite_dmac = true;
+ 	ether_addr_copy(spec.new_dmac, data->eth.h_dest);
+ 
+-	if (data->vlan.edit == ZX_VLAN_REPLACE) {
+-		spec.vlan_action = ZX279133_ACL164_VLAN_MOD_OUTER;
+-		spec.vlan_outer_tpid = ETH_P_8021Q;
+-		spec.vlan_outer_tci = data->vlan.tci;
+-		spec.vlan_outer_en = ZX279133_ACL164_VLAN_EN_OUTER_ALL;
+-	} else if (data->vlan_push) {
+-		spec.vlan_action = ZX279133_ACL164_VLAN_PUSH1;
+-		spec.vlan_outer_tpid = ETH_P_8021Q;
+-		spec.vlan_outer_tci = data->vlan_tci;
+-		spec.vlan_outer_en = ZX279133_ACL164_VLAN_EN_OUTER_ALL;
+-	} else if (data->vlan.edit == ZX_VLAN_POP) {
+-		spec.vlan_action = ZX279133_ACL164_VLAN_POP1;
+-	}
+ 	if (data->traffic_class_set) {
+ 		spec.dscp_en = true;
+ 		spec.dscp = data->traffic_class;
+ 	}
+ 
+-	/* STAT #49 counts wire bytes at PC 782 before egress VLAN editing. */
++	/* STAT #49 counts wire bytes at PC 752 before egress VLAN editing. */
+ 	entry->wan_vlan = data->vlan.tagged;
++	entry->acl164_vlan_tags = data->vlan_in_cnt;
+ 	entry->has_stat = true;
+ 	entry->lastused = jiffies;
+ 

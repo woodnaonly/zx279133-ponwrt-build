@@ -1,0 +1,456 @@
+From: SK-D840N NPU Offload Team <npu-dev@sk-d840n.local>
+Subject: [PATCH] net: zx279133: add ONU ACL #164 hardware policer and egress queue QoS
+
+Wire hardware byte-rate policing (FLOW_ACTION_POLICE) and per-flow egress
+queue override (FLOW_ACTION_PRIORITY) onto ONU ACL #164 (mcode_133.bin):
+
+  - Extend zx279133-meter.c with 64 managed ACL #164 buckets mapped to
+    PLCR SDT 252 SRAM flow IDs 64..127 (mcode_133.bin PC 2247/2249:
+    r[0] BIT(24) enable, r[4][19:14] 6-bit meter_id + 64), reusing the
+    calibrated PLCR clock (344000 / 1000 / 24 / 16000) and shared indexed
+    bucket refcounting. Fix latent uninitialized words[0..2] readback in
+    zx279133_plcr_binding_io(id < 128) and meter_binding_restore().
+  - Wire per-flow QoS egress queue override (0..7) via dedicated
+    qos_que_en/qos_que -> r[0] BIT(21) and r[3][5:1] (mcode_133.bin PC 842
+    -> 2288..2293: h3+20[22]=1, h3+20[21:17]=qos_que), keeping r[5][31:23]
+    (PC 843: r16[8:0] TM/PON out_qid) clean at 0 and preserving all C-12b
+    ONU ssch_*_set guards intact.
+  - Release ACL #164 meter leases cleanly on all error paths and in
+    zx279133_flow_entry_remove() after HW rule invalidation.
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-acl164.c b/drivers/net/ethernet/zte/zx279133-acl164.c
+index 890e4af..9a25cbd 100644
+--- a/drivers/net/ethernet/zte/zx279133-acl164.c
++++ b/drivers/net/ethernet/zte/zx279133-acl164.c
+@@ -802,10 +802,12 @@ static void zx279133_acl164_entry_build(const struct zx279133_acl164_rule *rule,
+ 
+ 	pri = spec->pri ? (spec->pri & 0x1fU) : 1U;
+ 
+-	/* r[0]=r32 .. r[7]=r39, verified against acl.py HGU_RESULT */
++	/* r[0]=r32 .. r[7]=r39, verified against mcode_133.bin PC 751/752/753/842/2247/2290 */
+ 	r[0] = (pri << 26) |
+ 	       (spec->drop ? BIT(25) : 0) |
++	       (spec->meter_en ? BIT(24) : 0) |
+ 	       (rule->stat_idx ? BIT(23) : 0) |
++	       (spec->qos_que_en ? BIT(21) : 0) |
+ 	       (spec->dscp_en ? BIT(20) : 0) |
+ 	       (spec->snat_port ? BIT(17) : 0) |
+ 	       (spec->dnat_port ? BIT(16) : 0) |
+@@ -824,9 +826,11 @@ static void zx279133_acl164_entry_build(const struct zx279133_acl164_rule *rule,
+ 
+ 	r[3] = (((u32)(rule->src_idx & 0x1ffU)) << 23) |
+ 	       (((u32)(rule->nh_idx & 0x1ffU)) << 14) |
+-	       (((u32)(spec->dscp_en ? spec->dscp : 0)) << 6);
++	       (((u32)(spec->dscp_en ? spec->dscp : 0)) << 6) |
++	       (((u32)(spec->qos_que_en ? (spec->qos_que & 0x1fU) : 0)) << 1);
+ 
+-	r[4] = ((u32)(rule->stat_idx & 0xfffU)) << 20;
++	r[4] = (((u32)(rule->stat_idx & 0xfffU)) << 20) |
++	       (((u32)(spec->meter_en ? (spec->meter_id & 0x3fU) : 0)) << 14);
+ 
+ 	r[5] = (((u32)(spec->out_que & 0x1ffU)) << 23) |
+ 	       (((u32)(spec->out_port & 0x3fU)) << 17);
+@@ -1416,6 +1420,10 @@ static int zx279133_acl164_rule_add_locked(struct zx279133_acl164_state *st,
+ 	}
+ 	if (spec->vlan_action > ZX279133_ACL164_VLAN_POP1_MOD_INNER)
+ 		return -EOPNOTSUPP;
++	if (spec->meter_en && spec->meter_id >= ZX279133_ACL164_METER_MAX)
++		return -EINVAL;
++	if (spec->qos_que_en && spec->qos_que >= ZX279133_ACL164_QOS_QUE_MAX)
++		return -EINVAL;
+ 	if ((spec->pppoe_encap && spec->pppoe_decap) ||
+ 	    (spec->pppoe_encap && !spec->pppoe_sid))
+ 		return -EINVAL;
+@@ -2198,6 +2206,12 @@ static int zx279133_acl164_show(struct seq_file *s, void *unused)
+ 			seq_printf(s, " pppoe=encap:%u", rule->spec.pppoe_sid);
+ 		else if (rule->spec.pppoe_decap)
+ 			seq_puts(s, " pppoe=decap");
++		if (rule->spec.meter_en)
++			seq_printf(s, " meter=%u(plcr=%u)", rule->spec.meter_id,
++				   rule->spec.meter_id +
++				   ZX279133_ACL164_METER_FLOW_BASE);
++		if (rule->spec.qos_que_en)
++			seq_printf(s, " que=%u", rule->spec.qos_que);
+ 		if (rule->in_ddr)
+ 			seq_printf(s, " ddr=%u", rule->ddr_bucket);
+ 		else
+diff --git a/drivers/net/ethernet/zte/zx279133-acl164.h b/drivers/net/ethernet/zte/zx279133-acl164.h
+index 1a3d661..2453a7e 100644
+--- a/drivers/net/ethernet/zte/zx279133-acl164.h
++++ b/drivers/net/ethernet/zte/zx279133-acl164.h
+@@ -30,6 +30,11 @@ struct zte_nppt;
+ #define ZX279133_ACL164_STAT49_BASE		0x9089U
+ #define ZX279133_ACL164_STAT49_DEPTH		3096U
+ 
++/* Verified PLCR flow range for ONU ACL #164 (SDT 252 flow IDs 64..127) */
++#define ZX279133_ACL164_METER_MAX		64U
++#define ZX279133_ACL164_METER_FLOW_BASE		64U
++#define ZX279133_ACL164_QOS_QUE_MAX		32U
++
+ /* Verified ERAM table depths */
+ #define ZX279133_ACL164_VLAN_DEPTH		1024U
+ #define ZX279133_ACL164_SRC_DEPTH		512U
+@@ -117,6 +122,8 @@ struct zx279133_acl164_rule_spec {
+ 
+ 	u8 out_port;
+ 	u16 out_que;
++	bool qos_que_en;
++	u8 qos_que;
+ 	u8 pri;
+ 	bool drop;
+ 
+@@ -146,6 +153,8 @@ struct zx279133_acl164_rule_spec {
+ 
+ 	bool dscp_en;
+ 	u8 dscp;
++	bool meter_en;
++	u8 meter_id;
+ 	bool pppoe_encap;
+ 	bool pppoe_decap;
+ 	u16 pppoe_sid;
+diff --git a/drivers/net/ethernet/zte/zx279133-meter.c b/drivers/net/ethernet/zte/zx279133-meter.c
+index d1cedc3..dff3091 100644
+--- a/drivers/net/ethernet/zte/zx279133-meter.c
++++ b/drivers/net/ethernet/zte/zx279133-meter.c
+@@ -10,7 +10,10 @@
+ 
+ #define METER_FAST_BUCKETS 32
+ #define METER_MAC_CLIENTS 32
+-#define METER_BUCKETS (METER_FAST_BUCKETS + 2 * METER_MAC_CLIENTS)
++#define METER_ACL164_FIRST (METER_FAST_BUCKETS + 2 * METER_MAC_CLIENTS)
++#define METER_ACL164_BUCKETS 64
++#define METER_ACL164_FLOW_BASE 64
++#define METER_BUCKETS (METER_ACL164_FIRST + METER_ACL164_BUCKETS)
+ #define METER_FLOW_BASE 192
+ 
+ struct meter_profile {
+@@ -44,8 +47,11 @@ static u16 meter_flow_id(unsigned int bucket)
+ {
+ 	if (bucket < METER_FAST_BUCKETS)
+ 		return METER_FLOW_BASE + bucket;
+-	bucket -= METER_FAST_BUCKETS;
+-	return (bucket & 1 ? 0x814 : 0x414) + bucket / 2;
++	if (bucket < METER_ACL164_FIRST) {
++		bucket -= METER_FAST_BUCKETS;
++		return (bucket & 1 ? 0x814 : 0x414) + bucket / 2;
++	}
++	return METER_ACL164_FLOW_BASE + (bucket - METER_ACL164_FIRST);
+ }
+ 
+ static bool meter_profile_equal(const struct zte_nppt_plcr_profile *a,
+@@ -71,7 +77,7 @@ static int meter_profile_restore(struct zx279133_eth *eth, u8 id, u32 *saved)
+ 
+ static int meter_binding_restore(struct zx279133_eth *eth, u16 id, u32 *saved)
+ {
+-	u32 actual[4];
++	u32 actual[4] = {};
+ 	int ret = zx279133_native_binding_words(eth, id, saved, true);
+ 
+ 	if (!ret)
+@@ -342,6 +348,16 @@ int zx279133_meter_mac_get(struct zx279133_meter_pool **pool,
+ 	return meter_get(pool, eth, wanted, NULL, 0, bucket, bucket + 1, out);
+ }
+ 
++int zx279133_meter_acl164_get(struct zx279133_meter_pool **pool,
++			      struct zx279133_eth *eth,
++			      const struct zte_nppt_plcr_profile *wanted,
++			      const void *scope, u32 action_index,
++			      struct zte_nppt_meter **out)
++{
++	return meter_get(pool, eth, wanted, scope, action_index,
++			 METER_ACL164_FIRST, METER_BUCKETS, out);
++}
++
+ bool zx279133_meter_profile_busy(struct zx279133_meter_pool *p, u8 id)
+ {
+ 	return p && id < ZTE_NPPT_PLCR_PROFILES && p->profiles[id].refs;
+@@ -370,6 +386,15 @@ u8 zte_nppt_meter_bucket(const struct zte_nppt_meter *m)
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_meter_bucket);
+ 
++u8 zte_nppt_meter_acl164_id(const struct zte_nppt_meter *m)
++{
++	if (WARN_ON_ONCE(!m || m->bucket < METER_ACL164_FIRST ||
++			 m->bucket >= METER_BUCKETS))
++		return 0;
++	return m->bucket - METER_ACL164_FIRST;
++}
++EXPORT_SYMBOL_GPL(zte_nppt_meter_acl164_id);
++
+ void zx279133_meter_destroy(struct zx279133_meter_pool *p)
+ {
+ 	kfree(p);
+diff --git a/drivers/net/ethernet/zte/zx279133-meter.h b/drivers/net/ethernet/zte/zx279133-meter.h
+index e67b291..10e6b4a 100644
+--- a/drivers/net/ethernet/zte/zx279133-meter.h
++++ b/drivers/net/ethernet/zte/zx279133-meter.h
+@@ -24,4 +24,9 @@ int zx279133_meter_mac_get(struct zx279133_meter_pool **pool,
+ 			   struct zx279133_eth *eth,
+ 			   const struct zte_nppt_plcr_profile *profile,
+ 			   u8 slot, bool download, struct zte_nppt_meter **out);
++int zx279133_meter_acl164_get(struct zx279133_meter_pool **pool,
++			      struct zx279133_eth *eth,
++			      const struct zte_nppt_plcr_profile *profile,
++			      const void *scope, u32 action_index,
++			      struct zte_nppt_meter **out);
+ #endif
+diff --git a/drivers/net/ethernet/zte/zx279133-native.c b/drivers/net/ethernet/zte/zx279133-native.c
+index 95bc4fe..7d3ed42 100644
+--- a/drivers/net/ethernet/zte/zx279133-native.c
++++ b/drivers/net/ethernet/zte/zx279133-native.c
+@@ -264,8 +264,11 @@ static int zx279133_plcr_binding_io(struct zx279133_eth *eth, u16 id,
+ 
+ 	if (id >= ZTE_NPPT_PLCR_FLOWS)
+ 		return -EINVAL;
+-	if (id < 128)
++	if (id < 128) {
++		if (!write)
++			words[0] = words[1] = words[2] = 0;
+ 		return zx279133_native_plcr_io(eth, id * 4 + 3, &words[3], write);
++	}
+ 	/* OEM se_plcr_init builds a mode-3 128-bit descriptor at this pool end.
+ 	 * Read the live configuration before using the driver's reserved region.
+ 	 */
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
+index cd75864..4d721bf 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -1682,6 +1682,22 @@ int zte_nppt_meter_get(struct zte_nppt *np,
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_meter_get);
+ 
++int zte_nppt_meter_acl164_get(struct zte_nppt *np,
++			      const struct zte_nppt_plcr_profile *profile,
++			      const void *scope, u32 action_index,
++			      struct zte_nppt_meter **meter)
++{
++	int ret = zte_nppt_native_ready(np);
++
++	if (ret)
++		return ret;
++	if (!meter)
++		return -EINVAL;
++	return zx279133_meter_acl164_get(&np->meters, np->eth, profile, scope,
++					 action_index, meter);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_meter_acl164_get);
++
+ int zte_nppt_meter_put(struct zte_nppt *np, struct zte_nppt_meter *meter)
+ {
+ 	int ret = zte_nppt_native_ready(np);
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index 36b0068..4a4c2d5 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -49,6 +49,10 @@ static bool acl164_pppoe_offload = true;
+ module_param(acl164_pppoe_offload, bool, 0644);
+ MODULE_PARM_DESC(acl164_pppoe_offload, "Offload PPPoE IPv4/IPv6 sessions on ONU ACL #164 via ERAM #116");
+ 
++static bool acl164_police_offload = true;
++module_param(acl164_police_offload, bool, 0644);
++MODULE_PARM_DESC(acl164_police_offload, "Offload byte-rate tc police meters on ONU ACL #164 via PLCR SDT 252 (flows 64..127)");
++
+ static bool zx279133_vlan_enabled(struct zte_nppt *np)
+ {
+ 	struct zte_nppt_info info;
+@@ -139,8 +143,10 @@ struct zx279133_flow_data {
+ 	u8 vlan_out_cnt;
+ 	bool vlan_modified;
+ 	u8 traffic_class;
++	u8 out_que;
+ 	bool vlan_push;
+ 	bool traffic_class_set;
++	bool out_que_set;
+ };
+ 
+ /* Parsed rule identity; compare fields, never structure padding. */
+@@ -1360,9 +1366,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 			data->vlan_tci = data->vlan.tci;
+ 			break;
+ 		case FLOW_ACTION_POLICE:
+-			if (!READ_ONCE(experimental_police)) {
++			if (acl164_on ? !READ_ONCE(acl164_police_offload) :
++					!READ_ONCE(experimental_police)) {
+ 				NL_SET_ERR_MSG_MOD(f->common.extack,
+-						   "NPPT police requires experimental_police and calibrated token units");
++						   "NPPT police requires policer offload enabled and calibrated token units");
+ 				return -EOPNOTSUPP;
+ 			}
+ 			if (data->police_set || act->police.rate_pkt_ps ||
+@@ -1387,9 +1394,19 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 			data->police_set = true;
+ 			break;
+ 		case FLOW_ACTION_PRIORITY:
+-			NL_SET_ERR_MSG_MOD(f->common.extack,
+-					   "NPPT egress queue mapping is not implemented");
+-			return -EOPNOTSUPP;
++			if (!acl164_on) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "NPPT egress queue mapping is not implemented");
++				return -EOPNOTSUPP;
++			}
++			if (data->out_que_set || act->priority > 7) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "ONU ACL164 egress queue priority must be 0..7");
++				return -EOPNOTSUPP;
++			}
++			data->out_que = act->priority;
++			data->out_que_set = true;
++			break;
+ 		default:
+ 			NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported flow action");
+ 			return -EOPNOTSUPP;
+@@ -1565,6 +1582,8 @@ static bool zx279133_flow_spec_equal(const struct zx279133_flow_spec *a,
+ 	       !memcmp(a->data.vlan_out, b->data.vlan_out, sizeof(a->data.vlan_out)) &&
+ 	       a->data.traffic_class == b->data.traffic_class &&
+ 	       a->data.traffic_class_set == b->data.traffic_class_set &&
++	       a->data.out_que == b->data.out_que &&
++	       a->data.out_que_set == b->data.out_que_set &&
+ 	       !memcmp(&a->xlate, &b->xlate, sizeof(a->xlate)) &&
+ 	       a->ingress == b->ingress && a->egress == b->egress &&
+ 	       a->gemport == b->gemport && a->pppoe_sid == b->pppoe_sid &&
+@@ -1892,19 +1911,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 	}
+ 
+ 	if (!refuse_pppoe) {
+-		if (data->police_set) {
+-			if (pppoe_sid) {
+-				refuse_pppoe = true;
+-			} else {
+-				NL_SET_ERR_MSG_MOD(f->common.extack,
+-						   "ONU ACL164 backend does not offload policers yet");
+-				return -EOPNOTSUPP;
+-			}
+-		} else if (pppoe_sid &&
+-			   (zx279133_acl164_has_zero_egress_vid(data) ||
+-			    spec.vlan_action == ZX279133_ACL164_VLAN_PUSH2 ||
+-			    spec.vlan_action == ZX279133_ACL164_VLAN_PUSH1_MOD_INNER ||
+-			    spec.vlan_action == ZX279133_ACL164_VLAN_POP1_MOD_INNER)) {
++		if (pppoe_sid &&
++		    (zx279133_acl164_has_zero_egress_vid(data) ||
++		     spec.vlan_action == ZX279133_ACL164_VLAN_PUSH2 ||
++		     spec.vlan_action == ZX279133_ACL164_VLAN_PUSH1_MOD_INNER ||
++		     spec.vlan_action == ZX279133_ACL164_VLAN_POP1_MOD_INNER)) {
+ 			refuse_pppoe = true;
+ 		} else {
+ 			ret = zx279133_acl164_out_port(egress, gemport,
+@@ -2167,6 +2178,43 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 		spec.dscp_en = true;
+ 		spec.dscp = data->traffic_class;
+ 	}
++	if (data->out_que_set) {
++		spec.qos_que_en = true;
++		spec.qos_que = data->out_que;
++	}
++	if (data->police_set) {
++		struct zte_nppt_plcr_timing timing;
++
++		ret = zte_nppt_native_plcr_timing_get(offload->np, &timing);
++		if (ret) {
++			mutex_unlock(&offload->lock);
++			kfree(entry);
++			return ret;
++		}
++		if (timing.time_count != 344000 ||
++		    timing.packet_length != 1000 ||
++		    timing.packet_offset != 24 ||
++		    timing.loose_length != 16000) {
++			mutex_unlock(&offload->lock);
++			kfree(entry);
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "ONU ACL164 policer timing requires recalibration");
++			return -EOPNOTSUPP;
++		}
++		ret = zte_nppt_meter_acl164_get(offload->np, &data->police,
++						dev_net(block->ndev),
++						data->police_index,
++						&entry->meter);
++		if (ret) {
++			mutex_unlock(&offload->lock);
++			kfree(entry);
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "ONU ACL164 policer allocation/programming failed");
++			return ret;
++		}
++		spec.meter_en = true;
++		spec.meter_id = zte_nppt_meter_acl164_id(entry->meter);
++	}
+ 
+ 	/* STAT #49 counts wire bytes at PC 752 before egress VLAN editing. */
+ 	entry->wan_vlan = data->vlan.tagged;
+@@ -2176,6 +2224,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 
+ 	ret = zx279133_acl164_mac50_add_np(offload->np, spec.new_dmac, out_port);
+ 	if (ret) {
++		if (entry->meter) {
++			if (zte_nppt_meter_put(offload->np, entry->meter))
++				zte_nppt_meter_abandon(offload->np, entry->meter);
++			entry->meter = NULL;
++		}
+ 		mutex_unlock(&offload->lock);
+ 		kfree(entry);
+ 		NL_SET_ERR_MSG_MOD(f->common.extack,
+@@ -2188,6 +2241,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 	ret = zx279133_acl164_rule_add(offload->np, &spec, &rule_id);
+ 	if (ret) {
+ 		zx279133_acl164_mac50_del_np(offload->np, entry->acl164_dmac);
++		if (entry->meter) {
++			if (zte_nppt_meter_put(offload->np, entry->meter))
++				zte_nppt_meter_abandon(offload->np, entry->meter);
++			entry->meter = NULL;
++		}
+ 		mutex_unlock(&offload->lock);
+ 		kfree(entry);
+ 		NL_SET_ERR_MSG_MOD(f->common.extack,
+@@ -2200,6 +2258,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+ 	if (ret) {
+ 		zx279133_acl164_rule_del(offload->np, rule_id);
+ 		zx279133_acl164_mac50_del_np(offload->np, entry->acl164_dmac);
++		if (entry->meter) {
++			if (zte_nppt_meter_put(offload->np, entry->meter))
++				zte_nppt_meter_abandon(offload->np, entry->meter);
++			entry->meter = NULL;
++		}
+ 		mutex_unlock(&offload->lock);
+ 		kfree(entry);
+ 		NL_SET_ERR_MSG_MOD(f->common.extack,
+@@ -2739,6 +2802,19 @@ static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
+ 		if (!ret && want_stats)
+ 			zx279133_acl164_counter_apply(entry, &entry->final_stats,
+ 						      raw_packets, raw_bytes);
++		if (entry->meter) {
++			ret = zte_nppt_meter_put(offload->np, entry->meter);
++			if (ret) {
++				if (ret == -ENETDOWN) {
++					zte_nppt_meter_abandon(offload->np,
++							       entry->meter);
++				} else {
++					entry->stale = true;
++					return ret;
++				}
++			}
++			entry->meter = NULL;
++		}
+ 		zx279133_flow_entry_unindex(offload, entry);
+ 		if (entry->acl164_mac50) {
+ 			int mac_ret = zx279133_acl164_mac50_del_np(offload->np,
+diff --git a/include/linux/zte_nppt_native.h b/include/linux/zte_nppt_native.h
+index e8e121d..cebe365 100644
+--- a/include/linux/zte_nppt_native.h
++++ b/include/linux/zte_nppt_native.h
+@@ -324,10 +324,15 @@ int zte_nppt_meter_get(struct zte_nppt *np,
+ 		       const struct zte_nppt_plcr_profile *profile,
+ 		       const void *scope, u32 action_index,
+ 		       struct zte_nppt_meter **meter);
++int zte_nppt_meter_acl164_get(struct zte_nppt *np,
++			      const struct zte_nppt_plcr_profile *profile,
++			      const void *scope, u32 action_index,
++			      struct zte_nppt_meter **meter);
+ int zte_nppt_meter_put(struct zte_nppt *np, struct zte_nppt_meter *meter);
+ /* Failed installation with no live HW rule: transfer cleanup back to NPU. */
+ void zte_nppt_meter_abandon(struct zte_nppt *np, struct zte_nppt_meter *meter);
+ u8 zte_nppt_meter_bucket(const struct zte_nppt_meter *meter);
++u8 zte_nppt_meter_acl164_id(const struct zte_nppt_meter *meter);
+ int zte_nppt_meter_mac_get(struct zte_nppt *np,
+ 			   const struct zte_nppt_plcr_profile *profile,
+ 			   u8 slot, bool download, struct zte_nppt_meter **out);

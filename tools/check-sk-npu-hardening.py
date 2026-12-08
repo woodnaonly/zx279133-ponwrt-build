@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check the ZX279133 NPU hardening invariants (C-01..C-20) on a kernel tree.
+"""Check the ZX279133 NPU hardening invariants (C-01..C-27) on a kernel tree.
 
 Every check reads the prepared kernel tree that is about to be compiled and
 verifies a specific datapath, ACL #164, PON SerDes, 9132 switch, DTS or
@@ -32,6 +32,7 @@ TREE_FILES = [
     f"{ZTE_ETH}/zx279133-lan.h",
     f"{ZTE_ETH}/zx279133-switch.c",
     f"{ZTE_ETH}/zx279133-idm.c",
+    f"{ZTE_ETH}/zx279133-meter.c",
     f"{ZTE_ETH}/zx279133-native.c",
     f"{ZTE_ETH}/zx279133-host.c",
     f"{ZTE_ETH}/zx279133-netdev.c",
@@ -267,6 +268,7 @@ def check_tree(tree: Path, report: Report):
     lan_h = load(f"{ZTE_ETH}/zx279133-lan.h")
     switch_c = load(f"{ZTE_ETH}/zx279133-switch.c")
     idm_c = load(f"{ZTE_ETH}/zx279133-idm.c")
+    meter_c = load(f"{ZTE_ETH}/zx279133-meter.c")
     native_c = load(f"{ZTE_ETH}/zx279133-native.c")
     host_c = load(f"{ZTE_ETH}/zx279133-host.c")
     netdev_c = load(f"{ZTE_ETH}/zx279133-netdev.c")
@@ -280,6 +282,7 @@ def check_tree(tree: Path, report: Report):
     onu_hash_h_code = strip_c_comments(onu_hash_h)
     lan_h_code = strip_c_comments(lan_h)
     idm_code = strip_c_comments(idm_c)
+    meter_code = strip_c_comments(meter_c)
     netdev_code = strip_c_comments(netdev_c)
     pon_h_code = strip_c_comments(pon_serdes_h)
 
@@ -295,16 +298,19 @@ def check_tree(tree: Path, report: Report):
         "zx279133_dev_has_ppp_rcu is missing or does not inspect ARPHRD_PPP/uppers on ingress+egress",
     )
 
-    # C-01b: ACL164 downstream PPPoE peer validation
+    # C-01b: ACL164 downstream PPPoE peer validation & decap pairing
     replace_fn = extract_function(offload, "zx279133_acl164_flow_replace")
     pv_pos = replace_fn.find("zx279133_flow_peer_validate(") if replace_fn else -1
+    c01b_tail = replace_fn[pv_pos:] if pv_pos >= 0 else ""
     report.require(
         replace_fn is not None
         and pv_pos >= 0
         and re.search(r"if\s*\([^)]*\bpeer->pppoe\b[^)]*\)[\s\S]*?-EOPNOTSUPP",
-                      replace_fn[pv_pos:]) is not None,
-        "C-01b: zx279133_acl164_flow_replace blocks downstream PPPoE via peer validation",
-        "zx279133_acl164_flow_replace must validate the upstream peer and reject peer->pppoe",
+                      c01b_tail) is not None
+        and re.search(r"if\s*\([^)]*\bpeer->pppoe\b[^)]*\)[\s\S]*?spec\.pppoe_decap\s*=\s*true\s*;",
+                      c01b_tail) is not None,
+        "C-01b: zx279133_acl164_flow_replace guards downstream PPPoE via peer validation and ERAM #116 decap",
+        "zx279133_acl164_flow_replace must validate upstream peer and attach spec.pppoe_decap or reject peer->pppoe",
     )
 
     # C-02: IPv6 SPA CRC Mode-1
@@ -700,8 +706,8 @@ def check_tree(tree: Path, report: Report):
     )
     c24_parser_ok = (
         parser_fn is not None
-        and "0x00470000U" in parser_fn
-        and "0x00270000U" in parser_fn
+        and "0x004f0000U" in parser_fn
+        and "0x002f0000U" in parser_fn
         and "0x0fff00ffU" in parser_fn
         and "ZX279133_ACL164_SUBTBL_V4_VLAN_CFG_CMD" in parser_fn
         and "ZX279133_ACL164_SUBTBL_V6_VLAN_CFG_CMD" in parser_fn
@@ -710,6 +716,100 @@ def check_tree(tree: Path, report: Report):
         c24_dedup_ok and c24_parser_ok,
         "C-24: ACL #164 ERAM #111 uses refcounted dedup and 4-subtable VLAN SE masks",
         f"dedup={c24_dedup_ok} parser={c24_parser_ok}",
+    )
+
+    # C-25: ERAM #116 64-bit RMW, refcounted dedup, key isolation, and entry packing
+    eram64_fn = extract_function(np_c, "zx279133_eram_write64")
+    subkey_fn = extract_function(acl164, "zx279133_acl164_subkey_build")
+    entry_fn = extract_function(acl164, "zx279133_acl164_entry_build")
+    c25_rmw_ok = (
+        holds_np_ind_lock(eram64_fn)
+        and "__zx279133_smmu0_read(" in eram64_fn
+        and "__zx279133_smmu0_write(" in eram64_fn
+    )
+    c25_dedup_ok = (
+        "pppoe_slots[" in acl164_code
+        and re.search(r"pppoe_slots\[[^\]]+\]\.refcount\+\+", acl164_code) is not None
+        and re.search(r"--\w*->?pppoe_slots\[[^\]]+\]\.refcount", acl164_code) is not None
+        and "zx279133_acl164_pppoe_key_equal" in acl164_code
+    )
+    c25_key_ok = (
+        subkey_fn is not None
+        and "spec->pppoe_decap" in subkey_fn
+        and "ZX279133_ACL164_KEY_PPPOE" in subkey_fn
+        and entry_fn is not None
+        and "rule->pppoe_idx ? BIT(10)" in entry_fn
+        and re.search(r"rule->pppoe_idx\s*&\s*0x3fU?\s*\)+\s*<<\s*26", entry_fn) is not None
+    )
+    report.require(
+        c25_rmw_ok and c25_dedup_ok and c25_key_ok,
+        "C-25: ACL #164 ERAM #116 PPPoE uses locked 64-bit RMW, refcounted dedup, and decap key isolation",
+        f"rmw={c25_rmw_ok} dedup={c25_dedup_ok} key_pack={c25_key_ok}",
+    )
+
+    # C-26: QinQ 6-subtable SE parser, CVLAN dissector, 11 VLAN actions, and PPPoE encap guards
+    rule_add_fn = extract_function(acl164, "zx279133_acl164_rule_add_locked")
+    c26_parser_ok = (
+        parser_fn is not None
+        and "0x004f0fffU" in parser_fn
+        and "0x002f0fffU" in parser_fn
+        and "ZX279133_ACL164_SUBTBL_V4_QINQ_CFG_CMD" in parser_fn
+        and "ZX279133_ACL164_SUBTBL_V6_QINQ_CFG_CMD" in parser_fn
+        and subkey_fn is not None
+        and "ZX279133_ACL164_VLAN_TAG_CNT_QINQ" in subkey_fn
+    )
+    c26_offload_ok = (
+        parse_fn is not None
+        and "FLOW_DISSECTOR_KEY_CVLAN" in parse_fn
+        and replace_fn is not None
+        and all(act in replace_fn for act in (
+            "ZX279133_ACL164_VLAN_PUSH2",
+            "ZX279133_ACL164_VLAN_POP2",
+            "ZX279133_ACL164_VLAN_MOD_BOTH",
+            "ZX279133_ACL164_VLAN_POP1_MOD_INNER",
+        ))
+    )
+    c26_pppoe_guard_ok = (
+        rule_add_fn is not None
+        and "spec->pppoe_encap" in rule_add_fn
+        and "ZX279133_ACL164_VLAN_PUSH2" in rule_add_fn
+        and "ZX279133_ACL164_VLAN_PUSH1_MOD_INNER" in rule_add_fn
+        and "ZX279133_ACL164_VLAN_POP1_MOD_INNER" in rule_add_fn
+    )
+    report.require(
+        c26_parser_ok and c26_offload_ok and c26_pppoe_guard_ok,
+        "C-26: ACL #164 QinQ configures 6-subtable SE inner VID masks, CVLAN actions, and PPPoE encap guards",
+        f"parser={c26_parser_ok} offload={c26_offload_ok} pppoe_guard={c26_pppoe_guard_ok}",
+    )
+
+    # C-27: ACL #164 hardware policer (PLCR flows 64..127), QoS queue override, and meter teardown
+    plcr_io_fn = extract_function(native_c, "zx279133_plcr_binding_io")
+    remove_fn = extract_function(offload, "zx279133_flow_entry_remove")
+    c27_meter_ok = (
+        "METER_ACL164_FLOW_BASE" in meter_code
+        and "zx279133_meter_acl164_get" in meter_code
+        and plcr_io_fn is not None
+        and "words[0] = words[1] = words[2] = 0" in plcr_io_fn
+    )
+    c27_pack_ok = (
+        entry_fn is not None
+        and "spec->meter_en ? BIT(24)" in entry_fn
+        and re.search(r"spec->meter_id\s*&\s*0x3fU?\s*\)+\s*:\s*0\s*\)+\s*<<\s*14", entry_fn) is not None
+        and "spec->qos_que_en ? BIT(21)" in entry_fn
+        and re.search(r"spec->qos_que\s*&\s*0x1fU?\s*\)+\s*:\s*0\s*\)+\s*<<\s*1", entry_fn) is not None
+    )
+    acl_rm_pos = remove_fn.find("if (entry->acl164)") if remove_fn else -1
+    acl_rm_body = remove_fn[acl_rm_pos:acl_rm_pos + 1600] if acl_rm_pos >= 0 else ""
+    c27_offload_ok = (
+        replace_fn is not None
+        and "zte_nppt_meter_acl164_get(" in replace_fn
+        and "spec.qos_que_en = true;" in replace_fn
+        and "zte_nppt_meter_put(" in acl_rm_body
+    )
+    report.require(
+        c27_meter_ok and c27_pack_ok and c27_offload_ok,
+        "C-27: ACL #164 hardware policer (PLCR 64..127) and QoS queue override pack bits cleanly and release meter leases",
+        f"meter={c27_meter_ok} pack={c27_pack_ok} offload={c27_offload_ok}",
     )
 
 
@@ -759,7 +859,7 @@ def main(argv=None) -> int:
     if args.repo is not None:
         check_repo(args.repo, report)
 
-    write_summary(report, "ZX279133 NPU hardening invariants (C-01..C-24)",
+    write_summary(report, "ZX279133 NPU hardening invariants (C-01..C-27)",
                   tree_fingerprint(tree, TREE_FILES))
 
     if report.failures:

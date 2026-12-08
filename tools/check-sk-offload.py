@@ -15,7 +15,8 @@ PROFILE = ROOT / 'configs/sk-d840n-offload.config'
 PACKAGES = ('tc-tiny', 'nftables', 'firewall4')
 KCONFIGS = ('net/Kconfig', 'net/netfilter/Kconfig',
             'net/ipv4/netfilter/Kconfig', 'net/ipv6/netfilter/Kconfig',
-            'net/sched/Kconfig', 'drivers/net/Kconfig')
+            'net/sched/Kconfig', 'drivers/net/Kconfig',
+            'drivers/crypto/Kconfig')
 
 
 def required_symbols(profile=PROFILE):

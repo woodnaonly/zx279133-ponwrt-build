@@ -36,8 +36,10 @@ class OffloadTests(unittest.TestCase):
         self.assertTrue({'NETFILTER_INGRESS', 'NF_FLOW_TABLE', 'NF_FLOW_TABLE_INET',
                          'NFT_FLOW_OFFLOAD', 'NET_SCHED', 'NET_CLS_ACT', 'NET_CLS_FLOWER',
                          'NET_SCH_INGRESS', 'NET_XGRESS', 'NET_ACT_MIRRED', 'NET_ACT_PEDIT',
-                         'NET_ACT_CSUM', 'NF_SOCKET_IPV4', 'NF_SOCKET_IPV6', 'NFT_SOCKET',
-                         'NF_TPROXY_IPV4', 'NF_TPROXY_IPV6', 'NFT_TPROXY', 'TUN'} <= required)
+                         'NET_ACT_CSUM', 'NET_ACT_POLICE', 'NET_ACT_SKBEDIT',
+                         'NF_SOCKET_IPV4', 'NF_SOCKET_IPV6', 'NFT_SOCKET',
+                         'NF_TPROXY_IPV4', 'NF_TPROXY_IPV6', 'NFT_TPROXY', 'TUN',
+                         'CRYPTO_HW', 'CRYPTO_DEV_ZX279133_IPSEC'} <= required)
         self.assertNotIn('NET_ACT_CT', required)  # No unsupported action is implied by enabling TC.
 
     def test_profile_rejects_empty_module_unknown_and_duplicate_lines(self):
