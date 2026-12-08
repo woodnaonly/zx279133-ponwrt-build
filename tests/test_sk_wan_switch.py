@@ -172,6 +172,14 @@ class SwitchTests(unittest.TestCase):
         self.assertIn("option device 'eth0'", net)
         self.assertIn("option disabled '1'", net)
 
+    def test_apply_device_none_disables_wan2_and_passes_verify(self):
+        """Applying --device none must verify wan2 is disabled instead of expecting device 'none'."""
+        proc = self.apply("--device", "none", "--primary", "wan")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        net = self.board.config_text("network")
+        self.assertIn("option disabled '1'", net)
+        self.assertNotIn("option device 'none'", net)
+
     # ---- the management port ----
 
     def test_the_management_port_is_found(self):

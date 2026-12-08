@@ -36,7 +36,7 @@ function hasClass(node, cls) {
 
 function fixture(scenario) {
 	const modules = {}, maps = [], polls = [], execCalls = [], uciCalls = [];
-	const pkgConfigs = {network: scenario.network || {}, pon: scenario.ponUci || {}};
+	const pkgConfigs = {network: scenario.network || {}, pon: scenario.ponUci || {}, sk_wan: scenario.skWan || {}};
 	let addSeq = 0;
 	const uci = {
 		load: async () => {},
@@ -73,7 +73,7 @@ function fixture(scenario) {
 			if (args[0] === '/usr/libexec/sk-cpu-freq') {
 				return {code: 0, stdout: scenario.cpuExec || JSON.stringify(cpuReply), stderr: ''};
 			}
-			return {code: 0, stdout: scenario.exec || JSON.stringify(wanStatus), stderr: ''};
+			return {code: 0, stdout: typeof scenario.exec === 'function' ? scenario.exec(args) : (scenario.exec || JSON.stringify(wanStatus)), stderr: ''};
 		}
 		if (object === 'luci-rpc' && method === 'getHostHints') return scenario.hints || {'84:47:09:5b:bd:2c': {ipaddrs: ['192.168.9.25'], ip6addrs: []}};
 		if (object === 'uci' && method === 'commit') { uciCalls.push(['commit', args[0]]); return {}; }
@@ -86,6 +86,7 @@ function fixture(scenario) {
 		L: {url: x => '/cgi-bin/luci/' + x, resource: x => '/luci-static/resources/' + x,
 			hasViewPermission: () => scenario.writable !== false, toArray: x => x == null ? [] : [].concat(x)},
 		document: {head: new Element('head'), querySelector() { return null; }},
+		window: scenario.confirm ? {confirm: scenario.confirm} : undefined,
 		TextEncoder, JSON, Object, String, Array, Promise, Blob, URL, setTimeout, setInterval, clearInterval
 	});
 	function load(name) {
@@ -321,5 +322,185 @@ assert.equal(views.length, 9);
 		assert.deepEqual(opt.deps, wantDeps, `config.js option ${optName} depends mismatch`);
 	}
 
-	console.log(`PASS: ${renders} view renders, menu routes, refresh, protocol discovery, cpufreq control, read-only and credential redaction`);
+	// ZWRT round-7: wanport.js hardware panel visualization, tri-state roles, mgmt guard, confirm flow & read-only
+	function findAll(node, pred, out = []) {
+		if (!(node instanceof Element)) return out;
+		if (pred(node)) out.push(node);
+		for (const child of node.children) findAll(child, pred, out);
+		return out;
+	}
+	function nodeHasClass(node, cls) {
+		return node instanceof Element && String((node.attrs && node.attrs.class) || '').split(/\s+/).includes(cls);
+	}
+	const wpPonLive = {
+		...state,
+		pon: {software_state: 'O5', optical: {rx_los: false}},
+		ports: [
+			{name: 'eth0', carrier: true, speed_mbps: 1000},
+			{name: 'lan1', carrier: true, speed_mbps: 2500},
+			{name: 'lan2', carrier: false, speed_mbps: null},
+			{name: 'lan3', carrier: true, speed_mbps: 1000},
+			{name: 'lan4', carrier: true, speed_mbps: 1000}
+		]
+	};
+	const wpInitialStatus = {
+		ok: true,
+		wan1: {device: 'eth0', proto: 'dhcp', metric: '10', up: true},
+		wan2: {device: 'lan2', proto: 'dhcp', metric: '20', up: false, disabled: ''},
+		bridge: ['lan1', 'lan3', 'lan4'],
+		primary: 'wan',
+		adaptive: {auto: '1', exclude: ''},
+		npu: {wan_ports: 'eth0 lan2', wan_type: 'N'},
+		mgmt_port: 'lan1',
+		pending: false,
+		confirmed: false
+	};
+	let wpCurrentStatus = JSON.parse(JSON.stringify(wpInitialStatus));
+	const wpTest = fixture({
+		pon: wpPonLive,
+		skWan: {wan: {auto: '1', primary: 'wan', exclude: ''}},
+		exec: (args) => {
+			const sub = args[1] && args[1][0];
+			if (sub === 'status') return JSON.stringify(wpCurrentStatus);
+			if (sub === 'apply-wan2') {
+				const argv = args[1];
+				const dev = argv[argv.indexOf('--device') + 1];
+				const proto = argv.includes('--proto') ? argv[argv.indexOf('--proto') + 1] : 'dhcp';
+				const primary = argv.includes('--primary') ? argv[argv.indexOf('--primary') + 1] : 'wan';
+				wpCurrentStatus = {
+					...wpCurrentStatus,
+					wan2: {...wpCurrentStatus.wan2, device: dev === 'none' ? '' : dev, proto},
+					primary,
+					pending: true
+				};
+				return JSON.stringify({ok: true});
+			}
+			if (sub === 'confirm') {
+				wpCurrentStatus = {...wpCurrentStatus, pending: false, confirmed: true};
+				return JSON.stringify({ok: true});
+			}
+			return JSON.stringify({ok: true});
+		}
+	});
+	const wpPage = wpTest.load('view/skd840n/wanport');
+	const wpDom = await wpPage.render(await wpPage.load());
+
+	// 1. 5-port hardware panel rendering, live speeds & connected pill
+	const portCards = () => findAll(wpDom, n => n.tag === 'button' && nodeHasClass(n, 'skd-wp-port'));
+	assert.equal(portCards().length, 5, 'wanport must render 5 hardware port cards');
+	const cardTexts = portCards().map(content);
+	assert.match(cardTexts[0], /PON \[光口\].*WAN1 \(主\) · 已连接/);
+	assert.match(cardTexts[1], /LAN1 \[2\.5G\].*2500M 已连接/);
+	assert.match(cardTexts[2], /LAN2 \[1G\].*未连接/);
+	assert.match(cardTexts[3], /LAN3 \[1G\].*1000M 已连接/);
+	assert.match(cardTexts[4], /LAN4 \[1G\].*1000M 已连接/);
+	assert.ok(hasClass(portCards()[0], 'skd-wp-jack--active'), 'PON SC jack must glow when optical/wan1 active');
+	assert.ok(hasClass(portCards()[1], 'skd-wp-led--amber') && hasClass(portCards()[1], 'skd-wp-led--green'), 'connected RJ45 must light amber+green LEDs');
+	assert.ok(hasClass(portCards()[2], 'skd-wp-led--off'), 'disconnected RJ45 must show off LEDs');
+	const wpText = content(wpDom);
+	assert.match(wpText, /4\/5 口已连接/, 'panel pill must show dynamic connected port count');
+	assert.ok(!/NaN|undefined|已生效/.test(wpText), 'wanport must not render invalid text');
+
+	// 2. Clicking a port card highlights both card (.skd-wp-port--selected) and matching table row (.skd-wp-row--highlight)
+	const tableRows = () => findAll(wpDom, n => n.tag === 'tbody')[0].children;
+	const rowSegBtns = (idx) => findAll(tableRows()[idx], n => n.tag === 'button' && nodeHasClass(n, 'skd-wp-seg-btn'));
+	portCards()[3].handlers.click();
+	assert.ok(nodeHasClass(portCards()[3], 'skd-wp-port--selected'), 'clicked port card must gain .skd-wp-port--selected');
+	assert.ok(nodeHasClass(tableRows()[3], 'skd-wp-row--highlight'), 'matching table row must gain .skd-wp-row--highlight');
+	assert.ok(!nodeHasClass(tableRows()[1], 'skd-wp-row--highlight'), 'non-selected row must not be highlighted');
+	portCards()[3].handlers.click();
+	assert.ok(!nodeHasClass(portCards()[3], 'skd-wp-port--selected'), 'second click toggles port selection off');
+
+	// 3. Management port (lan1) disables blind-plug; switching lan1 to WAN triggers .skd-wp-warn-box
+	assert.equal(rowSegBtns(1)[1].disabled, true, 'mgmt port (lan1) must disable 智能盲插 button');
+	assert.equal(findAll(wpDom, n => nodeHasClass(n, 'skd-wp-warn-box')).length, 0, 'no mgmt warning before selecting lan1 as WAN');
+	rowSegBtns(1)[2].handlers.click();
+	const warnBoxes = findAll(wpDom, n => nodeHasClass(n, 'skd-wp-warn-box'));
+	assert.equal(warnBoxes.length, 1, 'switching mgmt port (lan1) to WAN must show .skd-wp-warn-box');
+	assert.match(content(warnBoxes[0]), /LAN1.*管理/);
+
+	// 4. Single-select WAN2 mutual exclusion & LAN/blind calculation -> savePolicy + applyWan2 arguments
+	// Switch lan3 to WAN: exits lan1/lan2 from WAN2 automatically; switch lan4 to LAN; switch primary to wan2
+	rowSegBtns(3)[2].handlers.click();
+	assert.equal(findAll(wpDom, n => nodeHasClass(n, 'skd-wp-warn-box')).length, 0, 'moving WAN2 off lan1 clears mgmt warning');
+	assert.ok(nodeHasClass(rowSegBtns(3)[2], 'skd-wp-seg-btn--wan'), 'lan3 becomes active WAN2');
+	assert.ok(!nodeHasClass(rowSegBtns(2)[2], 'skd-wp-seg-btn--wan'), 'lan2 automatically exits WAN2');
+	assert.ok(nodeHasClass(rowSegBtns(2)[1], 'skd-wp-seg-btn--blind'), 'lan2 returns to 智能盲插');
+	rowSegBtns(4)[0].handlers.click();
+	assert.ok(nodeHasClass(rowSegBtns(4)[0], 'skd-wp-seg-btn--lan'), 'lan4 switches to LAN');
+	const wpSelects = findAll(wpDom, n => n.tag === 'select');
+	wpSelects[0].value = 'wan2';
+	wpSelects[0].handlers.change();
+
+	wpTest.uciCalls.length = 0;
+	wpTest.execCalls.length = 0;
+	const wpApplyBtn = findButton(wpDom, '保存并应用');
+	wpApplyBtn.handlers.click();
+	await new Promise(r => setTimeout(r, 20));
+	assert.deepEqual(wpTest.uciCalls, [
+		['set', 'sk_wan', 'wan', 'auto', '1'],
+		['set', 'sk_wan', 'wan', 'exclude', 'lan1 lan4'],
+		['save'],
+		['commit', 'sk_wan']
+	], 'savePolicy must persist auto=1 and exclude="lan1 lan4" (mgmt + explicit LAN)');
+	const applyCall = wpTest.execCalls.find(c => c[0] === '/usr/libexec/sk-wan-switch' && c[1][0] === 'apply-wan2');
+	assert.ok(applyCall, 'apply-wan2 must be invoked');
+	assert.deepEqual(Array.from(applyCall[1]), ['apply-wan2', '--device', 'lan3', '--proto', 'dhcp', '--primary', 'wan2']);
+
+	// 5. After apply, confirm button enters 90s countdown and clicking invokes confirm
+	const wpConfirmBtn = findButton(wpDom, '确认保留');
+	assert.equal(wpConfirmBtn.disabled, false, 'confirm button must be enabled during 90s countdown');
+	assert.match(content(wpConfirmBtn), /确认保留\s*\(90秒\)/, 'confirm button must display 90s countdown');
+	wpTest.execCalls.length = 0;
+	wpConfirmBtn.handlers.click();
+	await new Promise(r => setTimeout(r, 20));
+	const confirmCall = wpTest.execCalls.find(c => c[0] === '/usr/libexec/sk-wan-switch' && c[1][0] === 'confirm');
+	assert.ok(confirmCall, 'clicking 确认保留 must invoke sk-wan-switch confirm');
+	assert.equal(wpConfirmBtn.disabled, true, 'confirm button disables again after confirmation');
+	assert.equal(wpConfirmBtn.textContent, '确认保留');
+
+	// 6. Disabling global blind-plug switch disables 智能盲插 on all non-WAN (and all) electric ports
+	const autoCheckbox = findAll(wpDom, n => n.tag === 'input' && n.attrs.type === 'checkbox')[0];
+	assert.ok(autoCheckbox && autoCheckbox.checked === true, 'global blind-plug switch starts enabled');
+	autoCheckbox.checked = false;
+	autoCheckbox.handlers.change();
+	for (const idx of [1, 2, 3, 4]) {
+		assert.equal(rowSegBtns(idx)[1].disabled, true, `port row ${idx} must disable 智能盲插 when global guard is off`);
+	}
+	assert.ok(nodeHasClass(rowSegBtns(2)[0], 'skd-wp-seg-btn--lan'), 'non-WAN port falls back to LAN when global blind-plug is off');
+
+	// 7. Bottom default-collapsed <details class="skd-fold"> technical drawer contains NPPT & bridge info
+	const folds = findAll(wpDom, n => n.tag === 'details' && nodeHasClass(n, 'skd-fold'));
+	assert.equal(folds.length, 1, 'wanport must render bottom <details class="skd-fold"> technical drawer');
+	assert.ok(!folds[0].attrs.open, 'technical drawer must be collapsed by default');
+	const foldText = content(folds[0]);
+	assert.match(foldText, /NPPT/, 'technical drawer must include NPPT info');
+	assert.match(foldText, /eth0 lan2/, 'technical drawer must display npu.wan_ports');
+	assert.match(foldText, /桥内网口.*lan1、lan3、lan4/, 'technical drawer must display bridge ports');
+
+	// 8. Read-only account (writable: false) locks switch, selects, all tri-state buttons and all 4 footer actions
+	const roWpTest = fixture({
+		pon: wpPonLive,
+		skWan: {wan: {auto: '1', primary: 'wan', exclude: ''}},
+		exec: JSON.stringify(wpInitialStatus),
+		writable: false
+	});
+	const roWpPage = roWpTest.load('view/skd840n/wanport');
+	const roWpDom = await roWpPage.render(await roWpPage.load());
+	assert.match(content(roWpDom), /只读模式/);
+	const roCheckboxes = findAll(roWpDom, n => n.tag === 'input' && n.attrs.type === 'checkbox');
+	assert.equal(roCheckboxes[0].disabled, true, 'read-only must disable global switch');
+	const roSelects = findAll(roWpDom, n => n.tag === 'select');
+	assert.equal(roSelects.length, 2);
+	for (const sel of roSelects) assert.equal(sel.disabled, true, 'read-only must disable dropdowns');
+	const roSegBtns = findAll(roWpDom, n => n.tag === 'button' && nodeHasClass(n, 'skd-wp-seg-btn'));
+	assert.equal(roSegBtns.length, 15, 'all 5 ports * 3 tri-state buttons rendered');
+	for (const btn of roSegBtns) assert.equal(btn.disabled, true, 'read-only must disable all tri-state buttons');
+	for (const label of ['保存并应用', '确认保留', '撤销上次修改', '恢复默认']) {
+		const b = findButton(roWpDom, label);
+		assert.ok(b, `footer button ${label} must exist`);
+		assert.equal(b.disabled, true, `read-only must disable footer button ${label}`);
+	}
+
+	console.log(`PASS: ${renders} view renders, menu routes, refresh, protocol discovery, cpufreq control, wanport tri-state UI, read-only and credential redaction`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

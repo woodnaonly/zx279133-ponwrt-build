@@ -309,7 +309,15 @@ verify_committed() {
 		}
 	done
 	block=$(section_block "$file" wan2)
-	if [ -n "$device" ]; then
+	if [ "$device" = "none" ]; then
+		case "$block" in
+		*"disabled '1'"*) : ;;
+		*)
+			log "the committed wan2 is not disabled"
+			return 1
+			;;
+		esac
+	elif [ -n "$device" ]; then
 		case "$block" in
 		*"device '$device'"*) : ;;
 		*)
