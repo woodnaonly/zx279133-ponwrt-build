@@ -230,18 +230,23 @@ struct target {
 static int mtd_writeable(int idx)
 {
 	char path[256], text[64];
+	char *end;
+	unsigned long flags;
 	int fd, n;
 
 	snprintf(path, sizeof(path), "/sys/class/mtd/mtd%d/flags", idx);
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
-		return 1;
+		return 0;
 	n = read(fd, text, sizeof(text) - 1);
 	close(fd);
 	if (n <= 0)
-		return 1;
+		return 0;
 	text[n] = '\0';
-	return !!(strtoul(text, NULL, 0) & 0x00000400);
+	flags = strtoul(text, &end, 0);
+	if (end == text)
+		return 0;
+	return !!(flags & 0x00000400);
 }
 
 /* Index order, because /proc/mtd listing order is not physical order on this
@@ -843,7 +848,7 @@ static void handle_task(int fd, long long content_len, const char *pre, size_t p
 				send_json(fd, 400, "{\"error\":\"unknown target\"}");
 				return;
 			}
-			if (!strcmp(op, "write") && e->whole) {
+			if ((!strcmp(op, "write") || !strcmp(op, "flash")) && e->whole) {
 				send_json(fd, 400, "{\"error\":\"refusing whole-chip write\"}");
 				return;
 			}

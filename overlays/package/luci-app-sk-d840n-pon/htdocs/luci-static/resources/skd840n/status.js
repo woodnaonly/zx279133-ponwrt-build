@@ -33,7 +33,7 @@ function ponCard(data) {
 	return ui.card('PON 协议与线路', E('div', {}, [ui.grid([
 		ui.tile('配置状态', !service ? '未提供有效服务状态' : !service.configuration_valid ? '配置校验失败' : '配置已保存'),
 		ui.tile('PON 协议制式', modeDesc),
-		ui.tile('通用 OMCI 引擎', !service ? '未提供' : (service.omci_engine_ready || service.engine_ready) ? '就绪（不代表已注册）' : service.enabled ? '身份未就绪或当前为 IEEE 制式' : '本地服务未启用'),
+		ui.tile('通用 OMCI 引擎', !service ? '未提供' : (service.omci_engine_ready != null ? !!service.omci_engine_ready : !!service.engine_ready) ? '就绪（不代表已注册）' : service.enabled ? '身份未就绪或当前为 IEEE 制式' : '本地服务未启用'),
 		ui.tile('IEEE / CTC OAM 引擎', oamDesc),
 		ui.tile('PON SerDes', serdesDesc),
 		ui.tile('BOSA 光学前端', optDesc),

@@ -39,7 +39,10 @@ die() {
 
 release_lock() {
 	if [ "$LOCK_HELD" = 1 ]; then
-		rm -rf "$LOCKDIR" 2>/dev/null || true
+		cur_owner=$(cat "$LOCKDIR/pid" 2>/dev/null || true)
+		if [ -z "$cur_owner" ] || [ "$cur_owner" = "$$" ]; then
+			rm -rf "$LOCKDIR" 2>/dev/null || true
+		fi
 		LOCK_HELD=0
 	fi
 }
@@ -51,21 +54,33 @@ acquire_lock() {
 		if [ -f "$LOCKDIR/pid" ]; then
 			owner=$(cat "$LOCKDIR/pid" 2>/dev/null || true)
 			case "$owner" in
-			''|*[!0-9]*) rm -rf "$LOCKDIR" 2>/dev/null || true ;;
+			''|*[!0-9]*)
+				if [ "$i" -ge 5 ]; then
+					stale="$RUNDIR/sk-cpu-freq.stale.$$"
+					mv "$LOCKDIR" "$stale" 2>/dev/null && rm -rf "$stale" 2>/dev/null || true
+				fi
+				;;
 			*)
 				if ! kill -0 "$owner" 2>/dev/null; then
-					rm -rf "$LOCKDIR" 2>/dev/null || true
+					stale="$RUNDIR/sk-cpu-freq.stale.$$"
+					mv "$LOCKDIR" "$stale" 2>/dev/null && rm -rf "$stale" 2>/dev/null || true
 				fi
 				;;
 			esac
+		elif [ "$i" -ge 5 ]; then
+			stale="$RUNDIR/sk-cpu-freq.stale.$$"
+			mv "$LOCKDIR" "$stale" 2>/dev/null && rm -rf "$stale" 2>/dev/null || true
 		fi
 		i=$((i + 1))
 		[ "$i" -lt 30 ] || die "another cpufreq operation is in progress"
 		sleep 0.1 2>/dev/null || sleep 1
 	done
-	printf '%s\n' "$$" >"$LOCKDIR/pid" 2>/dev/null || true
 	LOCK_HELD=1
 	trap 'release_lock' EXIT INT TERM
+	tmp_pid="$LOCKDIR/.pid.$$"
+	if printf '%s\n' "$$" >"$tmp_pid" 2>/dev/null; then
+		mv -f "$tmp_pid" "$LOCKDIR/pid" 2>/dev/null || rm -f "$tmp_pid" 2>/dev/null || true
+	fi
 }
 
 read_trim() {

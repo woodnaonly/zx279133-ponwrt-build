@@ -45,6 +45,10 @@ RUNDIR=$PREFIX/run
 STATE=$RUNDIR/sk-wan-adapt.state
 LAST=$RUNDIR/sk-wan-adapt.last
 PROBE_SCRIPT=$RUNDIR/sk-wan-probe.sh
+LOCKFILE=$RUNDIR/sk-wan-switch.lock
+RELOAD_LOCKFILE=$RUNDIR/sk-wan-switch.reload.lock
+TOKENFILE=$RUNDIR/sk-wan-switch.token
+PROBING_PORT=""
 # Where the offers are recorded.  On the board this is /tmp; the tests
 # point it into their own directory.
 PROBE_DIR=$PREFIX/tmp
@@ -149,13 +153,31 @@ EOF
 	chmod 755 "$PROBE_SCRIPT" 2>/dev/null
 }
 
+cleanup_probe() {
+	if [ -n "$PROBING_PORT" ]; then
+		p_restore=$PROBING_PORT
+		PROBING_PORT=""
+		put_back "$p_restore"
+	fi
+}
+
 probe_port() {
 	p=$1
 	rm -f "$PROBE_DIR/sk-wan-probe.$p" 2>/dev/null
+	PROBING_PORT=$p
+	trap 'cleanup_probe; exit 143' TERM
+	trap 'cleanup_probe; exit 130' INT
+	trap 'cleanup_probe' EXIT
 	ip link set "$p" nomaster 2>/dev/null
 	ip link set "$p" up 2>/dev/null
 	udhcpc -i "$p" -n -q -t 2 -s "$PROBE_SCRIPT" >"$PROBE_DIR/sk-wan-probe.$p.log" 2>&1
-	[ -s "$PROBE_DIR/sk-wan-probe.$p" ]
+	if [ -s "$PROBE_DIR/sk-wan-probe.$p" ]; then
+		return 0
+	fi
+	put_back "$p"
+	PROBING_PORT=""
+	trap - EXIT INT TERM
+	return 1
 }
 
 put_back() {
@@ -191,19 +213,32 @@ set_metrics() {
 	wan2) am=20; bm=10 ;;
 	*) return 1 ;;
 	esac
-	# The second WAN's section has to be there before a metric can go
-	# into it.  Without it the second write fails and the swap is half
-	# done - one metric moved, the other not - and the traffic ends up
-	# with no preference at all and nobody saying so.
-	$UCI -q get network.wan2 >/dev/null 2>&1 || $UCI set network.wan2=interface
-	if ! $UCI set network.wan.metric=$am || ! $UCI set network.wan2.metric=$bm; then
-		log "the metrics could not be changed; the configuration is not what it should be"
-		return 1
-	fi
-	$UCI commit network
-	ip route flush default 2>/dev/null
-	setsid "$NET_INIT" reload </dev/null >/dev/null 2>&1 &
+	mkdir -p "$RUNDIR" 2>/dev/null
+	# Share sk-wan-switch's config and reload locks so failover never races
+	# with an explicit WAN change or a concurrent network reload.
+	(
+		exec 9>"$LOCKFILE"
+		flock 9 2>/dev/null
+		# The second WAN's section has to be there before a metric can go
+		# into it.  Without it the second write fails and the swap is half
+		# done - one metric moved, the other not - and the traffic ends up
+		# with no preference at all and nobody saying so.
+		$UCI -q get network.wan2 >/dev/null 2>&1 || $UCI set network.wan2=interface
+		if ! $UCI set network.wan.metric=$am || ! $UCI set network.wan2.metric=$bm; then
+			log "the metrics could not be changed; the configuration is not what it should be"
+			exit 1
+		fi
+		$UCI commit network || exit 1
+		ip route flush default 2>/dev/null
+		setsid /bin/sh -c '
+			exec 8>"$1"
+			flock 8 2>/dev/null
+			"$2" reload 8>&-
+		' _ "$RELOAD_LOCKFILE" "$NET_INIT" 9>&- </dev/null >/dev/null 2>&1 &
+		exit 0
+	) || return 1
 	log "the preference is now $preferred"
+	return 0
 }
 
 # The state of the failover: how many rounds in a row the primary was
@@ -235,16 +270,18 @@ failover() {
 		bad=0
 		good=$((good + 1))
 		if [ "$swapped" = 1 ] && [ "$good" -ge "$FAILOVER_ROUNDS" ]; then
-			set_metrics "$primary"
-			swapped=0
+			if set_metrics "$primary"; then
+				swapped=0
+			fi
 		fi
 	else
 		good=0
 		bad=$((bad + 1))
 		if [ "$swapped" = 0 ] && [ "$bad" -ge "$FAILOVER_ROUNDS" ]; then
 			if iface_ready "$other"; then
-				set_metrics "$other"
-				swapped=1
+				if set_metrics "$other"; then
+					swapped=1
+				fi
 			fi
 		fi
 	fi
@@ -369,6 +406,10 @@ search() {
 			out=$(sh "$SWITCH" apply-wan2 --device "$p" --proto dhcp 2>&1)
 			rc=$?
 			if [ "$rc" = 0 ]; then
+				PROBING_PORT=""
+				trap - EXIT INT TERM
+				adopt_token=""
+				[ -f "$TOKENFILE" ] && adopt_token=$(cat "$TOKENFILE" 2>/dev/null)
 				# The change has to prove itself: the port has
 				# to come up with an address, or the
 				# watchdog takes the configuration back.
@@ -378,22 +419,35 @@ search() {
 					i=$((i + 5))
 					sleep 5
 				done
+				cur_token=""
+				[ -f "$TOKENFILE" ] && cur_token=$(cat "$TOKENFILE" 2>/dev/null)
+				if [ -n "$adopt_token" ] && [ "$cur_token" != "$adopt_token" ]; then
+					log "pending token changed during grace window; leaving newer configuration alone"
+					return 0
+				fi
 				if iface_ready wan2; then
-					sh "$SWITCH" confirm >/dev/null 2>&1
+					if [ -n "$adopt_token" ] && [ "$cur_token" = "$adopt_token" ]; then
+						sh "$SWITCH" confirm >/dev/null 2>&1
+					fi
 					log "$p is the second WAN"
 					return 0
 				fi
-				log "$p did not come up; the change is taken back"
-				sh "$SWITCH" rollback >/dev/null 2>&1
+				if [ -n "$adopt_token" ] && [ "$cur_token" = "$adopt_token" ]; then
+					log "$p did not come up; the change is taken back"
+					sh "$SWITCH" rollback >/dev/null 2>&1
+				else
+					log "$p did not come up and no matching pending token; skipping rollback"
+				fi
 				mark_probed "$p"
 			else
 				log "the change did not land: $out"
 				put_back "$p"
+				PROBING_PORT=""
+				trap - EXIT INT TERM
 				mark_probed "$p"
 			fi
 			return 0
 		fi
-		put_back "$p"
 		mark_probed "$p"
 		log "$p did not answer; skipping until link state changes"
 	done

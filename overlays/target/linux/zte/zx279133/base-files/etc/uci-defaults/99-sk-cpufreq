@@ -3,12 +3,12 @@
 #
 # Enable /etc/init.d/sk-cpufreq and ensure /etc/config/sk_cpu exists.
 # Creating the rc.d symlink here avoids relying on git symlinks on Windows.
-mkdir -p /etc/rc.d
-ln -sf ../init.d/sk-cpufreq /etc/rc.d/S19sk-cpufreq
-
 if [ -n "${IPKG_INSTROOT:-}" ] || [ -n "${PKG_ROOT:-}" ] || [ -n "${CI:-}" ]; then
 	exit 0
 fi
+
+mkdir -p /etc/rc.d
+ln -sf ../init.d/sk-cpufreq /etc/rc.d/S19sk-cpufreq
 
 if [ ! -f /etc/config/sk_cpu ]; then
 	{

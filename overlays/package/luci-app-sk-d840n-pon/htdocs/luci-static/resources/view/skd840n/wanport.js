@@ -688,7 +688,8 @@ return view.extend({
 			if (busy || !writable) return;
 			var device = draft.wan2;
 			var proto = draft.proto;
-			if (device !== 'none') {
+			var needProtoRequired = (draft.wan2 !== serverCfg.wan2 || draft.proto !== serverCfg.proto);
+			if (device !== 'none' && needProtoRequired) {
 				if (proto === 'pppoe' && !userBox.value.trim()) {
 					banner.textContent = 'PPPoE 方式需要填写用户名。';
 					return;

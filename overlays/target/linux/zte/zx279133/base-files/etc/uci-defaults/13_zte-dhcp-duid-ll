@@ -13,6 +13,8 @@
 # migration for existing auto-generated 0004<32-hex> DUID-UUIDs while
 # preserving any user-customized DUID.
 
+[ -n "${IPKG_INSTROOT:-}${PKG_ROOT:-}" ] && exit 0
+
 is_valid_unicast_mac() {
 	case "$1" in
 	[0-9a-fA-F][02468aceACE]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
@@ -101,7 +103,7 @@ case "$cur" in
 esac
 
 if [ "$need_set" = "1" ]; then
-	hw_mac="$(discover_hw_mac)" || exit 0
+	hw_mac="$(discover_hw_mac)" || exit 1
 	mac_hex="$(printf '%s' "$hw_mac" | tr -d ':' | tr 'A-F' 'a-f')"
 	uci -q get network.globals >/dev/null 2>&1 || uci -q set network.globals='globals'
 	uci -q set network.globals.dhcp_default_duid="00030001${mac_hex}"

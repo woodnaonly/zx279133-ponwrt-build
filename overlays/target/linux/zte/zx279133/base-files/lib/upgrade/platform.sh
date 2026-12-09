@@ -29,14 +29,14 @@ skd840n_part_size() { # label -> size in bytes, from the running kernel
 	printf '%s\n' "$size"
 }
 
-skd840n_part_writeable() { # label -> 0 if MTD_WRITEABLE (0x400) or sysfs flags absent
+skd840n_part_writeable() { # label -> 0 if MTD_WRITEABLE (0x400); fail-closed if sysfs flags absent
 	local idx flags
 	idx=$(awk -F'"' -v name="$1" '$2 == name {
 		sub(/^mtd/, "", $1); sub(/:.*/, "", $1); print $1
 	}' /proc/mtd)
 	case "$idx" in ''|*[!0-9]*) return 1 ;; esac
-	[ -r "/sys/class/mtd/mtd${idx}/flags" ] || return 0
-	flags=$(cat "/sys/class/mtd/mtd${idx}/flags" 2>/dev/null) || return 0
+	[ -r "/sys/class/mtd/mtd${idx}/flags" ] || return 1
+	flags=$(cat "/sys/class/mtd/mtd${idx}/flags" 2>/dev/null) || return 1
 	case "$flags" in
 	0[xX]|0[xX]*[!0-9a-fA-F]*) return 1 ;;
 	0[xX]*) ;;
@@ -116,9 +116,9 @@ skd840n_validate_layout() { # extracted dtb; required again in upgrade ramfs
 # /etc/config/network held, including the 192.168.9.1 that /etc/board.d/02_network sets.
 # UPGRADE_BACKUP is still honoured if some caller ever does set it.
 skd840n_conf_tar() {
-	if [ -n "$UPGRADE_BACKUP" ] && [ -f "$UPGRADE_BACKUP" ]; then
+	if [ -n "${UPGRADE_BACKUP:-}" ] && [ -f "$UPGRADE_BACKUP" ]; then
 		echo "$UPGRADE_BACKUP"
-	elif [ -f /tmp/sysupgrade.tgz ]; then
+	elif [ "${SAVE_CONFIG:-0}" -eq 1 ] && [ -f /tmp/sysupgrade.tgz ]; then
 		echo /tmp/sysupgrade.tgz
 	fi
 }

@@ -7,17 +7,17 @@ set -eu
 
 # Version 2 also migrates retained v1 configs from automatic/dark to light.
 # Check each UCI operation: a batch does not reliably propagate command errors.
-uci -q get luci.main >/dev/null
+uci -q get luci.main >/dev/null || uci set luci.main=core
 uci -q get 'argon.@global[0]' >/dev/null || uci add argon global >/dev/null
 uci set 'argon.@global[0].mode=light'
 uci commit argon
-if uci -q get luci.themes >/dev/null; then
-	uci delete luci.themes
-fi
-uci set luci.themes=internal
+uci -q get luci.themes >/dev/null || uci set luci.themes=internal
 uci set luci.themes.Argon=/luci-static/argon
 uci set luci.main.mediaurlbase=/luci-static/argon
-uci set luci.main.lang=zh_cn
+cur_lang="$(uci -q get luci.main.lang || true)"
+if [ -z "$cur_lang" ] || [ "$cur_lang" = "auto" ]; then
+	uci set luci.main.lang=zh_cn
+fi
 uci commit luci
 
 # Do not let a failed commit leave a cached completion marker that skips retries.

@@ -199,16 +199,21 @@ mgmt_port() {
 	portno=""
 	if [ -n "$mac" ]; then
 		portno=$(brctl showmacs "$BRIDGE" 2>/dev/null |
-			awk -v mac="$mac" 'tolower($2) == mac {print $1; exit}')
+			awk -v mac="$mac" 'tolower($2) == mac && tolower($3) != "yes" {print $1; exit}')
 	else
 		portno=$(brctl showmacs "$BRIDGE" 2>/dev/null |
-			awk '$2 ~ /^[0-9a-fA-F][0-9a-fA-F]:/ {print $1; exit}')
+			awk '$2 ~ /^[0-9a-fA-F][0-9a-fA-F]:/ && tolower($3) != "yes" {print $1; exit}')
 	fi
 	[ -n "$portno" ] || return 0
 	log "the client is on port number: [$portno]"
 	for d in "$PREFIX"/sys/class/net/$BRIDGE/brif/*; do
 		[ -d "$d" ] || continue
 		have=$(cat "$d/port_no" 2>/dev/null)
+		case "$have" in
+		''|0[xX]|0[xX]*[!0-9a-fA-F]*) continue ;;
+		0[xX]*) ;;
+		*[!0-9]*) continue ;;
+		esac
 		have=$((have))
 		if [ "$have" = "$portno" ]; then
 			echo "${d##*/}"
@@ -232,21 +237,28 @@ shell_quote() {
 }
 
 save_state() {
-	{
-		echo "BRIDGE_PORTS='$(shell_quote "$1")'"
-		echo "WAN2_DEVICE='$(shell_quote "$2")'"
-		echo "WAN2_PROTO='$(shell_quote "$3")'"
-		echo "WAN2_USERNAME='$(shell_quote "$4")'"
-		echo "WAN2_PASSWORD='$(shell_quote "$5")'"
-		echo "WAN2_IPADDR='$(shell_quote "$6")'"
-		echo "WAN2_NETMASK='$(shell_quote "$7")'"
-		echo "WAN2_GATEWAY='$(shell_quote "$8")'"
-		echo "PRIMARY='$(shell_quote "$9")'"
-		echo "WAN_METRIC='$(shell_quote "${10}")'"
-		echo "WAN2_METRIC='$(shell_quote "${11}")'"
-		echo "SK_WAN_AUTO='$(shell_quote "${12}")'"
-		echo "SK_WAN_EXCLUDE='$(shell_quote "${13}")'"
-	} >"$STATE"
+	tmp="$STATE.tmp.$$"
+	(
+		umask 077
+		{
+			echo "BRIDGE_PORTS='$(shell_quote "$1")'"
+			echo "WAN2_DEVICE='$(shell_quote "$2")'"
+			echo "WAN2_PROTO='$(shell_quote "$3")'"
+			echo "WAN2_USERNAME='$(shell_quote "$4")'"
+			echo "WAN2_PASSWORD='$(shell_quote "$5")'"
+			echo "WAN2_IPADDR='$(shell_quote "$6")'"
+			echo "WAN2_NETMASK='$(shell_quote "$7")'"
+			echo "WAN2_GATEWAY='$(shell_quote "$8")'"
+			echo "PRIMARY='$(shell_quote "$9")'"
+			echo "WAN_METRIC='$(shell_quote "${10}")'"
+			echo "WAN2_METRIC='$(shell_quote "${11}")'"
+			echo "SK_WAN_AUTO='$(shell_quote "${12}")'"
+			echo "SK_WAN_EXCLUDE='$(shell_quote "${13}")'"
+		} >"$tmp"
+	) || { rm -f "$tmp" 2>/dev/null; return 1; }
+	chmod 600 "$tmp" 2>/dev/null
+	mv -f "$tmp" "$STATE" || { rm -f "$tmp" 2>/dev/null; return 1; }
+	chmod 600 "$STATE" 2>/dev/null
 }
 
 read_state() {
@@ -293,10 +305,93 @@ section_block() {
 	# file back said the change had not landed, and every transaction was
 	# taken back on a host where the board's own awk had understood it.
 	awk -v name="$name" -v sq="'" -v dq='"' '
-		/^config / { inblock = 0; n = name; if (index($0, sq n sq)) inblock = 1;
-			     if (index($0, dq n dq)) inblock = 1 }
+		function unq(s) {
+			sub(/^[ \t]+/, "", s)
+			sub(/[ \t\r\n]+$/, "", s)
+			if ((substr(s, 1, 1) == sq && substr(s, length(s), 1) == sq) ||
+			    (substr(s, 1, 1) == dq && substr(s, length(s), 1) == dq))
+				s = substr(s, 2, length(s) - 2)
+			return s
+		}
+		/^config[ \t]+/ {
+			inblock = 0
+			if (NF >= 3 && unq($3) == name) inblock = 1
+		}
 		inblock { print }
 	' "$file"
+}
+
+bridge_section_block() {
+	file=$1
+	[ -f "$file" ] || return 1
+	awk -v br="$BRIDGE" -v sq="'" -v dq='"' '
+		function unq(s) {
+			sub(/^[ \t]+/, "", s)
+			sub(/[ \t\r\n]+$/, "", s)
+			if ((substr(s, 1, 1) == sq && substr(s, length(s), 1) == sq) ||
+			    (substr(s, 1, 1) == dq && substr(s, length(s), 1) == dq))
+				s = substr(s, 2, length(s) - 2)
+			return s
+		}
+		function flush_buf() {
+			if (is_target) {
+				printf "%s", buf
+				found = 1
+			}
+			buf = ""
+			is_target = 0
+		}
+		/^config[ \t]+/ {
+			flush_buf()
+			in_dev = (unq($2) == "device")
+			buf = $0 "\n"
+			next
+		}
+		{
+			if (in_dev) {
+				buf = buf $0 "\n"
+				if (match($0, /^[ \t]*option[ \t]+/)) {
+					rest = substr($0, RLENGTH + 1)
+					k = rest; sub(/[ \t].*/, "", k); k = unq(k)
+					sub(/^[^ \t]+[ \t]+/, "", rest)
+					v = unq(rest)
+					if (k == "name" && v == br) is_target = 1
+				}
+			}
+		}
+		END { flush_buf(); exit !found }
+	' "$file"
+}
+
+block_has_uci_item() {
+	block=$1
+	kind=$2
+	key=$3
+	want=$4
+	printf '%s\n' "$block" | awk -v kd="$kind" -v k="$key" -v w="$want" -v sq="'" -v dq='"' '
+		function unq(s) {
+			sub(/^[ \t]+/, "", s)
+			sub(/[ \t\r\n]+$/, "", s)
+			if ((substr(s, 1, 1) == sq && substr(s, length(s), 1) == sq) ||
+			    (substr(s, 1, 1) == dq && substr(s, length(s), 1) == dq))
+				s = substr(s, 2, length(s) - 2)
+			return s
+		}
+		{
+			line = $0
+			sub(/\r$/, "", line)
+			sub(/^[ \t]+/, "", line)
+			if (substr(line, 1, length(kd)) != kd) next
+			rest = substr(line, length(kd) + 1)
+			if (substr(rest, 1, 1) != " " && substr(rest, 1, 1) != "\t") next
+			sub(/^[ \t]+/, "", rest)
+			fk = rest; sub(/[ \t].*/, "", fk); fk = unq(fk)
+			sub(/^[^ \t]+[ \t]+/, "", rest)
+			fv = unq(rest)
+			if (fk == k && fv == w) { found = 1; exit }
+		}
+		END { exit !found }
+	'
 }
 
 verify_committed() {
@@ -304,29 +399,27 @@ verify_committed() {
 	ports=$2
 	file=$NETCONF
 	[ -f "$file" ] || { log "no $file to read back"; return 1; }
+	br_block=$(bridge_section_block "$file") || {
+		log "the committed configuration has no $BRIDGE device section"
+		return 1
+	}
 	for p in $ports; do
-		grep -q "list ports '$p'" "$file" || {
+		block_has_uci_item "$br_block" list ports "$p" || {
 			log "the committed bridge does not hold $p"
 			return 1
 		}
 	done
 	block=$(section_block "$file" wan2)
 	if [ "$device" = "none" ]; then
-		case "$block" in
-		*"disabled '1'"*) : ;;
-		*)
+		block_has_uci_item "$block" option disabled 1 || {
 			log "the committed wan2 is not disabled"
 			return 1
-			;;
-		esac
+		}
 	elif [ -n "$device" ]; then
-		case "$block" in
-		*"device '$device'"*) : ;;
-		*)
+		block_has_uci_item "$block" option device "$device" || {
 			log "the committed wan2 does not carry device '$device'"
 			return 1
-			;;
-		esac
+		}
 	fi
 	return 0
 }
@@ -350,10 +443,15 @@ restore() {
 	for p in $BRIDGE_PORTS; do
 		$UCI add_list "network.@device[$idx].ports=$p"
 	done
+	$UCI -q delete network.wan2.username 2>/dev/null
+	$UCI -q delete network.wan2.password 2>/dev/null
+	$UCI -q delete network.wan2.ipaddr 2>/dev/null
+	$UCI -q delete network.wan2.netmask 2>/dev/null
+	$UCI -q delete network.wan2.gateway 2>/dev/null
 	if [ -n "$WAN2_DEVICE" ]; then
 		$UCI set network.wan2=interface
 		$UCI set network.wan2.device="$WAN2_DEVICE"
-		$UCI set network.wan2.proto="$WAN2_PROTO"
+		[ -n "$WAN2_PROTO" ] && $UCI set network.wan2.proto="$WAN2_PROTO"
 		[ -n "$WAN2_USERNAME" ] && $UCI set network.wan2.username="$WAN2_USERNAME"
 		[ -n "$WAN2_PASSWORD" ] && $UCI set network.wan2.password="$WAN2_PASSWORD"
 		[ -n "$WAN2_IPADDR" ] && $UCI set network.wan2.ipaddr="$WAN2_IPADDR"
@@ -364,9 +462,16 @@ restore() {
 		$UCI set network.wan2=interface
 		$UCI set network.wan2.disabled=1
 		$UCI -q delete network.wan2.device 2>/dev/null
+		[ -n "$WAN2_PROTO" ] && $UCI set network.wan2.proto="$WAN2_PROTO"
+		[ -n "$WAN2_USERNAME" ] && $UCI set network.wan2.username="$WAN2_USERNAME"
+		[ -n "$WAN2_PASSWORD" ] && $UCI set network.wan2.password="$WAN2_PASSWORD"
+		[ -n "$WAN2_IPADDR" ] && $UCI set network.wan2.ipaddr="$WAN2_IPADDR"
+		[ -n "$WAN2_NETMASK" ] && $UCI set network.wan2.netmask="$WAN2_NETMASK"
+		[ -n "$WAN2_GATEWAY" ] && $UCI set network.wan2.gateway="$WAN2_GATEWAY"
 	fi
 	$UCI set network.wan.metric="$WAN_METRIC"
 	$UCI set network.wan2.metric="$WAN2_METRIC"
+	$UCI set sk_wan.wan=settings
 	[ -n "$PRIMARY" ] && $UCI set sk_wan.wan.primary="$PRIMARY"
 	[ -n "$SK_WAN_AUTO" ] && $UCI set sk_wan.wan.auto="$SK_WAN_AUTO"
 	if [ -n "$SK_WAN_EXCLUDE" ]; then
@@ -489,7 +594,7 @@ apply_wan2() {
 	# twice, but changes to primary, proto credentials/static fields, or
 	# adaptive policy must still proceed.
 	same=0
-	if [ "$device" = "$old_wan2" ] && [ "$device" != "none" ]; then
+	if [ "$device" = "$old_wan2" ] && [ "$device" != "none" ] && [ "$old_wan2_disabled" != "1" ]; then
 		if [ "$eff_proto" = "$old_proto" ] && [ "$eff_primary" = "$old_primary" ] &&
 		   [ "$eff_auto" = "$old_auto" ] && [ "$eff_exclude" = "$old_exclude" ]; then
 			same=1
@@ -537,6 +642,24 @@ apply_wan2() {
 		$UCI -q delete network.wan2.disabled 2>/dev/null
 		if [ -n "$proto" ]; then
 			$UCI set network.wan2.proto="$proto"
+			case "$proto" in
+			dhcp)
+				$UCI -q delete network.wan2.username 2>/dev/null
+				$UCI -q delete network.wan2.password 2>/dev/null
+				$UCI -q delete network.wan2.ipaddr 2>/dev/null
+				$UCI -q delete network.wan2.netmask 2>/dev/null
+				$UCI -q delete network.wan2.gateway 2>/dev/null
+				;;
+			pppoe)
+				$UCI -q delete network.wan2.ipaddr 2>/dev/null
+				$UCI -q delete network.wan2.netmask 2>/dev/null
+				$UCI -q delete network.wan2.gateway 2>/dev/null
+				;;
+			static)
+				$UCI -q delete network.wan2.username 2>/dev/null
+				$UCI -q delete network.wan2.password 2>/dev/null
+				;;
+			esac
 		fi
 		[ -n "$username" ] && $UCI set network.wan2.username="$username"
 		[ -n "$password" ] && $UCI set network.wan2.password="$password"
@@ -556,6 +679,7 @@ apply_wan2() {
 	fi
 	$UCI set network.wan.metric="$wan_metric"
 	$UCI set network.wan2.metric="$wan2_metric"
+	$UCI set sk_wan.wan=settings
 	$UCI set sk_wan.wan.primary="$primary"
 	[ -n "$auto" ] && $UCI set sk_wan.wan.auto="$auto"
 	if [ "$has_exclude" = "1" ]; then
@@ -627,19 +751,22 @@ reset_wan() {
 	# back to the optical port.
 	idx=$(bridge_index)
 	$UCI -q delete "network.@device[$idx].ports" 2>/dev/null
-	for p in $cur; do
-		[ "$p" = "$old_wan2" ] && continue
-		case " $p " in *" lan-cpu0 "*) : ;; *) $UCI add_list "network.@device[$idx].ports=$p" ;; esac
+	reset_ports=""
+	for p in $cur $PANEL_PORTS; do
+		[ "$p" = "$CONDUIT" ] && continue
+		case " $reset_ports " in *" $p "*) continue ;; esac
+		reset_ports="$reset_ports${reset_ports:+ }$p"
 	done
-	if panel_port "$old_wan2"; then
-		$UCI add_list "network.@device[$idx].ports=$old_wan2"
-	fi
+	for p in $reset_ports; do
+		$UCI add_list "network.@device[$idx].ports=$p"
+	done
 	$UCI set network.wan.device=eth0
 	$UCI set network.wan2=interface
 	$UCI set network.wan2.disabled=1
 	$UCI -q delete network.wan2.device 2>/dev/null
 	$UCI set network.wan.metric=10
 	$UCI set network.wan2.metric=20
+	$UCI set sk_wan.wan=settings
 	$UCI set sk_wan.wan.primary=wan
 	$UCI commit network
 	$UCI commit firewall
@@ -660,6 +787,7 @@ confirm_change() {
 		return 0
 	}
 	cp "$TOKENFILE" "$CONFIRMED" 2>/dev/null
+	rm -f "$STATE"
 	printf '{"ok":true,"confirmed":true}\n'
 	return 0
 }

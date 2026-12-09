@@ -1,7 +1,6 @@
 'use strict';
 'require baseclass';
 'require rpc';
-'require uci';
 
 // The privileged half of the WAN port page.
 //
@@ -36,13 +35,6 @@ var exec = rpc.declare({
 	method: 'exec',
 	params: ['command', 'params'],
 	expect: { '': {} },
-	reject: true
-});
-
-var callUciCommit = rpc.declare({
-	object: 'uci',
-	method: 'commit',
-	params: ['config'],
 	reject: true
 });
 
@@ -123,26 +115,11 @@ function clientAddresses() {
 	}).catch(function() { return []; });
 }
 
-// The policy file: the adaptive mode and the jacks that must never be
-// taken.  Commit only `sk_wan` directly after uci.save() instead of
-// uci.apply(): uci.apply() arms rpcd's 90s auto-rollback without a
-// confirm loop and triggers a global reload_config that races with the
-// immediately following sk-wan-switch invocation.
-function savePolicy(auto, exclude) {
-	uci.set('sk_wan', 'wan', 'auto', auto ? '1' : '0');
-	if (exclude) uci.set('sk_wan', 'wan', 'exclude', exclude);
-	else uci.unset('sk_wan', 'wan', 'exclude');
-	return uci.save().then(function() {
-		return callUciCommit('sk_wan');
-	});
-}
-
 return baseclass.extend({
 	status: status,
 	applyWan2: applyWan2,
 	resetWan: resetWan,
 	confirmChange: confirmChange,
 	rollbackChange: rollbackChange,
-	clientAddresses: clientAddresses,
-	savePolicy: savePolicy
+	clientAddresses: clientAddresses
 });

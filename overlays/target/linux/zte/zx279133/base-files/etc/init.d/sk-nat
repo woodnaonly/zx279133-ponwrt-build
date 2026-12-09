@@ -1,7 +1,10 @@
-#!/bin/sh
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
 # firewall4 owns policy and NAT in current images. This compatibility script
 # remains only for old images and never runs a second NAT loop alongside fw4.
-[ -x /sbin/fw4 ] && exit 0
+START=96
+STOP=90
+PIDFILE=/var/run/sk-nat.pid
 # Put the masquerade rule on the WAN of this image.
 #
 # WHY THIS FILE EXISTS
@@ -73,28 +76,49 @@ table ip nat {
 EOF
 }
 
-cur=""
-while true; do
-	# The WAN interface, by whatever name this image's config uses.
-	wan=$(uci -q get network.wan.device 2>/dev/null)
-	[ -n "$wan" ] || wan=$(uci -q get network.wan.ifname 2>/dev/null)
+run_loop() {
+	cur=""
+	while true; do
+		# The WAN interface, by whatever name this image's config uses.
+		wan=$(uci -q get network.wan.device 2>/dev/null)
+		[ -n "$wan" ] || wan=$(uci -q get network.wan.ifname 2>/dev/null)
 
-	# Forwarding is what netifd turns on when it decides the interfaces
-	# are meant to be routed; it is set here as well so the rule and the
-	# forwarding do not depend on each other's timing.
-	in_build || echo 1 >/proc/sys/net/ipv4/ip_forward 2>/dev/null
+		# Forwarding is what netifd turns on when it decides the interfaces
+		# are meant to be routed; it is set here as well so the rule and the
+		# forwarding do not depend on each other's timing.
+		in_build || echo 1 >/proc/sys/net/ipv4/ip_forward 2>/dev/null
 
-	if [ -n "$wan" ] && [ "$wan" != "$cur" ]; then
-		if install_rules "$wan"; then
-			cur="$wan"
-			log "masquerade installed on $wan"
-		else
-			log "could not install the masquerade rule on $wan"
+		if [ -n "$wan" ] && [ "$wan" != "$cur" ]; then
+			if install_rules "$wan"; then
+				cur="$wan"
+				log "masquerade installed on $wan"
+			else
+				log "could not install the masquerade rule on $wan"
+			fi
 		fi
+
+		# A build gets one pass and no more: see the comment above in_build.
+		in_build && break
+
+		sleep 15
+	done
+}
+
+start() {
+	[ -x /sbin/fw4 ] && return 0
+	in_build && return 0
+	stop
+	run_loop </dev/null >/dev/null 2>&1 &
+	echo "$!" >"$PIDFILE"
+}
+
+stop() {
+	if [ -f "$PIDFILE" ]; then
+		pid=$(cat "$PIDFILE" 2>/dev/null)
+		rm -f "$PIDFILE"
+		case "$pid" in
+		''|*[!0-9]*) ;;
+		*) kill -TERM "$pid" 2>/dev/null || true ;;
+		esac
 	fi
-
-	# A build gets one pass and no more: see the comment above in_build.
-	in_build && break
-
-	sleep 15
-done
+}

@@ -154,6 +154,7 @@ uci_bridge_ports() {
 				rest = substr(line, RLENGTH + 1)
 				sec_type = rest
 				sub(/[ \t].*/, "", sec_type)
+				sec_type = unquote(sec_type)
 				sec_name = ""
 				if (index(rest, " ") > 0 || index(rest, "\t") > 0) {
 					sub(/^[^ \t]+[ \t]+/, "", rest)
@@ -168,6 +169,7 @@ uci_bridge_ports() {
 				rest = substr(line, RLENGTH + 1)
 				key = rest
 				sub(/[ \t].*/, "", key)
+				key = unquote(key)
 				sub(/^[^ \t]+[ \t]+/, "", rest)
 				val = unquote(rest)
 				if (key == "type")

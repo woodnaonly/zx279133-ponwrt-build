@@ -112,11 +112,19 @@ dsa_user_ports() {
 wait_for_dsa_user_ports() {
 	n=0
 	while [ "$n" -lt 15 ]; do
-		for p in $(dsa_user_ports); do
-			[ -e "/sys/class/net/$p" ] && return 0
+		ready=1
+		for p in $(panel_jacks); do
+			if [ ! -e "/sys/class/net/$p" ]; then
+				ready=0
+				break
+			fi
 		done
+		[ "$ready" = 1 ] && return 0
 		sleep 1
 		n=$((n + 1))
+	done
+	for p in $(dsa_user_ports); do
+		[ -e "/sys/class/net/$p" ] && return 0
 	done
 	return 1
 }
@@ -174,6 +182,19 @@ apply_bridge() {
 					if [ -e "/sys/class/net/$p" ]; then
 						uci add_list "network.@device[$i].ports=$p"
 					fi
+				done
+				ports=$(uci -q get "network.@device[$i].ports")
+			else
+				wan2_dev=$(uci -q get network.wan2.device 2>/dev/null)
+				norm_ports=$(printf '%s' "$ports" | tr -d "'")
+				for p in $(panel_jacks); do
+					[ -e "/sys/class/net/$p" ] || continue
+					[ -n "$wan2_dev" ] && [ "$p" = "$wan2_dev" ] && continue
+					case " $norm_ports " in
+					*" $p "*) continue ;;
+					esac
+					uci add_list "network.@device[$i].ports=$p"
+					norm_ports="$norm_ports $p"
 				done
 				ports=$(uci -q get "network.@device[$i].ports")
 			fi

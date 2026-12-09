@@ -44,11 +44,6 @@ if ! uci -q get firewall.lan_wan2 >/dev/null 2>&1; then
 	uci set firewall.lan_wan2.dest=wan2
 fi
 
-# The first WAN's metric.  The backup's metric is higher, so the optical
-# port is preferred while both are up.
-uci set network.wan.metric=10
-uci set network.wan2.metric=20
-
 # The policy file.  It is written here rather than shipped as a file in the
 # package, because the package root is a build directory on some hosts and
 # a config file that arrives with the package would be overwritten by the
@@ -62,6 +57,17 @@ if [ ! -f /etc/config/sk_wan ]; then
 		echo "	option primary 'wan'"
 		echo "	option exclude ''"
 	} >/etc/config/sk_wan
+fi
+
+# Respect an existing primary preference (e.g. preserved across sysupgrade):
+# keep the preferred WAN at metric 10 and the backup at metric 20.
+primary=$(uci -q get sk_wan.wan.primary 2>/dev/null)
+if [ "$primary" = "wan2" ]; then
+	uci set network.wan.metric=20
+	uci set network.wan2.metric=10
+else
+	uci set network.wan.metric=10
+	uci set network.wan2.metric=20
 fi
 
 uci commit network
