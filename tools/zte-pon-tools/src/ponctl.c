@@ -1764,7 +1764,7 @@ static bool find_pon_netdev_name(char *out, size_t out_sz)
 static bool is_dsa_conduit_netdev(const char *ifname)
 {
 	static const char * const conduit_drvs[] = { "zx279133-lan-conduit" };
-	char path[160];
+	char path[320];
 	struct stat sb;
 
 	if (!ifname || !*ifname)
@@ -1781,7 +1781,7 @@ static bool is_dsa_conduit_netdev(const char *ifname)
 
 static bool is_pon_wan_netdev(const char *ifname, const char *pon_name)
 {
-	char path[160];
+	char path[320];
 	struct stat sb;
 
 	if (!ifname || !*ifname)
@@ -1801,7 +1801,7 @@ static int parse_lan_index(const char *ifname);
 
 static bool is_dsa_lan_port(const char *ifname)
 {
-	char path[160];
+	char path[320];
 	struct stat sb;
 
 	if (!ifname || parse_lan_index(ifname) < 1)
@@ -2610,11 +2610,11 @@ static void persist_uci_netdev_mac(const char *pon_cfg_path,
 					     sizeof(net_pkg)) &&
 			  net_dir[0] != '\0';
 	const char *eff_net_pkg = custom_net ? net_pkg : "network";
-	char dev_secs[8][64], if_secs[8][64];
+	char dev_secs[8][96], if_secs[8][96];
 	size_t ndev = 0, nif = 0, i;
-	char cur_sec[64] = { 0 }, cur_type[32] = { 0 };
+	char cur_sec[96] = { 0 }, cur_type[32] = { 0 };
 	char cur_name[64] = { 0 }, cur_dev[64] = { 0 };
-	char expr[384], pkg_prefix[72];
+	char expr[2048], pkg_prefix[72];
 	size_t pfx_len;
 	int show_rc;
 
