@@ -4155,9 +4155,9 @@ static int run_calib_script(bool force)
 	return 0;
 }
 
-static void print_usage(void)
+static void print_usage(FILE *out)
 {
-	fprintf(stderr,
+	fprintf(out,
 		"Usage: zte-ponctl <command> [options]\n"
 		"Commands:\n"
 		"  status [--json|-j]       Show full PON status (human or JSON)\n"
@@ -4220,7 +4220,7 @@ int main(int argc, char **argv)
 		} else if ((!strcmp(argv[i], "-s") || !strcmp(argv[i], "--sock")) && i + 1 < argc) {
 			sock_path = argv[++i];
 		} else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-			print_usage();
+			print_usage(stdout);
 			return 0;
 		} else if (pos == 0) {
 			sub = argv[i];
@@ -4320,6 +4320,6 @@ int main(int argc, char **argv)
 	if (!strcmp(sub, "watch"))
 		return cmd_watch(dev_path, arg1 ? atoi(arg1) : 15);
 
-	print_usage();
+	print_usage(stderr);
 	return 1;
 }
