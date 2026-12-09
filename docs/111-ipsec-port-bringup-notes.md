@@ -1,10 +1,10 @@
 # ZX279133 IPsec port: bring-up notes
 
-> **Status update (7.3.6 release line)**: The 32-slot async Linux Crypto API
+> **Status update (7.3.8 release line)**: The 32-slot async Linux Crypto API
 > hardware IPsec driver (`kernel-overlays-73/drivers/crypto/zx279133-ipsec.c` +
 > `kernel-patches/7.3-local/550-sk-zx279133-ipsec-crypto.patch`, enabled via
 > `CONFIG_CRYPTO_DEV_ZX279133_IPSEC=y` in `configs/sk-d840n-offload.config`)
-> has been merged into the 7.3 (`7.3.6`) release line, supporting AES-CBC/CTR/
+> has been merged into the 7.3 (`7.3.8`) release line, supporting AES-CBC/CTR/
 > GCM/authenc/HMAC with the verified hardware GCM mode code **`0x14`**. The
 > opt-in RAM-only KAT build (`inputs.ipsec_kat=true`,
 > `CONFIG_CRYPTO_DEV_ZX279133_IPSEC_KAT=y`) remains mutually exclusive with the

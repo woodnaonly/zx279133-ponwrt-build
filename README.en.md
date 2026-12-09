@@ -6,7 +6,7 @@ Developer: [MiniMax-AI](https://github.com/MiniMax-AI)
 
 ImmortalWrt firmware for the Skyworth SK-D840N (ZX279133), with RAM recovery images and a separate Bootweb recovery project. This repository contains board support, driver overlays, build scripts and tests. GitHub Actions fetches pinned upstream sources to compile the images; this is not a complete OpenWrt source tree where you can run `make` directly.
 
-This repository maintains a single build and release line based on Linux 7.3 (`7.3.6`). Userspace management (`zte-pon-tools`, LuCI ONU views, the second WAN on a panel jack, and the "WAN port" page) builds and ships with this line.
+This repository maintains a single build and release line based on Linux 7.3 (`7.3.8`). Userspace management (`zte-pon-tools`, LuCI ONU views, the second WAN on a panel jack, and the "WAN port" page) builds and ships with this line.
 
 [Download firmware](https://github.com/woodnaonly/zx279133-ponwrt-build/releases) · [Build runs](https://github.com/woodnaonly/zx279133-ponwrt-build/actions/workflows/build-sk-d840n-73.yml)
 
@@ -30,7 +30,7 @@ This repository maintains a single build and release line based on Linux 7.3 (`7
 
 The target is the wired-only SK-D840N (no onboard Wi-Fi/PCIe) with a ZX279133 SoC, two Cortex-A53 cores, 512 MiB RAM and 256 MiB SPI-NAND. In addition to the board-verified `Unim UM19A1HISW` (`0xb0 0x24`), the kernel covers mainline `GigaDevice GD5F2GM7UExxG`, `Winbond W25N02KV`, and 16 extra multi-batch SPI-NAND IDs in `440-sk-mtd-spinand-extra-ids.patch` (Dosilicon / Foresee / HeYangTek / ESMT / FMSH / XTX). Sharing the same SoC does not make an SR1010 or another ONU compatible. Compatibility is not guaranteed across all hardware revisions, ISP firmware or U-Boot versions sold under the same model name.
 
-The release line is based on ImmortalWrt 25.12.1, pinned to base commit `31e2ac4`. Its kernel is vanilla `linux-7.3.6` with the ZX279133 driver and board patch series in `kernel-patches/7.3/` and `kernel-patches/7.3-local/`. See the [7.3 version configuration](configs/sk-d840n-73.json) and [local patch manifest](kernel-patches/7.3-local/MANIFEST.json) for versions and patch checksums, and each release's `kernel-provenance-73.json` for its exact sources.
+The release line is based on ImmortalWrt 25.12.1, pinned to base commit `31e2ac4`. Its kernel is vanilla `linux-7.3.8` with the ZX279133 driver and board patch series in `kernel-patches/7.3/` and `kernel-patches/7.3-local/`. See the [7.3 version configuration](configs/sk-d840n-73.json) and [local patch manifest](kernel-patches/7.3-local/MANIFEST.json) for versions and patch checksums, and each release's `kernel-provenance-73.json` for its exact sources.
 
 | Component | Current status and limits |
 | --- | --- |
@@ -52,7 +52,7 @@ See the [#337 acceptance report](bootweb/reports/2026-11-05-native241-337-accept
 
 | Workflow | Kernel | Publication | Outputs |
 | --- | --- | --- | --- |
-| `ZX279133 SK-D840N Build (Linux 7.3 line)`, `build-sk-d840n-73.yml` | vanilla `linux-7.3.6` + `kernel-patches/7.3/` + `kernel-patches/7.3-local/` | Publishes Releases tagged `skd840n_73_flash_<run_number>_<run_id>` and `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifacts `sk-d840n-73-images-flash`, `sk-d840n-73-images-initramfs`, `sk-d840n-73-logs-flash` / `sk-d840n-73-logs-initramfs` on failure, and the Bootweb candidate `sk-d840n-bootweb-native241` (a candidate only, never published as a Release) |
+| `ZX279133 SK-D840N Build (Linux 7.3 line)`, `build-sk-d840n-73.yml` | vanilla `linux-7.3.8` + `kernel-patches/7.3/` + `kernel-patches/7.3-local/` | Publishes Releases tagged `skd840n_73_flash_<run_number>_<run_id>` and `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifacts `sk-d840n-73-images-flash`, `sk-d840n-73-images-initramfs`, `sk-d840n-73-logs-flash` / `sk-d840n-73-logs-initramfs` on failure, and the Bootweb candidate `sk-d840n-bootweb-native241` (a candidate only, never published as a Release) |
 
 Key points:
 

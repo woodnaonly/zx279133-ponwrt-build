@@ -2,14 +2,14 @@ name: ZX279133 SK-D840N Build (Linux 7.3 line)
 
 # The 7.3 bring-up line.
 #
-# It builds the board on Linux 7.3.6 with cnjn's rewritten ZX279133 NPU
+# It builds the board on Linux 7.3.8 with cnjn's rewritten ZX279133 NPU
 # driver, and it is the sole SK-D840N release line.
 #
 # The kernel is not a submodule and not a fork here.  cnjn ships the driver
 # as a patch series (target/linux/zte/patches-7.3) that is applied to a
-# VANILLA linux-7.3.6, so this workflow:
+# VANILLA linux-7.3.8, so this workflow:
 #
-#   1. fetches linux-7.3.6.tar.xz and refuses it unless its sha256 matches
+#   1. fetches linux-7.3.8.tar.xz and refuses it unless its sha256 matches
 #      configs/sk-d840n-73.json,
 #   2. applies the vendored series in kernel-patches/7.3/ one patch at a time,
 #      refusing anything that does not apply cleanly,
@@ -343,8 +343,8 @@ env:
   # cnjn/ImmortalWrt master, 2026-11-10.  This is the commit that carries
   # target/linux/zte/patches-7.3 and target/linux/zte/zx279133/config-7.3.
   IW_SHA: 31e2ac4ded9c8896c7aefd3dcb9a46ef77440fbd
-  KVER: '7.3.6'
-  KERNEL_TREE: linux-7.3.6
+  KVER: '7.3.8'
+  KERNEL_TREE: linux-7.3.8
 
 permissions:
   contents: read
@@ -591,7 +591,7 @@ jobs:
       # The step the 6.18 line does not have.  It replaces the kernel fork
       # with a vanilla tarball plus a pinned patch series, and it is the only
       # place the 7.3 driver comes from.
-      - name: Prepare the Linux 7.3.6 tree
+      - name: Prepare the Linux 7.3.8 tree
         run: |
           python3 tools/prepare-sk-kernel-73.py \
             --tree "$KERNEL_TREE" \
@@ -1496,7 +1496,7 @@ jobs:
           # hands OpenWrt an external kernel tree
           # (CONFIG_EXTERNAL_KERNEL_TREE) - the built Image and
           # include/config/kernel.release are both in there, which is what
-          # the "the built kernel is 7.3.6" gate reads.  So the list is
+          # the "the built kernel is 7.3.8" gate reads.  So the list is
           # there too, and the build_dir path is only the fallback.
           #
           # This is also what the trial's judge leans on.  C7 looks the
@@ -2028,7 +2028,7 @@ jobs:
       # The gate that says the thing that was built is the thing that was
       # asked for: the version in the tree, the version in the Image banner
       # and the version the modules are packaged under.
-      - name: 'Gate: the built kernel is 7.3.6'
+      - name: 'Gate: the built kernel is 7.3.8'
         run: |
           KT="$KERNEL_TREE"
           python3 tools/prepare-sk-kernel-73.py --check-built "$KT" --version "$KVER"
@@ -2147,12 +2147,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: skd840n_73_${{ matrix.mode }}_${{ github.run_number }}_${{ github.run_id }}
-          name: SK-D840N 7.3.6 flash ${{ github.run_number }}
+          name: SK-D840N 7.3.8 flash ${{ github.run_number }}
           fail_on_unmatched_files: true
           body: |
-            ## SK-D840N（ZX279133，Linux 7.3.6）— flash
+            ## SK-D840N（ZX279133，Linux 7.3.8）— flash
 
-            - 这是本仓库现在的发布线：内核是 vanilla linux-7.3.6，叠加 `kernel-patches/7.3/` 里 cnjn 的 ZX279133 NPU 驱动补丁系列，逐个补丁应用，任何一个不干净地应用都会让构建停下。
+            - 这是本仓库现在的发布线：内核是 vanilla linux-7.3.8，叠加 `kernel-patches/7.3/` 里 cnjn 的 ZX279133 NPU 驱动补丁系列，逐个补丁应用，任何一个不干净地应用都会让构建停下。
             - 板级文件：`zx279133-sk-d840n.dts`；分区顺序保证 `root` = mtdblock5，与板上现有 U-Boot 的 bootargs 一致；dtb 里的分区表在构建时核对过（root 在 0xf00000，最后 241 MiB）。
             - **未在本机验证**。免串口流程：先用 initramfs 那一套的 .itb 经 kexec 试驾（不写 flash，断电即回原系统），确认 SSH 通了再用下面的文件写分区。
             - **直刷文件：`immortalwrt-sk-d840n-sysupgrade.bin`**。从本页 Assets 单独下载，**上传至 LuCI 固件升级页面，无需解压**；内部是标准 sysupgrade tar，内核已核对 ≤ 8 MiB。`flash-sysupgrade.bin` 是字节完全相同的兼容文件名。
@@ -2175,13 +2175,13 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: skd840n_73_${{ matrix.mode }}_${{ github.run_number }}_${{ github.run_id }}
-          name: SK-D840N 7.3.6 initramfs ${{ github.run_number }}
+          name: SK-D840N 7.3.8 initramfs ${{ github.run_number }}
           fail_on_unmatched_files: true
           body: |
-            ## SK-D840N（ZX279133，Linux 7.3.6）— initramfs
+            ## SK-D840N（ZX279133，Linux 7.3.8）— initramfs
 
             - 这是 RAM 用的救援镜像，**不写 flash**：断电即回原系统。它是 kexec 试驾用的那一个，先用它确认板子起来了，再用 flash 那一套写分区。
-            - 内核是 vanilla linux-7.3.6，叠加 `kernel-patches/7.3/` 里 cnjn 的 ZX279133 NPU 驱动补丁系列。
+            - 内核是 vanilla linux-7.3.8，叠加 `kernel-patches/7.3/` 里 cnjn 的 ZX279133 NPU 驱动补丁系列。
             - `immortalwrt-zte-zx279133-skyworth_sk-d840n-initramfs.itb` 是 FIT 镜像，用 kexec 载入内存即可。
             - `immortalwrt-zte-zx279133-rootfs.cpio.gz` 是同一份 rootfs 的 cpio 形式，供离线查看。
             - `sha256sums` 是这些文件的 SHA256。

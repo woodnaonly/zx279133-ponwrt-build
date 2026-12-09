@@ -77,15 +77,15 @@ def main():
     check("drivers/net/ethernet/zte/zx279133.h" in owned,
           "patched local headers are discovered as repository-owned")
     check(kcheck.error_is_ours(
-        "linux-7.3.6/include/uapi/linux/zte_pon.h:42:5: error: bad field",
+        "linux-7.3.8/include/uapi/linux/zte_pon.h:42:5: error: bad field",
         target, owned),
         "an error in a repository-owned overlay header counts as ours")
     check(kcheck.error_is_ours(
-        "linux-7.3.6/drivers/net/ethernet/zte/zx279133.h:10:1: error: bad decl",
+        "linux-7.3.8/drivers/net/ethernet/zte/zx279133.h:10:1: error: bad decl",
         target, owned),
         "an error in a patched local header counts as ours")
     check(not kcheck.error_is_ours(
-        "linux-7.3.6/include/linux/skbuff.h:12:3: error: x", target, owned),
+        "linux-7.3.8/include/linux/skbuff.h:12:3: error: x", target, owned),
         "an error in an unowned upstream header is still not ours")
 
     print("\n=m emits CONFIG_FOO_MODULE and dangerous warning suppressions are absent")
@@ -95,7 +95,7 @@ def main():
             "CONFIG_FOO_Y": "y",
             "CONFIG_FOO_M": "m",
             "CONFIG_FOO_N": None,
-        }, "7.3.6")
+        }, "7.3.8")
         autoconf_text = (gen_root / "include" / "generated" / "autoconf.h").read_text(encoding="utf-8")
         check("#define CONFIG_FOO_Y 1" in autoconf_text,
               "=y emits #define CONFIG_FOO_Y 1")

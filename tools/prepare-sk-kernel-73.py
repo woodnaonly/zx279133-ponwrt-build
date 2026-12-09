@@ -9,13 +9,13 @@ driver as a patch series (target/linux/zte/patches-7.3) that is applied to a
 VANILLA kernel, and OpenWrt's own zte target refuses to build it from an
 external tree.  So this tool does the whole preparation itself:
 
-  1. fetch linux-7.3.6.tar.xz and refuse it unless its sha256 matches the
+  1. fetch linux-7.3.8.tar.xz and refuse it unless its sha256 matches the
      pinned value (the mirrors are interchangeable; the hash is not),
   2. apply the vendored patch series, one patch at a time, with
      `git apply --check` first and no fuzz, no rejects and no whole-file
      overlays, and with the checkout kept out of git's reach so that a
      patch cannot be dropped without a word,
-  3. rewrite OpenWrt's kernel metadata so it names 7.3.6 and the tarball's
+  3. rewrite OpenWrt's kernel metadata so it names 7.3.8 and the tarball's
      hash, instead of the 7.3.1 its tree was pinned to.
 
 The result is the tree the build hangs on: `CONFIG_EXTERNAL_KERNEL_TREE`

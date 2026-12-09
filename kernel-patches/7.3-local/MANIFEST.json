@@ -3,8 +3,8 @@
   "purpose": "This repository's own changes to the 7.3 tree. It is applied AFTER kernel-patches/7.3 (cnjn's series), and it only contains changes that were measured on this board - values the vendor's own module and this board's flashed image agree on.",
   "applies_after": "kernel-patches/7.3",
   "base": {
-    "version": "7.3.6",
-    "source_tar_sha256": "8183d475a76a0faffa92d6cd500af421f589dfd0300a0f1060bb875e11d45723",
+    "version": "7.3.8",
+    "source_tar_sha256": "92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec",
     "upstream_commit": "31e2ac4ded9c8896c7aefd3dcb9a46ef77440fbd"
   },
   "patches": [

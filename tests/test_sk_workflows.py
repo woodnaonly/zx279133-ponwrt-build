@@ -50,7 +50,7 @@ PUBLISH_JOBS = {"check-gates", "build", "bootweb"}
 # The steps of the 7.3 release line that carry the whole point of the line.
 PUBLISH_STEPS = [
     "The firmware tools",
-    "Prepare the Linux 7.3.6 tree",
+    "Prepare the Linux 7.3.8 tree",
     "Check the board layer against the 7.3 tree",
     "Apply the board layer",
     "Check the applied board layer",
@@ -68,7 +68,7 @@ PUBLISH_STEPS = [
     "Gate: the zte drivers are built into the kernel",
     "Gate: the merged kernel config carries the board requirements",
     "Gate: every compatible the device tree names has a driver",
-    "Gate: the built kernel is 7.3.6",
+    "Gate: the built kernel is 7.3.8",
     "Gate: the board device tree compiles against the 7.3 tree",
     "Collect the images",
     "Gate: the image carries the packages the board needs",

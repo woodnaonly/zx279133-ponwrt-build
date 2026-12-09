@@ -1,9 +1,9 @@
 # 111 — 把片上加密引擎（ipsec@12000000）搬到 7.3：交接计划
 
-> **实现状态更新（7.3.6 发布线）**：本文为 2026-11-28 的初始调研与交接计划。当前 **32-slot 异步硬件 IPsec Crypto API 驱动**（`kernel-overlays-73/drivers/crypto/zx279133-ipsec.c` + `kernel-patches/7.3-local/550-sk-zx279133-ipsec-crypto.patch`）已合入 7.3（`linux-7.3.6`）发布线并通过 `configs/sk-d840n-offload.config` 启用（`CONFIG_CRYPTO_DEV_ZX279133_IPSEC=y`），覆盖 AES-CBC/CTR/GCM/authenc/HMAC，实测确认硬件 **GCM 模式码为 `0x14`**。
+> **实现状态更新（7.3.8 发布线）**：本文为 2026-11-28 的初始调研与交接计划。当前 **32-slot 异步硬件 IPsec Crypto API 驱动**（`kernel-overlays-73/drivers/crypto/zx279133-ipsec.c` + `kernel-patches/7.3-local/550-sk-zx279133-ipsec-crypto.patch`）已合入 7.3（`linux-7.3.8`）发布线并通过 `configs/sk-d840n-offload.config` 启用（`CONFIG_CRYPTO_DEV_ZX279133_IPSEC=y`），覆盖 AES-CBC/CTR/GCM/authenc/HMAC，实测确认硬件 **GCM 模式码为 `0x14`**。
 
 日期：2026-11-28
-状态：**调研已完成，代码尚未动手（历史快照；32-slot Crypto API 驱动现已合入 7.3.6 发布线）**。本文是交给下一个执行者的全部依据。
+状态：**调研已完成，代码尚未动手（历史快照；32-slot Crypto API 驱动现已合入 7.3.8 发布线）**。本文是交给下一个执行者的全部依据。
 上游树：`cnjn/immortalwrt@31e2ac4`（内核 7.3.4），补丁面 `kernel-patches/7.3/`，
 DTS 面 `kernel-patches/7.3/430-arm64-dts-zx279133-sr1010.patch` + `kernel-overlays-73/`。
 

@@ -1,6 +1,6 @@
 # SK-D840N NPU ESP 卸载交接
 
-> **后续状态更新（7.3.6 发布线）**：独立加密引擎侧已合入完整的 **32-slot 异步 Linux Crypto API 驱动**（`kernel-overlays-73/drivers/crypto/zx279133-ipsec.c` + `kernel-patches/7.3-local/550-sk-zx279133-ipsec-crypto.patch`，经 `configs/sk-d840n-offload.config` 启用 `CONFIG_CRYPTO_DEV_ZX279133_IPSEC=y`），支持 AES-CBC/CTR/GCM/authenc/HMAC，且实测确认硬件 **GCM 模式码为 `0x14`**（并非下文历史推测的 `0x16`）。NPU 侧 XFRM `packet offload` 仍维持下文 7 条阻塞／3 条待查线索的机器门禁结论。原 6.18 线工作流 `build-sk-d840n.yml`、`diagnose-config.yml` 及 `docs/112-the-6-18-line-is-retired-20261129.md` 均已删除，`reference/6.18/` 已更名为 `reference/vendor-9132-sdt/`。
+> **后续状态更新（7.3.8 发布线）**：独立加密引擎侧已合入完整的 **32-slot 异步 Linux Crypto API 驱动**（`kernel-overlays-73/drivers/crypto/zx279133-ipsec.c` + `kernel-patches/7.3-local/550-sk-zx279133-ipsec-crypto.patch`，经 `configs/sk-d840n-offload.config` 启用 `CONFIG_CRYPTO_DEV_ZX279133_IPSEC=y`），支持 AES-CBC/CTR/GCM/authenc/HMAC，且实测确认硬件 **GCM 模式码为 `0x14`**（并非下文历史推测的 `0x16`）。NPU 侧 XFRM `packet offload` 仍维持下文 7 条阻塞／3 条待查线索的机器门禁结论。原 6.18 线工作流 `build-sk-d840n.yml`、`diagnose-config.yml` 及 `docs/112-the-6-18-line-is-retired-20261129.md` 均已删除，`reference/6.18/` 已更名为 `reference/vendor-9132-sdt/`。
 
 交接日期：2026 年 11 月 29 日（当日续作修订）。仓库：`ci-build-repo`，分支 `main`，本机 `HEAD` 为 `3864615a`。**双向 NPU ESP 卸载尚未实现。** 详细地址、反汇编和实机记录见 [bring-up notes](111-ipsec-port-bringup-notes.md)；[最初的加密引擎计划](111-the-ipsec-crypt-engine-port-20261128.md)是参考资料，不等于已完成的 NPU 方案。
 

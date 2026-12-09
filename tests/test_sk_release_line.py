@@ -137,8 +137,8 @@ class ReleaseLineControl(unittest.TestCase):
         # title: the body names the kernel twice, and a breaking that leaves
         # the second mention standing would not break what the gate reads.
         texts = dict(self.texts)
-        self.assertIn("7.3.6", texts[PUBLISH])
-        texts[PUBLISH] = texts[PUBLISH].replace("7.3.6", "6.18.60")
+        self.assertIn("7.3.8", texts[PUBLISH])
+        texts[PUBLISH] = texts[PUBLISH].replace("7.3.8", "6.18.60")
         self.assertNotEqual(texts[PUBLISH], self.texts[PUBLISH], "the breaking did not happen")
         failures = self.run_gate(texts)
         self.assertIn("the 7.3 release body names the kernel it ships", failures)

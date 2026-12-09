@@ -6,7 +6,7 @@
 
 为创维 Skyworth SK-D840N（ZX279133）构建 ImmortalWrt 固件，并提供 RAM 恢复镜像和独立的 Bootweb 恢复程序。本仓库保存板级适配、驱动覆盖、构建脚本和测试；GitHub Actions 拉取固定版本的上游源码后编译，不是可直接运行 `make` 的完整 OpenWrt 源码树。
 
-仓库仅维护 Linux 7.3（`7.3.6`）单条构建与发布线。用户态管理面（`zte-pon-tools`、LuCI ONU 页面、面板口当第二条 WAN 与「WAN 接入口」）随该线统一构建与发布。
+仓库仅维护 Linux 7.3（`7.3.8`）单条构建与发布线。用户态管理面（`zte-pon-tools`、LuCI ONU 页面、面板口当第二条 WAN 与「WAN 接入口」）随该线统一构建与发布。
 
 [下载固件](https://github.com/woodnaonly/zx279133-ponwrt-build/releases) · [构建记录](https://github.com/woodnaonly/zx279133-ponwrt-build/actions/workflows/build-sk-d840n-73.yml)
 
@@ -30,7 +30,7 @@
 
 适配目标为 ZX279133、双核 Cortex-A53、512 MiB 内存、256 MiB SPI-NAND 的纯有线 SK-D840N（无板载 Wi-Fi/PCIe）。除已实机验收的 `Unim UM19A1HISW`（`0xb0 0x24`）外，内核同时包含主线 `GigaDevice GD5F2GM7UExxG`、`Winbond W25N02KV` 与 `440-sk-mtd-spinand-extra-ids.patch` 扩展的多批次国产二供 SPI-NAND ID（Dosilicon / Foresee / HeYangTek / ESMT / FMSH / XTX）。不要仅凭 SoC 相同，就刷入 SR1010 或其他 ONU。本项目也不能保证同名设备的所有硬件、运营商固件和 U-Boot 版本都兼容。
 
-当前发布线基于 ImmortalWrt 25.12.1，固定基底提交 `31e2ac4`；内核是 vanilla `linux-7.3.6`，叠加 `kernel-patches/7.3/` 与 `kernel-patches/7.3-local/` 中的 ZX279133 驱动与板级补丁系列。版本与补丁校验和见 [7.3 版本配置](configs/sk-d840n-73.json) 与 [本地补丁清单](kernel-patches/7.3-local/MANIFEST.json)，每次发布的具体来源见 `kernel-provenance-73.json`。
+当前发布线基于 ImmortalWrt 25.12.1，固定基底提交 `31e2ac4`；内核是 vanilla `linux-7.3.8`，叠加 `kernel-patches/7.3/` 与 `kernel-patches/7.3-local/` 中的 ZX279133 驱动与板级补丁系列。版本与补丁校验和见 [7.3 版本配置](configs/sk-d840n-73.json) 与 [本地补丁清单](kernel-patches/7.3-local/MANIFEST.json)，每次发布的具体来源见 `kernel-provenance-73.json`。
 
 | 项目 | 当前状态与边界 |
 | --- | --- |
@@ -52,7 +52,7 @@
 
 | 工作流 | 内核 | 发布 | 产物 |
 | --- | --- | --- | --- |
-| `ZX279133 SK-D840N Build (Linux 7.3 line)`，`build-sk-d840n-73.yml` | vanilla `linux-7.3.6` + `kernel-patches/7.3/` + `kernel-patches/7.3-local/` | 发 Release，标签 `skd840n_73_flash_<run_number>_<run_id>` 与 `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifact `sk-d840n-73-images-flash`、`sk-d840n-73-images-initramfs`、失败时的 `sk-d840n-73-logs-flash` / `sk-d840n-73-logs-initramfs`，以及 Bootweb 候选包 `sk-d840n-bootweb-native241`（只是候选包，不发布成 Release） |
+| `ZX279133 SK-D840N Build (Linux 7.3 line)`，`build-sk-d840n-73.yml` | vanilla `linux-7.3.8` + `kernel-patches/7.3/` + `kernel-patches/7.3-local/` | 发 Release，标签 `skd840n_73_flash_<run_number>_<run_id>` 与 `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifact `sk-d840n-73-images-flash`、`sk-d840n-73-images-initramfs`、失败时的 `sk-d840n-73-logs-flash` / `sk-d840n-73-logs-initramfs`，以及 Bootweb 候选包 `sk-d840n-bootweb-native241`（只是候选包，不发布成 Release） |
 
 要点说明：
 

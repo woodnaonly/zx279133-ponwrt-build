@@ -19,7 +19,7 @@
 #     booted.
 #
 #   * The tree is still an EXTERNAL tree, prepared by
-#     tools/prepare-sk-kernel-73.py: vanilla linux-7.3.6 plus cnjn's
+#     tools/prepare-sk-kernel-73.py: vanilla linux-7.3.8 plus cnjn's
 #     vendored patches-7.3 series, which is where the whole ZX279133 NPU
 #     driver lives.  cnjn's own zte target refuses CONFIG_EXTERNAL_KERNEL_TREE
 #     because it wants OpenWrt to download the base kernel and apply that
@@ -46,7 +46,7 @@ KERNEL_PATCHVER:=7.3
 
 ifeq ($(DUMP),)
   ifeq ($(strip $(CONFIG_EXTERNAL_KERNEL_TREE)),)
-    $(error The ZTE 7.3 target requires CONFIG_EXTERNAL_KERNEL_TREE pointing to the prepared Linux 7.3.6 tree)
+    $(error The ZTE 7.3 target requires CONFIG_EXTERNAL_KERNEL_TREE pointing to the prepared Linux 7.3.8 tree)
   endif
 endif
 
