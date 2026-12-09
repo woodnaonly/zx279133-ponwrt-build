@@ -117,11 +117,11 @@ upstream cnjn/immortalwrt and leaves SK-D840N board-verified unim.c
 +static int f35sqb004g_ooblayout_ecc(struct mtd_info *mtd, int section,
 +				    struct mtd_oob_region *region)
 +{
-+	if (section > 7)
++	if (section)
 +		return -ERANGE;
 +
-+	region->offset = 16 * section + 8;
-+	region->length = 8;
++	region->offset = 128;
++	region->length = 128;
 +
 +	return 0;
 +}
@@ -129,11 +129,11 @@ upstream cnjn/immortalwrt and leaves SK-D840N board-verified unim.c
 +static int f35sqb004g_ooblayout_free(struct mtd_info *mtd, int section,
 +				     struct mtd_oob_region *region)
 +{
-+	if (section > 7)
++	if (section)
 +		return -ERANGE;
 +
-+	region->offset = 16 * section + 2;
-+	region->length = 6;
++	region->offset = 2;
++	region->length = 126;
 +
 +	return 0;
 +}

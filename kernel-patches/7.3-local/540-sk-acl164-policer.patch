@@ -264,7 +264,16 @@ index 36b0068..4a4c2d5 100644
  };
  
  /* Parsed rule identity; compare fields, never structure padding. */
-@@ -1360,9 +1366,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+@@ -216,7 +222,8 @@ struct zx279133_flow_entry {
+ 	bool acl164;
+ 	bool acl164_mac50;
+ 	bool acl164_pppoe_decap;
++	bool acl164_rule_deleted;
+ 	u8 acl164_vlan_tags;
+ 	u32 acl164_rule_id;
+ 	u8 acl164_dmac[ETH_ALEN];
+ };
+@@ -1360,9 +1367,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
  			data->vlan_tci = data->vlan.tci;
  			break;
  		case FLOW_ACTION_POLICE:
@@ -300,7 +309,7 @@ index 36b0068..4a4c2d5 100644
  		default:
  			NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported flow action");
  			return -EOPNOTSUPP;
-@@ -1565,6 +1582,8 @@ static bool zx279133_flow_spec_equal(const struct zx279133_flow_spec *a,
+@@ -1565,6 +1583,8 @@ static bool zx279133_flow_spec_equal(const struct zx279133_flow_spec *a,
  	       !memcmp(a->data.vlan_out, b->data.vlan_out, sizeof(a->data.vlan_out)) &&
  	       a->data.traffic_class == b->data.traffic_class &&
  	       a->data.traffic_class_set == b->data.traffic_class_set &&
@@ -309,7 +318,7 @@ index 36b0068..4a4c2d5 100644
  	       !memcmp(&a->xlate, &b->xlate, sizeof(a->xlate)) &&
  	       a->ingress == b->ingress && a->egress == b->egress &&
  	       a->gemport == b->gemport && a->pppoe_sid == b->pppoe_sid &&
-@@ -1896,19 +1915,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -1896,19 +1916,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  	}
  
  	if (!refuse_pppoe) {
@@ -334,7 +343,7 @@ index 36b0068..4a4c2d5 100644
  			refuse_pppoe = true;
  		} else {
  			ret = zx279133_acl164_out_port(egress, gemport,
-@@ -2171,6 +2182,43 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -2171,6 +2183,43 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  		spec.dscp_en = true;
  		spec.dscp = data->traffic_class;
  	}
@@ -378,7 +387,7 @@ index 36b0068..4a4c2d5 100644
  
  	/* STAT #49 counts wire bytes at PC 752 before egress VLAN editing. */
  	entry->wan_vlan = data->vlan.tagged;
-@@ -2180,6 +2228,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -2180,6 +2229,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  
  	ret = zx279133_acl164_mac50_add_np(offload->np, spec.new_dmac, out_port);
  	if (ret) {
@@ -390,7 +399,7 @@ index 36b0068..4a4c2d5 100644
  		mutex_unlock(&offload->lock);
  		kfree(entry);
  		NL_SET_ERR_MSG_MOD(f->common.extack,
-@@ -2192,6 +2245,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -2192,6 +2246,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  	ret = zx279133_acl164_rule_add(offload->np, &spec, &rule_id);
  	if (ret) {
  		zx279133_acl164_mac50_del_np(offload->np, entry->acl164_dmac);
@@ -402,7 +411,7 @@ index 36b0068..4a4c2d5 100644
  		mutex_unlock(&offload->lock);
  		kfree(entry);
  		NL_SET_ERR_MSG_MOD(f->common.extack,
-@@ -2204,6 +2262,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -2204,6 +2263,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  	if (ret) {
  		zx279133_acl164_rule_del(offload->np, rule_id);
  		zx279133_acl164_mac50_del_np(offload->np, entry->acl164_dmac);
@@ -414,7 +423,48 @@ index 36b0068..4a4c2d5 100644
  		mutex_unlock(&offload->lock);
  		kfree(entry);
  		NL_SET_ERR_MSG_MOD(f->common.extack,
-@@ -2756,6 +2819,19 @@ static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
+@@ -2728,22 +2792,25 @@ static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
+ 		return 0;
+ 	}
+ 	if (entry->acl164) {
+-		u64 raw_packets = 0, raw_bytes = 0;
+-		bool want_stats = stats || retire;
+-
+-		/* Delete HW rule first, then capture final STAT #49 counter. */
+-		ret = zx279133_acl164_rule_del_stats(offload->np,
+-						     entry->acl164_rule_id,
+-						     want_stats ? &raw_packets : NULL,
+-						     want_stats ? &raw_bytes : NULL);
+-		if (ret && ret != -ENOENT && ret != -ENETDOWN) {
+-			entry->stale = true;
+-			return ret;
++		if (!entry->acl164_rule_deleted) {
++			u64 raw_packets = 0, raw_bytes = 0;
++			bool want_stats = stats || retire;
++
++			/* Delete HW rule first, then capture final STAT #49 counter. */
++			ret = zx279133_acl164_rule_del_stats(offload->np,
++							     entry->acl164_rule_id,
++							     want_stats ? &raw_packets : NULL,
++							     want_stats ? &raw_bytes : NULL);
++			if (ret && ret != -ENOENT && ret != -ENETDOWN) {
++				entry->stale = true;
++				return ret;
++			}
++			entry->acl164_rule_deleted = true;
++			if (!ret && want_stats)
++				zx279133_acl164_counter_apply(entry, &entry->final_stats,
++							      raw_packets, raw_bytes);
++			zx279133_flow_entry_unindex(offload, entry);
+ 		}
+-		if (!ret && want_stats)
+-			zx279133_acl164_counter_apply(entry, &entry->final_stats,
+-						      raw_packets, raw_bytes);
+-		zx279133_flow_entry_unindex(offload, entry);
+ 		if (entry->acl164_mac50) {
+ 			int mac_ret = zx279133_acl164_mac50_del_np(offload->np,
+ 								   entry->acl164_dmac);
+@@ -2756,6 +2823,19 @@ static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
  						     mac_ret);
  			entry->acl164_mac50 = false;
  		}

@@ -239,6 +239,8 @@ struct zx_ipsec_dev {
 	bool irq_masked;
 	bool stopping;
 	bool failed;
+	bool wd_timed_out;
+	bool backlog_notifying;
 	bool registered_sk;
 	bool registered_aead;
 	bool registered_ahash;
@@ -252,6 +254,7 @@ struct zx_ipsec_dev {
 	/* Owned exclusively by non-reentrant done_work (or quiesce after cancel). */
 	struct crypto_async_request *wdone_reqs[ZX_DONE_CAP];
 	int wdone_errs[ZX_DONE_CAP];
+	struct crypto_async_request *wbacklog_reqs[ZX_NUM_SLOTS];
 
 	struct work_struct done_work;
 	struct delayed_work wd_work;
@@ -796,26 +799,50 @@ static int zx_prepare_slot_locked(struct zx_ipsec_dev *zdev, unsigned int idx,
 static void zx_kick_locked(struct zx_ipsec_dev *zdev,
 			   struct crypto_async_request **done_reqs,
 			   int *done_errs, unsigned int *done_cnt,
-			   unsigned int done_cap)
+			   unsigned int done_cap,
+			   struct crypto_async_request **backlog_reqs,
+			   unsigned int *backlog_cnt,
+			   unsigned int backlog_cap,
+			   bool *need_requeue)
 {
-	while (!zdev->failed && !zdev->stopping && zdev->in_flight < ZX_NUM_SLOTS) {
+	/*
+	 * Ensure a request promoted out of backlog during a single kick can
+	 * never be dequeued within the same pass before its -EINPROGRESS
+	 * notification completes.
+	 */
+	BUILD_BUG_ON(ZX_NUM_SLOTS >= ZX_QUEUE_BACKLOG);
+	BUILD_BUG_ON(ZX_DONE_CAP >= ZX_QUEUE_BACKLOG);
+
+	while (!zdev->failed && !zdev->stopping && !zdev->wd_timed_out &&
+	       zdev->in_flight < ZX_NUM_SLOTS) {
 		struct crypto_async_request *backlog, *areq;
 		const struct zx_queue_regs *q;
 		unsigned int idx;
 		int err;
 
-		if (*done_cnt + 2 > done_cap) {
-			queue_work(system_bh_wq, &zdev->done_work);
+		if (*done_cnt >= done_cap ||
+		    (backlog_reqs && *backlog_cnt >= backlog_cap)) {
+			if (need_requeue)
+				*need_requeue = true;
+			else
+				queue_work(system_bh_wq, &zdev->done_work);
 			break;
 		}
 		backlog = crypto_get_backlog(&zdev->queue);
+		if (backlog && !backlog_reqs) {
+			/* Serialize backlog promotion & -EINPROGRESS inside done_work. */
+			if (need_requeue)
+				*need_requeue = true;
+			else
+				queue_work(system_bh_wq, &zdev->done_work);
+			break;
+		}
 		areq = crypto_dequeue_request(&zdev->queue);
 		if (!areq)
 			break;
 		if (backlog) {
-			done_reqs[*done_cnt] = backlog;
-			done_errs[*done_cnt] = -EINPROGRESS;
-			(*done_cnt)++;
+			backlog_reqs[*backlog_cnt] = backlog;
+			(*backlog_cnt)++;
 		}
 
 		idx = find_first_zero_bit(&zdev->slot_bitmap, ZX_NUM_SLOTS);
@@ -847,8 +874,8 @@ static void zx_kick_locked(struct zx_ipsec_dev *zdev,
 		writel(zdev->dma_base + zx_slot_pd_off(idx), zdev->qc + q->submit);
 	}
 
-	if (zdev->in_flight && !zdev->failed && !zdev->stopping)
-		schedule_delayed_work(&zdev->wd_work, msecs_to_jiffies(200));
+	if (zdev->in_flight && !zdev->failed && !zdev->stopping && !zdev->wd_timed_out)
+		queue_delayed_work(system_dfl_wq, &zdev->wd_work, msecs_to_jiffies(200));
 }
 
 static void zx_complete_one_locked(struct zx_ipsec_dev *zdev, unsigned int idx,
@@ -951,6 +978,18 @@ static void zx_drain_dir_locked(struct zx_ipsec_dev *zdev, bool decrypt,
 	}
 }
 
+static void zx_fire_backlog(struct crypto_async_request **reqs, unsigned int cnt)
+{
+	unsigned int i;
+
+	if (!cnt)
+		return;
+	local_bh_disable();
+	for (i = 0; i < cnt; i++)
+		crypto_request_complete(reqs[i], -EINPROGRESS);
+	local_bh_enable();
+}
+
 static void zx_fire_completions(struct crypto_async_request **done_reqs,
 				int *done_errs, unsigned int done_cnt,
 				struct list_head *fail_list)
@@ -975,21 +1014,27 @@ static void zx_fire_completions(struct crypto_async_request **done_reqs,
 static void zx_done_worker(struct work_struct *work)
 {
 	struct zx_ipsec_dev *zdev = container_of(work, struct zx_ipsec_dev, done_work);
-	unsigned int done_cnt = 0;
+	unsigned int done_cnt = 0, backlog_cnt = 0;
 	LIST_HEAD(fail_list);
 	unsigned long flags;
 	bool requeue = false;
 
 	spin_lock_bh(&zdev->lock);
+	if (zdev->wd_timed_out && !zdev->failed)
+		zx_fail_engine_locked(zdev, "hardware completion timeout", &fail_list);
 	zx_drain_dir_locked(zdev, false, zdev->wdone_reqs, zdev->wdone_errs,
 			    &done_cnt, ZX_DONE_CAP, &fail_list);
 	zx_drain_dir_locked(zdev, true, zdev->wdone_reqs, zdev->wdone_errs,
 			    &done_cnt, ZX_DONE_CAP, &fail_list);
 	zx_kick_locked(zdev, zdev->wdone_reqs, zdev->wdone_errs,
-		       &done_cnt, ZX_DONE_CAP);
+		       &done_cnt, ZX_DONE_CAP,
+		       zdev->wbacklog_reqs, &backlog_cnt, ZX_NUM_SLOTS,
+		       &requeue);
+	if (backlog_cnt)
+		zdev->backlog_notifying = true;
 
 	spin_lock_irqsave(&zdev->irq_lock, flags);
-	if (!zdev->failed && !zdev->stopping) {
+	if (!zdev->failed && !zdev->stopping && !zdev->wd_timed_out) {
 		zdev->irq_masked = false;
 		writel(0xf, zdev->qc + ZX_QC_PD_IRQ_EN);
 		if (readl(zdev->qc + zx_q_enc.output_count) ||
@@ -999,20 +1044,38 @@ static void zx_done_worker(struct work_struct *work)
 	spin_unlock_irqrestore(&zdev->irq_lock, flags);
 	spin_unlock_bh(&zdev->lock);
 
-	if (requeue)
-		queue_work(system_bh_wq, &zdev->done_work);
+	/*
+	 * Notify promoted backlog requests while backlog_notifying fences
+	 * concurrent enqueue kicks, wd_work only flags wd_timed_out for this
+	 * non-reentrant worker, and quiesce waits via cancel_work_sync().
+	 * None of these backlog requests can be dequeued, completed, or failed
+	 * until after their -EINPROGRESS callbacks finish.
+	 */
+	if (backlog_cnt) {
+		zx_fire_backlog(zdev->wbacklog_reqs, backlog_cnt);
+		spin_lock_bh(&zdev->lock);
+		zdev->backlog_notifying = false;
+		if (!zdev->stopping &&
+		    (zdev->wd_timed_out ||
+		     (!zdev->failed && zdev->in_flight < ZX_NUM_SLOTS &&
+		      zdev->queue.qlen)))
+			requeue = true;
+		spin_unlock_bh(&zdev->lock);
+	}
+
 	zx_fire_completions(zdev->wdone_reqs, zdev->wdone_errs, done_cnt, &fail_list);
+	if (requeue && !READ_ONCE(zdev->stopping))
+		queue_work(system_bh_wq, &zdev->done_work);
 }
 
 static void zx_wd_worker(struct work_struct *work)
 {
 	struct zx_ipsec_dev *zdev = container_of(work, struct zx_ipsec_dev, wd_work.work);
-	LIST_HEAD(fail_list);
 	unsigned int i;
 	bool timed_out = false;
 
 	spin_lock_bh(&zdev->lock);
-	if (!zdev->failed && !zdev->stopping && zdev->in_flight) {
+	if (!zdev->failed && !zdev->stopping && !zdev->wd_timed_out && zdev->in_flight) {
 		for (i = 0; i < ZX_NUM_SLOTS; i++) {
 			if (!zdev->slots[i].in_use)
 				continue;
@@ -1023,14 +1086,14 @@ static void zx_wd_worker(struct work_struct *work)
 			}
 		}
 		if (timed_out) {
-			zx_fail_engine_locked(zdev, "hardware completion timeout", &fail_list);
+			/* Defer queue failure drain to done_work so backlog -EINPROGRESS never races. */
+			zdev->wd_timed_out = true;
+			queue_work(system_bh_wq, &zdev->done_work);
 		} else {
-			schedule_delayed_work(&zdev->wd_work, msecs_to_jiffies(200));
+			queue_delayed_work(system_dfl_wq, &zdev->wd_work, msecs_to_jiffies(200));
 		}
 	}
 	spin_unlock_bh(&zdev->lock);
-
-	zx_fire_completions(NULL, NULL, 0, &fail_list);
 }
 
 static irqreturn_t zx_irq_handler(int irq, void *data)
@@ -1060,18 +1123,23 @@ static int zx_enqueue_hw_rcu(struct crypto_async_request *areq)
 
 	rcu_read_lock();
 	zdev = rcu_dereference(zx_gdev);
-	if (!zdev || READ_ONCE(zdev->failed) || READ_ONCE(zdev->stopping)) {
+	if (!zdev || READ_ONCE(zdev->failed) || READ_ONCE(zdev->stopping) ||
+	    READ_ONCE(zdev->wd_timed_out)) {
 		rcu_read_unlock();
 		return -ENODEV;
 	}
 	spin_lock_bh(&zdev->lock);
-	if (zdev->failed || zdev->stopping) {
+	if (zdev->failed || zdev->stopping || zdev->wd_timed_out) {
 		spin_unlock_bh(&zdev->lock);
 		rcu_read_unlock();
 		return -ENODEV;
 	}
 	ret = crypto_enqueue_request(&zdev->queue, areq);
-	zx_kick_locked(zdev, done_reqs, done_errs, &done_cnt, ZX_ENQUEUE_DONE_CAP);
+	if (zdev->backlog_notifying || crypto_get_backlog(&zdev->queue))
+		queue_work(system_bh_wq, &zdev->done_work);
+	else
+		zx_kick_locked(zdev, done_reqs, done_errs, &done_cnt,
+			       ZX_ENQUEUE_DONE_CAP, NULL, NULL, 0, NULL);
 	spin_unlock_bh(&zdev->lock);
 	rcu_read_unlock();
 
@@ -1553,16 +1621,25 @@ static struct aead_alg zx_aead_algs[] = {
 static int zx_hmac_setkey(struct crypto_ahash *tfm, const u8 *key, unsigned int keylen)
 {
 	struct zx_hmac_ctx *ctx = crypto_ahash_ctx(tfm);
+	int ret;
+
+	crypto_shash_clear_flags(ctx->fallback, CRYPTO_TFM_REQ_MASK);
+	crypto_shash_set_flags(ctx->fallback,
+			       crypto_ahash_get_flags(tfm) & CRYPTO_TFM_REQ_MASK);
+	ret = crypto_shash_setkey(ctx->fallback, key, keylen);
+	if (ret)
+		return ret;
 
 	if (keylen > 0 && keylen <= ZX_MAX_HMAC_KEY) {
 		memcpy(ctx->key, key, keylen);
 		ctx->keylen = keylen;
 		ctx->key_hw_ok = true;
 	} else {
+		memzero_explicit(ctx->key, sizeof(ctx->key));
 		ctx->keylen = 0;
 		ctx->key_hw_ok = false;
 	}
-	return crypto_shash_setkey(ctx->fallback, key, keylen);
+	return 0;
 }
 
 static int zx_hmac_init(struct ahash_request *req)
@@ -1760,7 +1837,7 @@ static void zx_ipsec_quiesce(struct zx_ipsec_dev *zdev, const char *reason,
 	 * queued requests so no caller hangs forever.
 	 */
 	spin_lock_bh(&zdev->lock);
-	if (!zdev->failed && zdev->in_flight) {
+	if (!zdev->failed && !zdev->wd_timed_out && zdev->in_flight) {
 		unsigned long deadline = jiffies + msecs_to_jiffies(50);
 
 		while (zdev->in_flight && time_before(jiffies, deadline)) {

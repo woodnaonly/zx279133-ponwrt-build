@@ -427,7 +427,7 @@ index 453e4bc..eb9b088 100644
  	led_trigger_unregister_simple(eth->los_trigger);
  }
  
-@@ -290,7 +341,178 @@ static void zx279133_pon_cleanup(void *data)
+@@ -290,7 +341,188 @@ static void zx279133_pon_cleanup(void *data)
  
  	/* Stop optical callbacks before tearing down the PON trigger/state. */
  	cancel_delayed_work_sync(&eth->pon_led_work);
@@ -533,19 +533,29 @@ index 453e4bc..eb9b088 100644
 +					    u8 pon_mode)
 +{
 +	struct zx279133_eth *eth = ctx;
++	bool already_locked;
 +
 +	if (!eth)
 +		return;
++	already_locked = (READ_ONCE(eth->pon_reinit_owner) == current);
++	if (!already_locked)
++		mutex_lock(&eth->datapath_lock);
 +	WRITE_ONCE(eth->pon_o5_ready, o5_ready);
 +	WRITE_ONCE(eth->pon_mode, pon_mode);
++	WRITE_ONCE(eth->pon_epon_10g_us, pon_mode == ZTE_PON_MODE_10GEPON_SYM);
 +	if (eth->pon_led)
 +		led_trigger_event(eth->pon_led, o5_ready ? LED_FULL : LED_OFF);
 +	if (eth->ndev) {
-+		if (o5_ready)
++		if (o5_ready &&
++		    (eth->datapath_users & ZX279133_DATAPATH_USER_WAN) &&
++		    !READ_ONCE(eth->datapath_failed) &&
++		    !eth->wan_phylink_started)
 +			netif_carrier_on(eth->ndev);
-+		else
++		else if (!eth->wan_phylink_started)
 +			netif_carrier_off(eth->ndev);
 +	}
++	if (!already_locked)
++		mutex_unlock(&eth->datapath_lock);
 +}
 +
 +static void zx279133_pon_hw_cb_flush_offload(void *ctx)
@@ -607,7 +617,7 @@ index 453e4bc..eb9b088 100644
  }
  
  static void zx279133_pon_led_work(struct work_struct *work)
-@@ -304,10 +526,8 @@ static void zx279133_pon_led_work(struct work_struct *work)
+@@ -304,10 +536,8 @@ static void zx279133_pon_led_work(struct work_struct *work)
  		return;
  
  	rxsd = gpiod_get_value_cansleep(eth->opsd_gpio);
@@ -619,7 +629,7 @@ index 453e4bc..eb9b088 100644
  
  	queue_delayed_work(system_dfl_wq, &eth->pon_led_work, msecs_to_jiffies(200));
  }
-@@ -393,6 +613,22 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+@@ -393,6 +623,22 @@ static int zx279133_eth_probe(struct platform_device *pdev)
  		dev_warn(dev, "LOS LED trigger unavailable\n");
  	led_trigger_event(eth->los_trigger, LED_FULL);
  
@@ -642,7 +652,7 @@ index 453e4bc..eb9b088 100644
  	ret = devm_add_action_or_reset(dev, zx279133_pon_led_cancel, eth);
  	if (ret)
  		return ret;
-@@ -820,7 +1056,30 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+@@ -820,7 +1066,30 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 +	eth->pon_mode = ZX279133_PON_MODE_INVALID;
  	ret = devm_register_netdev(dev, ndev);
  	if (ret)
@@ -903,7 +913,7 @@ index 3ad8f15..5ec9203 100644
  #include <net/dsa_zx279133_rtl8372n.h>
  #include "zx279133-acl164.h"
  #include <linux/zte_nppt_native.h>
-@@ -1830,6 +1831,7 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -1831,6 +1832,7 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  	bool pppoe_on = READ_ONCE(acl164_pppoe_offload);
  	bool unsupported_encap, refuse_pppoe, install_first;
  	u32 rule_id = 0;
@@ -911,7 +921,7 @@ index 3ad8f15..5ec9203 100644
  	u8 out_port = 0;
  	int ret;
  
-@@ -1932,6 +1934,71 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -1933,6 +1935,71 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  		}
  	}
  
@@ -983,7 +993,7 @@ index 3ad8f15..5ec9203 100644
  	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
  	if (!entry) {
  		NL_SET_ERR_MSG_MOD(f->common.extack,
-@@ -2130,6 +2197,7 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -2131,6 +2198,7 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  	spec.ipv6 = ipv6;
  	spec.ip_proto = ip_proto;
  	spec.out_port = out_port;

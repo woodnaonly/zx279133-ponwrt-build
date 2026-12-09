@@ -239,7 +239,7 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +#endif /* _LINUX_ZX279133_BOSA_H */
 --- /dev/null
 +++ b/drivers/phy/zte/zx279133-i2c.c
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,370 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX296718 I2C controller driver (0x14f03000).
@@ -303,6 +303,7 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +	struct clk *wclk;
 +	struct reset_control *rst;
 +	struct completion complete;
++	int irq;
 +	u32 bus_freq;
 +	int err;
 +};
@@ -353,8 +354,12 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +					   msecs_to_jiffies(ZX_I2C_TIMEOUT_MS));
 +	writel(ZX_I2C_CMD_MASTER | ZX_I2C_CMD_IRQ_MASK,
 +	       i2c->base + ZX_I2C_CMD);
-+	if (!left)
++	if (!left) {
++		(void)readl(i2c->base + ZX_I2C_CMD);
++		synchronize_irq(i2c->irq);
++		writel(ZX_I2C_STAT_IRQ_CLEAR, i2c->base + ZX_I2C_STAT);
 +		return -ETIMEDOUT;
++	}
 +	return i2c->err;
 +}
 +
@@ -558,6 +563,7 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +	irq = platform_get_irq(pdev, 0);
 +	if (irq < 0)
 +		return irq;
++	i2c->irq = irq;
 +
 +	ret = devm_request_irq(dev, irq, zx279133_i2c_isr, 0,
 +			       dev_name(dev), i2c);
@@ -606,7 +612,7 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +MODULE_LICENSE("GPL");
 --- /dev/null
 +++ b/drivers/phy/zte/zx279133-bosa.c
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,495 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 BOSA optical transceiver frontend driver (GN28L95/96/97, UX336x,
@@ -1048,6 +1054,21 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +
 +	zx_bosa_identify(bosa);
 +
++	memset(&diag, 0, sizeof(diag));
++	mutex_lock(&bosa->lock);
++	ret = zx_bosa_read_ddm_locked(bosa, &diag);
++	mutex_unlock(&bosa->lock);
++	if (!ret)
++		dev_info(dev,
++			 "BOSA %s (PN='%s' id=0x%02x caps=0x%02x) temp=%d mC vcc=%u mV tx_dis=%u rx_los=%u\n",
++			 bosa->chip_name, bosa->part_number, bosa->chip_id,
++			 bosa->supported_modes, diag.temp_mc, diag.vcc_mv,
++			 diag.tx_disabled, diag.rx_los);
++	else
++		dev_info(dev, "BOSA %s (PN='%s' id=0x%02x caps=0x%02x) ready\n",
++			 bosa->chip_name, bosa->part_number, bosa->chip_id,
++			 bosa->supported_modes);
++
 +	mutex_lock(&zx_bosa_global_lock);
 +	zx_active_bosa = bosa;
 +	mutex_unlock(&zx_bosa_global_lock);
@@ -1060,18 +1081,6 @@ zx279133_bosa_get_diag), and the disabled i2c0 node in zx279133.dtsi.
 +	devm_hwmon_device_register_with_info(dev, "zx279133_bosa", bosa,
 +					     &zx_bosa_chip_info, NULL);
 +#endif
-+
-+	memset(&diag, 0, sizeof(diag));
-+	if (!zx_bosa_read_ddm_locked(bosa, &diag))
-+		dev_info(dev,
-+			 "BOSA %s (PN='%s' id=0x%02x caps=0x%02x) temp=%d mC vcc=%u mV tx_dis=%u rx_los=%u\n",
-+			 bosa->chip_name, bosa->part_number, bosa->chip_id,
-+			 bosa->supported_modes, diag.temp_mc, diag.vcc_mv,
-+			 diag.tx_disabled, diag.rx_los);
-+	else
-+		dev_info(dev, "BOSA %s (PN='%s' id=0x%02x caps=0x%02x) ready\n",
-+			 bosa->chip_name, bosa->part_number, bosa->chip_id,
-+			 bosa->supported_modes);
 +	return 0;
 +}
 +

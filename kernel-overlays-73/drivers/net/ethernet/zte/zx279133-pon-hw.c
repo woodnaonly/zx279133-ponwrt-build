@@ -157,7 +157,6 @@ struct zx279133_pon {
 	bool defer_tx_until_configured;
 	bool user_configured;
 	bool loopback_o5;
-	atomic_t inject_active;
 	bool has_gpon_serdes_a0;
 	u32 gpon_serdes_a0;
 	bool tx_enabled;
@@ -353,29 +352,37 @@ int zx279133_pon_hw_register_ops(const struct zx279133_pon_hw_ops *ops)
 {
 	struct zx279133_pon *pon;
 	unsigned long flags;
-	bool have_pon = false, o5_ready = false;
-	u8 mode = ZTE_PON_MODE_XGPON;
 
 	if (!ops)
 		return -EINVAL;
 
-	spin_lock_irqsave(&g_pon_ops_lock, flags);
-	g_pon_ops = *ops;
-	g_pon_ops_registered = true;
-	spin_unlock_irqrestore(&g_pon_ops_lock, flags);
-
-	rcu_read_lock();
-	pon = rcu_dereference(g_zx279133_pon);
+	down_read(&g_zte_pon_rwsem);
+	pon = rcu_dereference_protected(g_zx279133_pon,
+					lockdep_is_held(&g_zte_pon_rwsem));
 	if (pon && !READ_ONCE(pon->stopping)) {
-		mode = READ_ONCE(pon->pon_mode);
-		o5_ready = zx279133_pon_data_carrier_ready(pon);
-		have_pon = true;
+		bool o5_ready;
+		u8 mode;
+
+		mutex_lock(&pon->hw_lock);
+		spin_lock_irqsave(&g_pon_ops_lock, flags);
+		g_pon_ops = *ops;
+		g_pon_ops_registered = true;
+		spin_unlock_irqrestore(&g_pon_ops_lock, flags);
+
+		if (!READ_ONCE(pon->stopping)) {
+			mode = pon->pon_mode;
+			o5_ready = zx279133_pon_data_carrier_ready(pon);
+			zx279133_pon_ops_sync_wan_mode(mode);
+			zx279133_pon_ops_set_o5_state(o5_ready, mode);
+		}
+		mutex_unlock(&pon->hw_lock);
+	} else {
+		spin_lock_irqsave(&g_pon_ops_lock, flags);
+		g_pon_ops = *ops;
+		g_pon_ops_registered = true;
+		spin_unlock_irqrestore(&g_pon_ops_lock, flags);
 	}
-	rcu_read_unlock();
-	if (have_pon) {
-		zx279133_pon_ops_sync_wan_mode(mode);
-		zx279133_pon_ops_set_o5_state(o5_ready, mode);
-	}
+	up_read(&g_zte_pon_rwsem);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(zx279133_pon_hw_register_ops);
@@ -4069,11 +4076,12 @@ static bool zx279133_pon_ingest_omci_frame(struct zx279133_pon *pon,
 	return woke;
 }
 
-void zx279133_pon_hw_rx_omci(const u8 *data, unsigned int len, u32 word1)
+static void zx279133_pon_hw_rx_omci_internal(const u8 *data, unsigned int len,
+					     u32 word1, bool inject)
 {
 	struct zx279133_pon *pon;
 	unsigned long flags;
-	bool inject, woke = false;
+	bool woke = false;
 
 	if (!data)
 		return;
@@ -4084,8 +4092,6 @@ void zx279133_pon_hw_rx_omci(const u8 *data, unsigned int len, u32 word1)
 		rcu_read_unlock();
 		return;
 	}
-
-	inject = atomic_read(&pon->inject_active) > 0;
 
 	spin_lock_irqsave(&pon->omci_rx_q_lock, flags);
 	pon->idm_omci_cb_cnt++;
@@ -4146,6 +4152,11 @@ void zx279133_pon_hw_rx_omci(const u8 *data, unsigned int len, u32 word1)
 	rcu_read_unlock();
 	if (woke)
 		wake_up_interruptible_all(&g_zte_pon_waitq);
+}
+
+void zx279133_pon_hw_rx_omci(const u8 *data, unsigned int len, u32 word1)
+{
+	zx279133_pon_hw_rx_omci_internal(data, len, word1, false);
 }
 EXPORT_SYMBOL_GPL(zx279133_pon_hw_rx_omci);
 
@@ -6329,23 +6340,25 @@ static int zx279133_pon_ioctl_set_config(struct zx279133_pon *pon,
 			return -EINVAL;
 	}
 	if (cfg->flags & ZTE_PON_CFG_F_SET_CRED) {
-		char tmp_sn[20], tmp_reg[ZX279133_PON_REGID_TEXT_LEN];
-		const char *rval;
+		char tmp_sn[20], tmp_loid[28], tmp_pwd[16];
+		char tmp_reg[ZX279133_PON_REGID_TEXT_LEN];
+		const char *sval, *rval;
 
 		memcpy(tmp_sn, cfg->sn, sizeof(tmp_sn));
 		tmp_sn[sizeof(tmp_sn) - 1] = '\0';
-		strim(tmp_sn);
-		ret = zx279133_pon_normalize_sn(tmp_sn, norm_sn);
+		sval = strim(tmp_sn);
+		ret = zx279133_pon_normalize_sn(sval, norm_sn);
 		if (ret)
 			return ret;
 
-		memcpy(clean_loid, cfg->loid, sizeof(clean_loid));
-		clean_loid[sizeof(clean_loid) - 1] = '\0';
-		strim(clean_loid);
+		memcpy(tmp_loid, cfg->loid, sizeof(tmp_loid));
+		tmp_loid[sizeof(tmp_loid) - 1] = '\0';
+		strscpy(clean_loid, strim(tmp_loid), sizeof(clean_loid));
 
-		memcpy(clean_pwd, cfg->loid_passwd, sizeof(clean_pwd));
-		clean_pwd[sizeof(clean_pwd) - 1] = '\0';
-		strim(clean_pwd);
+		memcpy(tmp_pwd, cfg->loid_passwd, sizeof(tmp_pwd));
+		tmp_pwd[sizeof(tmp_pwd) - 1] = '\0';
+		strscpy(clean_pwd, strim(tmp_pwd), sizeof(clean_pwd));
+		memzero_explicit(tmp_pwd, sizeof(tmp_pwd));
 
 		memcpy(tmp_reg, cfg->regid, sizeof(tmp_reg));
 		tmp_reg[sizeof(tmp_reg) - 1] = '\0';
@@ -7211,9 +7224,8 @@ static ssize_t zx279133_pon_inject_rx_write(struct file *file,
 		}
 	}
 
-	atomic_inc(&pon->inject_active);
-	zx279133_pon_hw_rx_omci(frame, (unsigned int)frame_len, BIT(15));
-	atomic_dec(&pon->inject_active);
+	zx279133_pon_hw_rx_omci_internal(frame, (unsigned int)frame_len,
+					 BIT(15), true);
 
 	kfree(inbuf);
 	kfree(frame);
@@ -7659,7 +7671,6 @@ static int zx279133_pon_hw_probe(struct platform_device *pdev)
 	spin_lock_init(&pon->omci_tx_lock);
 	spin_lock_init(&pon->omci_fifo_lock);
 	atomic_set(&pon->master_open, 0);
-	atomic_set(&pon->inject_active, 0);
 	pon->state_seq = 1;
 
 	pon->pon_mode = (initial_mode >= 0 &&

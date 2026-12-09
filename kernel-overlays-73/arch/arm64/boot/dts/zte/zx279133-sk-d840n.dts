@@ -87,7 +87,7 @@
 		 * agreeing is what makes the root device the same in all three. mtdblock5 is
 		 * pinned by the mtd5 alias below, and jffs2 is what the root partition holds.
 		 */
-		bootargs = "console=ttyAMA0,115200n8 root=/dev/mtdblock5 rootfstype=jffs2 ro rootwait";
+		bootargs = "console=ttyAMA0,115200n8 root=/dev/mtdblock5 rootfstype=jffs2 ro rootwait clk_ignore_unused pd_ignore_unused";
 	};
 
 	cpus {

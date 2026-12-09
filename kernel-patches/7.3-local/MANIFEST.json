@@ -154,8 +154,8 @@
     },
     {
       "file": "340-sk-zx279133-bosa-optical.patch",
-      "sha256": "a42f0cab5bb20d9c4f61c8eb66d076f10ea766238b48b87da5ab8ed4e6c7c107",
-      "bytes": 31065,
+      "sha256": "f16eec0de3e30922cc3a1c4d123f99c38bd9fd209f644a84dac05276ab193364",
+      "bytes": 31298,
       "what": "Add LSP1 I2C0 clock/reset (0x14f0000c), pinctrl i2c0 mux (p0-6/p0-7), the ZX279133/ZX296718 I2C controller driver (0x14f03000), the GN28L95/96/SFF-8472 optical BOSA frontend driver (eye-safe default TX disable, live DDM hwmon telemetry and exported capability/diag API), and the disabled i2c0 node in zx279133.dtsi; add adaptive multi-BOSA I2C 0x51 probe (0xa0=GN28L95, 0xa1=GN28L96, GN28L97, UX3360, UX3361) with safe page restore (ZWRT 616bc39); harden multi-BOSA probe with 0x7b..0x7e=0xff unlock, 5ms page-settle delays, GN28L95 0x02 / orig_page restore (ZWRT #51)."
     },
     {
@@ -215,8 +215,8 @@
     {
       "file": "440-sk-mtd-spinand-extra-ids.patch",
       "what": "Add 16 extra multi-batch SPI-NAND flash IDs (Dosilicon DS35Q2GA/2GB/2GBS, Foresee, HeYangTek, ESMT F50L2G41LB, FMSH FM25S02A, XTX XT26G01C/02C/04C) from fxfall/ZWRT 190-mtd-sr1010-spinand.patch without altering upstream 7.3/190 or board-verified unim.c.",
-      "sha256": "56ba6f1d2afa20b31991c459ab9f949e0915ca0a66242d1a195eb30ff731cc12",
-      "bytes": 12737
+      "sha256": "13686f04fc71709ec2157de086cd4a380d42bdce1a00ecdf21e8a1dd6e1ac062",
+      "bytes": 12705
     },
     {
       "file": "450-sk-flow-indr-cleanup.patch",
@@ -274,8 +274,8 @@
     },
     {
       "file": "540-sk-acl164-policer.patch",
-      "sha256": "b4e63ae26e4ffd6c7e784d2c5773675f396c7d363f833d7aa7d33e5bf2b0d131",
-      "bytes": 18080,
+      "sha256": "5f4958278e4ba91bff18cf55371957bbccc166cc0a3f4c57da20bffd87da9a05",
+      "bytes": 19851,
       "what": "Enable ONU ACL #164 hardware byte-rate policing (FLOW_ACTION_POLICE via 64 managed PLCR SDT 252 SRAM flow IDs 64..127, r[0] BIT(24) + r[4][19:14], calibrated PLCR clock 344000/1000/24/16000) and per-flow QoS egress queue override (FLOW_ACTION_PRIORITY 0..7 via dedicated qos_que_en/qos_que -> r[0] BIT(21) + r[3][5:1] keeping r[5][31:23] TM/PON out_qid clean and C-12b ONU ssch_*_set guards intact), fixing latent words[0..2] readback in zx279133_plcr_binding_io(id < 128) and meter_binding_restore() with full meter lease cleanup on error/remove/retire paths."
     },
     {
@@ -298,8 +298,8 @@
     },
     {
       "file": "580-sk-pon-datapath-offload.patch",
-      "sha256": "9e86b287ef2b7f2ae0d60662b508d9a356235e47b5b87a9ad5a9b5afb79a4c00",
-      "bytes": 55514,
+      "sha256": "ec8bc2451fc99d4f53e554bbea80892dc0961c9be999fa6f2ab570a6cdc83fd2",
+      "bytes": 55968,
       "what": "Unify ZX279133 NPU/IDM/TM/ACL164 PON datapath on zx279133-pon-hw and retire legacy stub hooks: remove zx279133_pon_attach/stop/carrier_kick/note_rxsd, register zx279133-pon LED trigger in zx279133-main.c and drive eth0 carrier + green LED exclusively from zx279133_pon_hw_cb_set_o5_state() (keeping carrier OFF until O5 and skipping fixed-link phylink when pon-hw is present), serialize zx279133_pon_hw_cb_read_npu_diag() under eth->datapath_lock, serialize zx279133_pon_hw_cb_flush_offload() and PON HW reinit/soft-reset transactions under np->access -> eth->datapath_lock, linearize TX SKBs before zx279133_pon_hw_tx_vlan_fixup(), keep read-only pon_serdes and pon_bosa sysfs attrs on eth0, move Queue 0 zx279133_omci_prepare()/reclaim() into zx279133-idm.c, and wire OMCI/OAM RX/TX, UOPC/USCH WAN sync, and ACL #164 PON GEM/T-CONT offload."
     }
   ]

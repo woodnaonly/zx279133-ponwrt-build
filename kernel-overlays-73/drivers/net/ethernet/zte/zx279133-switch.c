@@ -2088,6 +2088,11 @@ static void zx279133_switch_release(void *data)
 {
 	struct zx279133_switch *priv = data;
 
+	if (priv->dsa_registered) {
+		dsa_unregister_switch(priv->ds);
+		priv->dsa_registered = false;
+	}
+
 	/* The release action runs before the older watcher cleanup action. */
 	cancel_delayed_work_sync(&priv->lane_work);
 
@@ -2123,6 +2128,14 @@ static void zx279133_switch_release(void *data)
 	if (priv->datapath_held) {
 		zx279133_lan_service_datapath_put(priv->service);
 		priv->datapath_held = false;
+	}
+	if (priv->outer_mdio) {
+		put_device(&priv->outer_mdio->dev);
+		priv->outer_mdio = NULL;
+	}
+	if (priv->uni_mdio) {
+		put_device(&priv->uni_mdio->dev);
+		priv->uni_mdio = NULL;
 	}
 }
 
@@ -2205,10 +2218,11 @@ static void zx279133_switch_outerphy_dump(struct zx279133_switch *priv);
 static struct mii_bus *zx279133_switch_outer_mdio(struct zx279133_switch *priv)
 {
 	struct device_node *np;
-	struct mii_bus *bus;
+	struct mii_bus *bus, *prev;
 
-	if (priv->outer_mdio)
-		return priv->outer_mdio;
+	bus = READ_ONCE(priv->outer_mdio);
+	if (bus)
+		return bus;
 
 	np = of_parse_phandle(priv->dev->parent->of_node,
 			       "zx279133,outer-phy-bus", 0);
@@ -2219,7 +2233,11 @@ static struct mii_bus *zx279133_switch_outer_mdio(struct zx279133_switch *priv)
 	if (!bus)
 		return NULL;
 
-	priv->outer_mdio = bus;
+	prev = cmpxchg(&priv->outer_mdio, NULL, bus);
+	if (prev) {
+		put_device(&bus->dev);
+		return prev;
+	}
 	return bus;
 }
 
@@ -3782,7 +3800,7 @@ static int zx279133_switch_mdio_setup(struct zx279133_switch *priv,
 		return -ENODEV;
 	}
 
-	ret = phy_drivers_register(&zx279133_switch_phy_driver, 1, NULL);
+	ret = phy_drivers_register(&zx279133_switch_phy_driver, 1, THIS_MODULE);
 	if (ret)
 		return ret;
 
@@ -3978,6 +3996,7 @@ static bool zx279133_switch_conduit_present(struct device *dev)
 			netdev_put(conduit, &tracker);
 			present = true;
 		}
+		of_node_put(port);
 		break;
 	}
 	of_node_put(ports);
@@ -4065,6 +4084,26 @@ static void zx279133_switch_xmac_set_speed(struct zx279133_switch *priv,
 	u32 value;
 
 	zx279133_switch_xmac_lock(priv);
+	if (!priv->xmac_configured) {
+		priv->saved_xmac_tx =
+			zx279133_switch_nppt_read(priv, xmac + ZX279133_XMAC_TX_CTRL);
+		priv->saved_xmac_rx =
+			zx279133_switch_nppt_read(priv, xmac + ZX279133_XMAC_RX_CTRL);
+		priv->saved_xmac_frame =
+			zx279133_switch_nppt_read(priv, xmac + ZX279133_XMAC_FRAME_CFG);
+		priv->saved_xmac_mode =
+			zx279133_switch_nppt_read(priv, xmac + ZX279133_XMAC_MODE_CFG);
+		priv->saved_xmac_duplex =
+			zx279133_switch_nppt_read(priv, xmac + ZX279133_XMAC_DUPLEX);
+		priv->saved_xmac_misc =
+			zx279133_switch_nppt_read(priv, xmac + ZX279133_XMAC_MISC_CFG);
+		priv->saved_xmac_reset =
+			zx279133_switch_nppt_read(priv, ZX279133_SYS_SOFT_RESET);
+		priv->saved_sopc_send =
+			zx279133_switch_nppt_read(priv, ZX279133_XMAC0_SOPC_SEND);
+		priv->saved_sopc_duplex =
+			zx279133_switch_nppt_read(priv, ZX279133_XMAC_SOPC_DUPLEX);
+	}
 	value = zx279133_switch_nppt_read(priv, xmac + ZX279133_XMAC_RX_CTRL);
 	zx279133_switch_nppt_write(priv, xmac + ZX279133_XMAC_RX_CTRL,
 				    value & ~ZX279133_XMAC_ENABLE);
@@ -4303,9 +4342,11 @@ static int zx279133_switch_probe(struct platform_device *pdev)
 			 "the 9132's PHY bus is not registered; port link state will be unknown\n");
 
 	ret = zx279133_lan_service_datapath_get(priv->service);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "failed to acquire shared NPPT/IDM datapath\n");
+	if (ret) {
+		dev_err_probe(dev, ret,
+			      "failed to acquire shared NPPT/IDM datapath\n");
+		goto err_uni_mdio_put;
+	}
 	priv->datapath_held = true;
 	if (!zx279133_lan_service_control_begin(priv->service)) {
 		ret = -ENETDOWN;
@@ -4524,6 +4565,11 @@ err_datapath_put:
 	if (priv->datapath_held) {
 		zx279133_lan_service_datapath_put(priv->service);
 		priv->datapath_held = false;
+	}
+err_uni_mdio_put:
+	if (priv->uni_mdio) {
+		put_device(&priv->uni_mdio->dev);
+		priv->uni_mdio = NULL;
 	}
 	return ret;
 }
