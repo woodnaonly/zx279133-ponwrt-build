@@ -28,12 +28,17 @@ ROLE_ALLOWED_EXEC = {
     "luci-skd840n-system": {"/usr/libexec/sk-cpu-freq": ["exec"]},
 }
 for role_name, role in acl.items():
+    # P1-18: read-only roles must NEVER grant file.exec or execute privileged helpers.
+    read_grants = role.get("read", {})
+    assert "file" not in read_grants, (role_name, "read must not grant file exec", read_grants)
+    assert "file" not in read_grants.get("ubus", {}), (role_name, "read must not grant ubus file.exec", read_grants)
     for access in ("read", "write"):
         grants = role.get(access, {})
         files = grants.get("file", {})
         assert not files or files == ROLE_ALLOWED_EXEC[role_name], (role_name, access, files)
         assert not (set(grants) - {"ubus", "uci", "file"})
         assert "*" not in json.dumps(grants)
+assert "wan_status" in acl["luci-app-sk-d840n-pon"]["read"]["ubus"]["luci.skd840n-pon"]
 # The write scope: each role owns only its dedicated UCI sections and its single
 # allowlisted helper binary. Nothing else: no other section, no other program, no wildcard.
 assert acl["luci-app-sk-d840n-pon"]["write"] == {
@@ -57,7 +62,14 @@ for resource in PACKAGE.rglob("*"):
     assert b"\r" not in resource.read_bytes(), resource
     assert not re.search(r"TYFZA1|tyfza1|pon0|0x4f[0-9a-f]{7}", source), resource
     if resource.name.startswith("luci.skd840n"):
-        assert not re.search(r"\b(system|popen|exec|writefile)\s*\(", source), resource
+        assert not re.search(r"\b(system|exec|writefile)\s*\(", source), resource
+        if resource.name == "luci.skd840n-pon":
+            # Only the single bounded read-only sk-wan-switch status call may use popen().
+            popen_calls = re.findall(r"\bpopen\s*\([^)]*\)", source)
+            assert len(popen_calls) == 1, (resource, popen_calls)
+            assert "'/usr/libexec/sk-wan-switch status'" in source, resource
+        else:
+            assert not re.search(r"\bpopen\s*\(", source), resource
     # The page may name only the program the ACL allows, so that the two
     # cannot drift apart.  Only the page's own javascript: the ucode
     # plugins have a shebang, and an interpreter is not a program the
@@ -133,15 +145,17 @@ assert ("uci", "commit") in declared_rpcs, "expected uci.commit rpc.declare in f
 configure = (ROOT / "scripts/configure-sk-d840n.sh").read_text(encoding="utf-8")
 # include/scan.mk scans recipe text before evaluating luci.mk. Without this
 # signature a custom LuCI package disappears entirely, not merely as '=n'.
-for relative in ("luci-app-sk-d840n-pon/Makefile", "libs/libzxpon-omci/Makefile", "libs/libnftnl/Makefile", "network/config/firewall4/Makefile", "network/utils/nftables/Makefile", "network/utils/iproute2/Makefile"):
+for relative in ("luci-app-sk-d840n-pon/Makefile", "utils/zte-pon-tools/Makefile", "libs/libnftnl/Makefile", "network/config/firewall4/Makefile", "network/utils/nftables/Makefile", "network/utils/iproute2/Makefile"):
     recipe = ROOT / "overlays/package" / relative
     assert re.search(r"call (Build/DefaultTargets|BuildPackage|KernelPackage)", recipe.read_text(encoding="utf-8")), recipe
-for package in ("firewall4", "luci-app-sk-d840n-pon", "luci-theme-argon"):
+for package in ("zte-pon-tools", "firewall4", "luci-app-sk-d840n-pon", "luci-theme-argon"):
     assert "CONFIG_PACKAGE_" + package + "=y" in configure
+assert "pin_y ZTE_ZX279133_PON_HW" in configure
 assert "1917d2f0c02d084bf1311310d0fe55f1803ae121" in (ROOT / "scripts/prepare-sk-d840n-ui.sh").read_text(encoding="utf-8")
-# The OMCI engine is built by cargo, and the 7.3 line is the one that
-# builds the images: the retired 6.18 line has no toolchain step left.
-assert "1.100.1" in (ROOT / ".github/workflows/build-sk-d840n-73.yml").read_text(encoding="utf-8")
+# Single-track C11 zte-pon-tools replaces Rust libzxpon-omci; no Rust toolchain is installed.
+wf73 = (ROOT / ".github/workflows/build-sk-d840n-73.yml").read_text(encoding="utf-8")
+assert "rustup toolchain install" not in wf73
+assert "tools/zte-pon-tools/src" in wf73
 for isolated in ("libs/libnftnl/Makefile", "network/utils/nftables/Makefile", "network/utils/iproute2/Makefile"):
     assert "PATCH_DIR:=./sk-patches" in (ROOT / "overlays/package" / isolated).read_text(encoding="utf-8"), isolated
 fw4 = ROOT / "overlays/package/network/config/firewall4"
@@ -223,7 +237,13 @@ for sym in ("ZTE_PON_ABI_VERSION", '"/dev/zte-pon"', "ZTE_PON_IOC_GET_INFO",
 hw_h = (ROOT / "kernel-overlays-73/include/linux/zx279133-pon-hw.h").read_text(encoding="utf-8")
 for sym in ("zx279133_pon_hw_register_ops", "zx279133_pon_hw_rx_omci", "zx279133_pon_hw_flow_gem"):
     assert sym in hw_h, sym
-assert "[ -c /dev/zte-pon ] && return 0" in (ROOT / "overlays/package/utils/zxpond/files/zxpond.init").read_text(encoding="utf-8")
-assert 'access("/dev/zte-pon", F_OK) == 0' in (ROOT / "overlays/package/utils/zxpond/src/zxpond.c").read_text(encoding="utf-8")
-assert "version 2 of the GNU General Public License" in (ROOT / "overlays/package/libs/libzxpon-omci/omci/LICENSE").read_text(encoding="utf-8")
-print("PASS: 8 menu targets, bounded RPC/ACL (one named program, no wildcard), no donor runtime paths, unified pon-hw eye-safety/CAP_NET_ADMIN/zxpond yield, UTF-8, source pins and build selections")
+assert not (ROOT / "overlays/package/utils/zxpond").exists(), "legacy zxpond package must be removed"
+assert not (ROOT / "overlays/package/libs/libzxpon-omci").exists(), "legacy libzxpon-omci package must be removed"
+zte_pkg = ROOT / "overlays/package/utils/zte-pon-tools"
+assert (zte_pkg / "Makefile").is_file()
+assert (zte_pkg / "files/zte-pond.init").is_file()
+assert (zte_pkg / "files/zte-pon-tools.keep").is_file()
+assert (zte_pkg / "files/identity").is_file()
+assert "/usr/sbin/zte-pond --migrate" in (RUNTIME / "etc/uci-defaults/94-skd840n-pon").read_text(encoding="utf-8")
+assert "+zte-pon-tools" in (PACKAGE / "Makefile").read_text(encoding="utf-8")
+print("PASS: 8 menu targets, bounded RPC/ACL (read-only zero file.exec, no wildcard), no donor runtime paths, unified pon-hw + zte-pon-tools single-track, UTF-8, source pins and build selections")

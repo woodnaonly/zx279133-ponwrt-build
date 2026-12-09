@@ -15,6 +15,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -483,31 +484,66 @@ static bool query_pond_ipc(const char *sock_path, const char *cmd,
 			   struct zte_strbuf *out)
 {
 	struct sockaddr_un sun;
+	struct timeval tv;
+	const char *eff_sock = (sock_path && *sock_path) ? sock_path : ZTE_PON_SOCK_PATH;
 	char buf[2048];
+	size_t cmd_len, woff = 0;
 	int fd;
 	ssize_t n;
+
+	if (!cmd || !out || strlen(eff_sock) >= sizeof(sun.sun_path))
+		return false;
 
 	fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0)
 		return false;
+	tv.tv_sec = 2;
+	tv.tv_usec = 0;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
 	memset(&sun, 0, sizeof(sun));
 	sun.sun_family = AF_UNIX;
-	snprintf(sun.sun_path, sizeof(sun.sun_path), "%s",
-		 sock_path ? sock_path : ZTE_PON_SOCK_PATH);
+	snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", eff_sock);
 	if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
 		close(fd);
 		return false;
 	}
-	if (write(fd, cmd, strlen(cmd)) < 0) {
+	cmd_len = strlen(cmd);
+	while (woff < cmd_len) {
+		ssize_t w = write(fd, cmd + woff, cmd_len - woff);
+
+		if (w > 0) {
+			woff += (size_t)w;
+			continue;
+		}
+		if (w < 0 && errno == EINTR)
+			continue;
 		close(fd);
 		return false;
 	}
-	while ((n = read(fd, buf, sizeof(buf) - 1U)) > 0) {
-		buf[n] = '\0';
-		sb_puts(out, buf);
+	for (;;) {
+		n = read(fd, buf, sizeof(buf) - 1U);
+		if (n > 0) {
+			buf[n] = '\0';
+			sb_puts(out, buf);
+			if (out->oom) {
+				close(fd);
+				return false;
+			}
+			continue;
+		}
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0) {
+			close(fd);
+			return false;
+		}
+		break;
 	}
 	close(fd);
+	if (out->oom || !out->buf)
+		return false;
 	while (out->len > 0 &&
 	       (out->buf[out->len - 1] == '\n' || out->buf[out->len - 1] == '\r')) {
 		out->buf[--out->len] = '\0';
@@ -2171,8 +2207,10 @@ static int run_uci_cmd(char *const argv[])
 		execvp("uci", argv);
 		_exit(127);
 	}
-	if (waitpid(pid, &st, 0) < 0)
-		return -1;
+	while (waitpid(pid, &st, 0) < 0) {
+		if (errno != EINTR)
+			return -1;
+	}
 	return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
 }
 
@@ -2206,12 +2244,23 @@ static int run_uci_capture(char *const argv[], struct zte_strbuf *out)
 		_exit(127);
 	}
 	close(pfd[1]);
-	while ((n = read(pfd[0], buf, sizeof(buf) - 1U)) > 0) {
-		buf[n] = '\0';
-		sb_puts(out, buf);
+	for (;;) {
+		n = read(pfd[0], buf, sizeof(buf) - 1U);
+		if (n > 0) {
+			buf[n] = '\0';
+			sb_puts(out, buf);
+			continue;
+		}
+		if (n < 0 && errno == EINTR)
+			continue;
+		break;
 	}
 	close(pfd[0]);
-	if (waitpid(pid, &st, 0) < 0)
+	while (waitpid(pid, &st, 0) < 0) {
+		if (errno != EINTR)
+			return -1;
+	}
+	if (out->oom)
 		return -1;
 	return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
 }
@@ -2303,6 +2352,8 @@ static void sb_append_uci_opt_line(struct zte_strbuf *sb, const char *key,
 
 	sb_appendf(sb, "\toption %s '", key);
 	for (p = val ? val : ""; *p; p++) {
+		if (*p == '\r' || *p == '\n')
+			continue;
 		if (*p == '\'')
 			sb_puts(sb, "'\\''");
 		else
@@ -2353,31 +2404,47 @@ static bool parse_line_uci_words(const char *line, char *w0, size_t w0_sz,
 	return w0[0] != '\0';
 }
 
-static void update_uci_file_opt(const char *cfg_path, const char *sec_name,
-				const char *key, const char *alias_del,
-				const char *val, const char *extra_key,
-				const char *extra_val)
+static bool read_full_line(FILE *fp, struct zte_strbuf *line_sb)
 {
-	struct zte_strbuf out;
-	char line[512], tmp_path[320];
+	char chunk[512];
+	bool got_any = false;
+
+	line_sb->len = 0;
+	if (line_sb->buf)
+		line_sb->buf[0] = '\0';
+	while (fgets(chunk, sizeof(chunk), fp)) {
+		got_any = true;
+		sb_puts(line_sb, chunk);
+		if (line_sb->oom || strchr(chunk, '\n') != NULL)
+			break;
+	}
+	return got_any && !line_sb->oom;
+}
+
+static int update_uci_file_opt(const char *cfg_path, const char *sec_name,
+			       const char *key, const char *alias_del,
+			       const char *val, const char *extra_key,
+			       const char *extra_val)
+{
+	struct zte_strbuf out, line_sb;
+	char tmp_path[320];
 	FILE *fp;
 	bool in_target = false, saw_target = false;
 	bool wrote_key = false, wrote_extra = false;
 	unsigned int attempt;
-	int fd = -1;
+	int fd = -1, rc = 0;
 
 	if (!cfg_path || !*cfg_path || !sec_name || !*sec_name || !key || !*key)
-		return;
+		return -EINVAL;
 
 	sb_init(&out, 1024);
+	sb_init(&line_sb, 512);
 	fp = fopen(cfg_path, "r");
 	if (fp) {
-		while (fgets(line, sizeof(line), fp)) {
+		while (read_full_line(fp, &line_sb)) {
 			char w0[32], w1[64], w2[64];
-			bool truncated = (!strchr(line, '\n') && !feof(fp));
+			const char *line = line_sb.buf ? line_sb.buf : "";
 
-			if (truncated)
-				drain_long_line(fp, line);
 			if (parse_line_uci_words(line, w0, sizeof(w0),
 						 w1, sizeof(w1),
 						 w2, sizeof(w2))) {
@@ -2416,10 +2483,19 @@ static void update_uci_file_opt(const char *cfg_path, const char *sec_name,
 				}
 			}
 			sb_puts(&out, line);
-			if (truncated)
-				sb_puts(&out, "\n");
 		}
+		if (ferror(fp))
+			rc = -EIO;
 		fclose(fp);
+	} else if (errno != ENOENT) {
+		rc = -errno;
+	}
+	if (line_sb.oom)
+		rc = -ENOMEM;
+	sb_free(&line_sb);
+	if (rc != 0) {
+		sb_free(&out);
+		return rc;
 	}
 
 	if (in_target) {
@@ -2442,7 +2518,7 @@ static void update_uci_file_opt(const char *cfg_path, const char *sec_name,
 
 	if (out.oom || !out.buf) {
 		sb_free(&out);
-		return;
+		return -ENOMEM;
 	}
 
 	for (attempt = 0; attempt < 16U; attempt++) {
@@ -2451,7 +2527,7 @@ static void update_uci_file_opt(const char *cfg_path, const char *sec_name,
 
 		if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
 			sb_free(&out);
-			return;
+			return -ENAMETOOLONG;
 		}
 		fd = open(tmp_path,
 			  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
@@ -2459,17 +2535,17 @@ static void update_uci_file_opt(const char *cfg_path, const char *sec_name,
 		if (fd >= 0)
 			break;
 		if (errno != EEXIST) {
+			rc = -errno;
 			sb_free(&out);
-			return;
+			return rc;
 		}
 	}
 	if (fd < 0) {
 		sb_free(&out);
-		return;
+		return -EEXIST;
 	}
 	{
 		size_t off = 0;
-		bool ok = true;
 
 		while (off < out.len) {
 			ssize_t w = write(fd, out.buf + off, out.len - off);
@@ -2477,34 +2553,58 @@ static void update_uci_file_opt(const char *cfg_path, const char *sec_name,
 			if (w < 0) {
 				if (errno == EINTR)
 					continue;
-				ok = false;
+				rc = -errno;
 				break;
 			}
 			off += (size_t)w;
 		}
-		if (ok && fsync(fd) != 0)
-			ok = false;
-		if (close(fd) != 0)
-			ok = false;
-		if (!ok || rename(tmp_path, cfg_path) != 0)
+		if (rc == 0 && fsync(fd) != 0)
+			rc = -errno;
+		if (close(fd) != 0 && rc == 0)
+			rc = -errno;
+		if (rc != 0 || rename(tmp_path, cfg_path) != 0) {
+			if (rc == 0)
+				rc = -errno;
 			unlink(tmp_path);
+		}
 	}
 	sb_free(&out);
+	return rc;
 }
 
 static void persist_uci_netdev_mac(const char *pon_cfg_path,
 				   const char *ifname, const char *norm_mac)
 {
 	struct zte_strbuf dump;
-	char *show_argv[] = { "uci", "-q", "show", "network", NULL };
+	const char *net_cfg_path = zte_get_net_cfg_path();
+	char net_dir[192] = { 0 }, net_pkg[64] = { 0 };
+	bool custom_net = split_uci_pkg_path(net_cfg_path, net_dir,
+					     sizeof(net_dir), net_pkg,
+					     sizeof(net_pkg)) &&
+			  net_dir[0] != '\0';
+	const char *eff_net_pkg = custom_net ? net_pkg : "network";
 	char dev_secs[8][64], if_secs[8][64];
 	size_t ndev = 0, nif = 0, i;
 	char cur_sec[64] = { 0 }, cur_type[32] = { 0 };
 	char cur_name[64] = { 0 }, cur_dev[64] = { 0 };
-	char expr[160];
+	char expr[160], pkg_prefix[72];
+	size_t pfx_len;
+	int show_rc;
+
+	snprintf(pkg_prefix, sizeof(pkg_prefix), "%s.", eff_net_pkg);
+	pfx_len = strlen(pkg_prefix);
 
 	sb_init(&dump, 2048);
-	if (run_uci_capture(show_argv, &dump) == 0 && dump.buf) {
+	if (custom_net) {
+		char *show_argv[] = {
+			"uci", "-c", net_dir, "-q", "show", (char *)eff_net_pkg, NULL
+		};
+		show_rc = run_uci_capture(show_argv, &dump);
+	} else {
+		char *show_argv[] = { "uci", "-q", "show", "network", NULL };
+		show_rc = run_uci_capture(show_argv, &dump);
+	}
+	if (show_rc == 0 && dump.buf) {
 		char *p = dump.buf;
 
 		while (*p) {
@@ -2513,15 +2613,15 @@ static void persist_uci_netdev_mac(const char *pon_cfg_path,
 
 			if (nl)
 				*nl = '\0';
-			if (strncmp(p, "network.", 8U) == 0 &&
-			    (eq = strchr(p + 8U, '=')) != NULL) {
+			if (strncmp(p, pkg_prefix, pfx_len) == 0 &&
+			    (eq = strchr(p + pfx_len, '=')) != NULL) {
 				char lhs[96], rhs[128];
-				size_t lsz = (size_t)(eq - (p + 8U));
+				size_t lsz = (size_t)(eq - (p + pfx_len));
 				char *dot;
 
 				if (lsz >= sizeof(lhs))
 					lsz = sizeof(lhs) - 1U;
-				memcpy(lhs, p + 8U, lsz);
+				memcpy(lhs, p + pfx_len, lsz);
 				lhs[lsz] = '\0';
 				strip_uci_quotes(eq + 1, rhs, sizeof(rhs));
 				dot = strchr(lhs, '.');
@@ -2571,49 +2671,60 @@ static void persist_uci_netdev_mac(const char *pon_cfg_path,
 	if (norm_mac && *norm_mac) {
 		if (ndev > 0U) {
 			for (i = 0; i + 1U < ndev; i++) {
-				char *del_argv[] = { "uci", "-q", "delete", expr, NULL };
-
-				snprintf(expr, sizeof(expr), "network.%s.macaddr", dev_secs[i]);
-				(void)run_uci_cmd(del_argv);
+				snprintf(expr, sizeof(expr), "%s.%s.macaddr",
+					 eff_net_pkg, dev_secs[i]);
+				(void)run_uci_pkg_op(custom_net ? net_dir : NULL,
+						     "delete", expr);
 			}
-			{
-				char *set_argv[] = { "uci", "-q", "set", expr, NULL };
-
-				snprintf(expr, sizeof(expr), "network.%s.macaddr=%s",
-					 dev_secs[ndev - 1U], norm_mac);
-				(void)run_uci_cmd(set_argv);
-			}
+			snprintf(expr, sizeof(expr), "%s.%s.macaddr=%s",
+				 eff_net_pkg, dev_secs[ndev - 1U], norm_mac);
+			(void)run_uci_pkg_op(custom_net ? net_dir : NULL,
+					     "set", expr);
 		} else {
-			char *add_argv[] = { "uci", "-q", "add", "network", "device", NULL };
-			char *set_argv[] = { "uci", "-q", "set", expr, NULL };
+			int add_rc;
 
-			if (run_uci_cmd(add_argv) == 0) {
-				snprintf(expr, sizeof(expr), "network.@device[-1].name=%s", ifname);
-				(void)run_uci_cmd(set_argv);
-				snprintf(expr, sizeof(expr), "network.@device[-1].macaddr=%s", norm_mac);
-				(void)run_uci_cmd(set_argv);
+			if (custom_net) {
+				char *add_argv[] = {
+					"uci", "-c", net_dir, "-q", "add",
+					(char *)eff_net_pkg, "device", NULL
+				};
+				add_rc = run_uci_cmd(add_argv);
+			} else {
+				char *add_argv[] = {
+					"uci", "-q", "add", "network", "device", NULL
+				};
+				add_rc = run_uci_cmd(add_argv);
+			}
+			if (add_rc == 0) {
+				snprintf(expr, sizeof(expr), "%s.@device[-1].name=%s",
+					 eff_net_pkg, ifname);
+				(void)run_uci_pkg_op(custom_net ? net_dir : NULL,
+						     "set", expr);
+				snprintf(expr, sizeof(expr), "%s.@device[-1].macaddr=%s",
+					 eff_net_pkg, norm_mac);
+				(void)run_uci_pkg_op(custom_net ? net_dir : NULL,
+						     "set", expr);
 			}
 		}
 	} else {
 		for (i = 0; i < ndev; i++) {
-			char *del_argv[] = { "uci", "-q", "delete", expr, NULL };
-
-			snprintf(expr, sizeof(expr), "network.%s.macaddr", dev_secs[i]);
-			(void)run_uci_cmd(del_argv);
+			snprintf(expr, sizeof(expr), "%s.%s.macaddr",
+				 eff_net_pkg, dev_secs[i]);
+			(void)run_uci_pkg_op(custom_net ? net_dir : NULL,
+					     "delete", expr);
 		}
 	}
 
 	for (i = 0; i < nif; i++) {
-		char *del_argv[] = { "uci", "-q", "delete", expr, NULL };
-
-		snprintf(expr, sizeof(expr), "network.%s.macaddr", if_secs[i]);
-		(void)run_uci_cmd(del_argv);
+		snprintf(expr, sizeof(expr), "%s.%s.macaddr",
+			 eff_net_pkg, if_secs[i]);
+		(void)run_uci_pkg_op(custom_net ? net_dir : NULL,
+				     "delete", expr);
 	}
 
 	{
 		char active_sec[64] = { 0 };
 		char confdir[192] = { 0 }, pkg[64] = { 0 };
-		char *c_net[] = { "uci", "-q", "commit", "network", NULL };
 
 		(void)zte_uci_detect_pon_section(pon_cfg_path, active_sec,
 						 sizeof(active_sec), NULL);
@@ -2631,11 +2742,12 @@ static void persist_uci_netdev_mac(const char *pon_cfg_path,
 			}
 			(void)run_uci_pkg_op(confdir, "commit", pkg);
 		} else if (pon_cfg_path && *pon_cfg_path) {
-			update_uci_file_opt(pon_cfg_path, active_sec,
-					    "mac_address", "macaddr", NULL,
-					    "pon_mac", NULL);
+			(void)update_uci_file_opt(pon_cfg_path, active_sec,
+						  "mac_address", "macaddr", NULL,
+						  "pon_mac", NULL);
 		}
-		(void)run_uci_cmd(c_net);
+		(void)run_uci_pkg_op(custom_net ? net_dir : NULL,
+				     "commit", eff_net_pkg);
 	}
 }
 
@@ -2658,7 +2770,8 @@ static void run_ubus_net_reload(void)
 		execvp("ubus", argv);
 		_exit(127);
 	}
-	(void)waitpid(pid, &st, 0);
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+		;
 }
 
 static bool is_all_hex_len(const char *s, size_t expected_len)
@@ -2674,8 +2787,51 @@ static bool is_all_hex_len(const char *s, size_t expected_len)
 	return true;
 }
 
-static void persist_uci_pon_opt(const char *pon_cfg_path,
-				const char *uci_key, const char *val)
+static bool is_valid_printable_cred(const char *s, size_t max_len)
+{
+	size_t i, n;
+
+	if (!s)
+		return false;
+	n = strlen(s);
+	if (n > max_len)
+		return false;
+	for (i = 0; i < n; i++) {
+		unsigned char c = (unsigned char)s[i];
+
+		if (c < 0x20U || c > 0x7eU)
+			return false;
+	}
+	return true;
+}
+
+static bool is_valid_regid_val(const char *s)
+{
+	size_t n, i;
+
+	if (!s)
+		return false;
+	n = strlen(s);
+	if (n == 0U)
+		return true;
+	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+		size_t hlen = n - 2U;
+
+		if (hlen < 2U || hlen > 72U || (hlen % 2U) != 0U)
+			return false;
+		for (i = 2U; i < n; i++) {
+			if (!isxdigit((unsigned char)s[i]))
+				return false;
+		}
+		return true;
+	}
+	if (n == 72U && is_all_hex_len(s, 72U))
+		return true;
+	return is_valid_printable_cred(s, 36U);
+}
+
+static int persist_uci_pon_opt(const char *pon_cfg_path,
+			       const char *uci_key, const char *val)
 {
 	char active_sec[64] = { 0 };
 	char confdir[192] = { 0 }, pkg[64] = { 0 };
@@ -2687,6 +2843,7 @@ static void persist_uci_pon_opt(const char *pon_cfg_path,
 	const char *store_val = val ? val : "";
 	const char *eff_path = (pon_cfg_path && *pon_cfg_path) ?
 			       pon_cfg_path : "/etc/config/pon";
+	int rc;
 
 	(void)zte_uci_detect_pon_section(eff_path, active_sec,
 					 sizeof(active_sec), &has_luci_keys);
@@ -2722,28 +2879,33 @@ static void persist_uci_pon_opt(const char *pon_cfg_path,
 			       pkg, sizeof(pkg))) {
 		snprintf(expr, sizeof(expr), "%s.%s=pon", pkg, active_sec);
 		if (run_uci_pkg_op(confdir, "set", expr) == 0) {
+			int op_rc;
+
 			snprintf(expr, sizeof(expr), "%s.%s.%s=%s",
 				 pkg, active_sec, uci_key, store_val);
-			(void)run_uci_pkg_op(confdir, "set", expr);
-			if (alias_del) {
+			op_rc = run_uci_pkg_op(confdir, "set", expr);
+			if (op_rc == 0 && alias_del) {
 				snprintf(expr, sizeof(expr), "%s.%s.%s",
 					 pkg, active_sec, alias_del);
 				(void)run_uci_pkg_op(confdir, "delete", expr);
 			}
-			if (extra_key && extra_val) {
+			if (op_rc == 0 && extra_key && extra_val) {
 				snprintf(expr, sizeof(expr), "%s.%s.%s=%s",
 					 pkg, active_sec, extra_key, extra_val);
-				(void)run_uci_pkg_op(confdir, "set", expr);
+				op_rc = run_uci_pkg_op(confdir, "set", expr);
 			}
-			(void)run_uci_pkg_op(confdir, "commit", pkg);
+			if (op_rc == 0)
+				op_rc = run_uci_pkg_op(confdir, "commit", pkg);
 			zte_secure_zero(expr, sizeof(expr));
-			return;
+			if (op_rc == 0)
+				return 0;
 		}
 	}
 
-	update_uci_file_opt(eff_path, active_sec, uci_key, alias_del,
-			    store_val, extra_key, extra_val);
+	rc = update_uci_file_opt(eff_path, active_sec, uci_key, alias_del,
+				 store_val, extra_key, extra_val);
 	zte_secure_zero(expr, sizeof(expr));
+	return rc;
 }
 
 static int cmd_cred_update(const char *dev_path, const char *pon_cfg_path,
@@ -2860,19 +3022,45 @@ static int cmd_cred_update(const char *dev_path, const char *pon_cfg_path,
 		uci_key = "serial_number";
 		need_rereg = true;
 	} else if (!strcmp(field, "loid")) {
+		if (!is_valid_printable_cred(new_val, 24U)) {
+			fprintf(stderr,
+				"zte-ponctl: invalid LOID (expect <=24 printable ASCII chars, no control chars)\n");
+			return 1;
+		}
 		uci_key = "loid";
 		need_rereg = true;
 	} else if (!strcmp(field, "loid-password")) {
+		if (!is_valid_printable_cred(new_val, 12U)) {
+			fprintf(stderr,
+				"zte-ponctl: invalid LOID password (expect <=12 printable ASCII chars, no control chars)\n");
+			return 1;
+		}
 		uci_key = "loid_password";
 		need_rereg = true;
 	} else if (!strcmp(field, "regid")) {
+		if (!is_valid_regid_val(new_val)) {
+			fprintf(stderr,
+				"zte-ponctl: invalid Registration ID (expect <=36 printable ASCII, 72 hex, or 0x + even 2..72 hex)\n");
+			return 1;
+		}
 		uci_key = "registration_id";
 		need_rereg = true;
 	}
 
 	/* Persist to unified /etc/config/pon first so SSH and LuCI stay 100% in sync */
-	if (uci_key)
-		persist_uci_pon_opt(pon_cfg_path, uci_key, new_val);
+	if (uci_key) {
+		int prc = persist_uci_pon_opt(pon_cfg_path, uci_key, new_val);
+
+		if (prc != 0) {
+			fprintf(stderr,
+				"zte-ponctl: failed to persist %s to %s: %s\n",
+				uci_key,
+				(pon_cfg_path && *pon_cfg_path) ?
+				pon_cfg_path : "/etc/config/pon",
+				strerror(-prc));
+			return 1;
+		}
+	}
 
 	(void)zte_load_factory_info(&fac, false);
 	(void)zte_load_uci_cfg(pon_cfg_path, "/etc/config/zte-pon", &fac, &ucfg);
@@ -3243,8 +3431,61 @@ static void fill_bin_calib_res(struct zte_pon_bin_calib_res *res,
 		memcpy(res->a2_60, a2_60, 10U);
 }
 
-static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
-				struct zte_pon_bin_calib_res *res_out)
+static int acquire_calib_lock(void)
+{
+#ifdef __linux__
+	int attempt;
+
+	(void)mkdir("/var/lock", 0755);
+	for (attempt = 0; attempt < 2; attempt++) {
+		if (mkdir(ZTE_PON_CALIB_LOCK, 0700) == 0) {
+			char pid_buf[32];
+			int fd, n;
+
+			fd = open(ZTE_PON_CALIB_LOCK "/pid",
+				  O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+				  0600);
+			if (fd < 0) {
+				int err = -errno;
+
+				(void)rmdir(ZTE_PON_CALIB_LOCK);
+				return err;
+			}
+			n = snprintf(pid_buf, sizeof(pid_buf), "%ld\n",
+				     (long)getpid());
+			if (n > 0) {
+				ssize_t w;
+
+				do {
+					w = write(fd, pid_buf, (size_t)n);
+				} while (w < 0 && errno == EINTR);
+			}
+			close(fd);
+			return 0;
+		}
+		if (errno != EEXIST)
+			return -errno;
+		if (zte_is_calib_lock_active())
+			return -EBUSY;
+		(void)unlink(ZTE_PON_CALIB_LOCK "/pid");
+		(void)rmdir(ZTE_PON_CALIB_LOCK);
+	}
+	return -EBUSY;
+#else
+	return 0;
+#endif
+}
+
+static void release_calib_lock(void)
+{
+#ifdef __linux__
+	(void)unlink(ZTE_PON_CALIB_LOCK "/pid");
+	(void)rmdir(ZTE_PON_CALIB_LOCK);
+#endif
+}
+
+static int cmd_calibrate_bin_locked(const char *blob_path, int bus, bool force,
+				    struct zte_pon_bin_calib_res *res_out)
 {
 	uint8_t blob[1029];
 	uint32_t expected_crc = 0, actual_crc;
@@ -3815,6 +4056,23 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 #endif
 }
 
+static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
+				struct zte_pon_bin_calib_res *res_out)
+{
+	int lrc, rc;
+
+	lrc = acquire_calib_lock();
+	if (lrc != 0) {
+		fprintf(stderr,
+			"zte-ponctl: BOSA calibration lock %s unavailable: %s\n",
+			ZTE_PON_CALIB_LOCK, strerror(-lrc));
+		return 1;
+	}
+	rc = cmd_calibrate_bin_locked(blob_path, bus, force, res_out);
+	release_calib_lock();
+	return rc;
+}
+
 static int cmd_calibrate_bin(const char *blob_path, int bus, bool force)
 {
 	return cmd_calibrate_bin_ex(blob_path, bus, force, NULL);
@@ -3869,9 +4127,11 @@ int zte_ponctl_main(int argc, char **argv)
 int main(int argc, char **argv)
 #endif
 {
+	const char *env_cfg = getenv("ZTE_PON_CFG_PATH");
+	const char *env_sock = getenv("ZTE_PON_SOCK_PATH");
 	const char *dev_path = ZTE_PON_DEV_PATH;
-	const char *pon_cfg_path = "/etc/config/pon";
-	const char *sock_path = ZTE_PON_SOCK_PATH;
+	const char *pon_cfg_path = (env_cfg && *env_cfg) ? env_cfg : "/etc/config/pon";
+	const char *sock_path = (env_sock && *env_sock) ? env_sock : ZTE_PON_SOCK_PATH;
 	const char *sub = "status";
 	const char *arg1 = NULL;
 	const char *arg2 = NULL;

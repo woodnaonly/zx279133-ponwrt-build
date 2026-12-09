@@ -191,6 +191,7 @@ pin_y MODULE_UNLOAD
 # second module_platform_driver() inside zx279133.ko would be a second
 # module_init in one module, which does not link.
 pin_y ZTE_ZX279133_SWITCH
+pin_y ZTE_ZX279133_PON_HW
 
 # debugfs and the NPU native hardware debug endpoint (/sys/kernel/debug/zte-npu-*/native).
 # ACL #164, 9132 console, fnoffload, and PON SerDes diagnostics all depend on DEBUG_FS,
@@ -626,7 +627,7 @@ printf 'CONFIG_PACKAGE_tc-tiny=y\n' >>.config
 # 29_ports.js, and a second package installing that path is rejected while
 # the image is assembled. base-files carries the view, and 99-sk-ports
 # copies it into place on the first boot.
-printf 'CONFIG_PACKAGE_zxpond=y\n' >>.config
+printf 'CONFIG_PACKAGE_zte-pon-tools=y\n' >>.config
 printf 'CONFIG_PACKAGE_sk-layout-check=y\n' >>.config
 printf 'CONFIG_PACKAGE_kmod-gpio-button-hotplug=y\n' >>.config
 printf '%s\n' CONFIG_PACKAGE_luci-app-sk-d840n-pon=y CONFIG_PACKAGE_luci-theme-argon=y \
@@ -638,7 +639,7 @@ make defconfig
 skd840n_pin_offload_build_config .config "$OFFLOAD_PROFILE"
 skd840n_pin_kernel_size .config KERNEL_
 skd840n_check_theme_config .config
-for package in kmod-mtd-rw kmod-gpio-button-hotplug sk-layout-check libfdt zxpond libzxpon-omci luci-app-sk-d840n-pon luci-mod-system luci-theme-argon luci-i18n-base-zh-cn luci-i18n-argon-config-zh-cn firewall4 luci-app-firewall luci-i18n-firewall-zh-cn rpcd-mod-ucode ucode-mod-fs; do
+for package in kmod-mtd-rw kmod-gpio-button-hotplug sk-layout-check libfdt zte-pon-tools luci-app-sk-d840n-pon luci-mod-system luci-theme-argon luci-i18n-base-zh-cn luci-i18n-argon-config-zh-cn firewall4 luci-app-firewall luci-i18n-firewall-zh-cn rpcd-mod-ucode ucode-mod-fs; do
 	grep -qx "CONFIG_PACKAGE_$package=y" .config || {
 		echo "Required ONU/firewall package lost after defconfig: $package" >&2; exit 1;
 	}
@@ -694,10 +695,10 @@ grep -qx 'CONFIG_PACKAGE_tc-tiny=y' .config || {
 	grep 'PACKAGE_tc' .config || echo "(no PACKAGE_tc line at all)" >&2
 	exit 1; }
 
-grep -qx 'CONFIG_PACKAGE_zxpond=y' .config || {
-	echo "CONFIG_PACKAGE_zxpond did not survive defconfig - is package/utils/zxpond/Makefile in the tree?" >&2
-	ls -d package/utils/zxpond 2>/dev/null || echo "package/utils/zxpond is NOT in the tree" >&2
-	grep -i 'zxpond' .config || echo "(nothing at all)" >&2
+grep -qx 'CONFIG_PACKAGE_zte-pon-tools=y' .config || {
+	echo "CONFIG_PACKAGE_zte-pon-tools did not survive defconfig - is package/utils/zte-pon-tools/Makefile in the tree?" >&2
+	ls -d package/utils/zte-pon-tools 2>/dev/null || echo "package/utils/zte-pon-tools is NOT in the tree" >&2
+	grep -i 'zte-pon-tools' .config || echo "(nothing at all)" >&2
 	exit 1; }
 
 # CONFIG_DEVMEM lost three rounds, and the winner is not the fragment merge. Read out of

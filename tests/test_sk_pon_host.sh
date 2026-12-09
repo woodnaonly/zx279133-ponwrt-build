@@ -1,28 +1,52 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
+# Host C11 compilation and offline smoke tests for the unified zte-pon-tools stack.
 set -eu
 cd "$(dirname "$0")/.."
 BUILD=$(mktemp -d)
 trap 'rm -rf "$BUILD"' EXIT HUP INT TERM
-SOURCE=overlays/package/utils/zxpond/src
-LIB=overlays/package/libs/libzxpon-omci
-CARGO=${ZX_CARGO:-cargo}
-[ -z "${ZX_CARGO:-}" ] || export RUSTC="$(dirname "$ZX_CARGO")/rustc"
-"$CARGO" test --manifest-path "$LIB/omci/Cargo.toml" --locked
-"$CARGO" build --manifest-path "$LIB/omci/Cargo.toml" --locked
-gcc -Wall -Wextra -Werror -DZX_CONFIG_STANDALONE -I"$SOURCE" -I"$LIB" \
-	tests/sk_pon_config.c "$SOURCE/zxpon-config.c" -o "$BUILD/config"
-"$BUILD/config"
-gcc -Wall -Wextra -Werror -Ikernel-overlays-73/drivers/net/ethernet/zte \
-	tests/sk_pon_descriptor.c -o "$BUILD/descriptor"
-"$BUILD/descriptor"
-gcc -Wall -Wextra -Werror -I"$SOURCE" tests/sk_pon_transport.c "$SOURCE/zxpon-transport.c" \
-	-Wl,--wrap=socket,--wrap=setsockopt,--wrap=close,--wrap=sendto,--wrap=recvfrom -o "$BUILD/transport"
-"$BUILD/transport"
-for test in sk_pon_frames sk_omci_apply sk_omci_key_replay; do
-	extra=
-	[ "$test" != sk_pon_frames ] || extra="$SOURCE/zxpon-backend.c"
-	gcc -Wall -Wextra -I"$SOURCE" -I"$LIB" "tests/$test.c" $extra \
-		"$LIB/omci/target/debug/libzxpon_omci.a" -lpthread -ldl -lm -o "$BUILD/$test"
-	"$BUILD/$test"
-done
+
+SRC=tools/zte-pon-tools/src
+UAPI_H=kernel-overlays-73/include/uapi/linux/zte_pon.h
+mkdir -p "$BUILD/uapi/linux"
+cp "$UAPI_H" "$BUILD/uapi/linux/zte_pon.h"
+
+CFLAGS="-std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Wshadow -Wformat=2 -Werror -I$BUILD/uapi -I$SRC"
+
+# 1. Standalone binaries (matches overlays/package/utils/zte-pon-tools/Makefile)
+gcc $CFLAGS -o "$BUILD/zte-pond" \
+	"$SRC/uci_cfg.c" "$SRC/omci_mib.c" "$SRC/omci_flow.c" \
+	"$SRC/epon_oam.c" "$SRC/main.c" -lm
+gcc $CFLAGS -o "$BUILD/zte-ponctl" \
+	"$SRC/uci_cfg.c" "$SRC/ponctl.c" -lm
+
+# 2. Multicall compile check (-DZTE_CORE_MULTICALL=1)
+gcc $CFLAGS -DZTE_CORE_MULTICALL=1 -fsyntax-only \
+	"$SRC/uci_cfg.c" "$SRC/omci_mib.c" "$SRC/omci_flow.c" \
+	"$SRC/epon_oam.c" "$SRC/main.c" "$SRC/ponctl.c"
+
+# 3. Real host execution: version, help, and legacy identity --migrate
+"$BUILD/zte-pond" --version | grep -q '^zte-pond '
+"$BUILD/zte-ponctl" --help | grep -q 'Usage: zte-ponctl'
+
+cat > "$BUILD/legacy.id" <<'EOF'
+SN=5445535401020304
+REGID=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233
+EOF
+"$BUILD/zte-pond" --migrate -c "$BUILD/pon.uci" --legacy-identity "$BUILD/legacy.id"
+[ -f "$BUILD/pon.uci" ]
+grep -q "option enabled '0'" "$BUILD/pon.uci"
+grep -q "option serial_number '5445535401020304'" "$BUILD/pon.uci"
+grep -q "option registration_id_format 'hex'" "$BUILD/pon.uci"
+[ "$(stat -c %a "$BUILD/pon.uci")" = "600" ]
+
+# Existing config must not be overwritten by a second --migrate
+printf "# sentinel\n" >> "$BUILD/pon.uci"
+"$BUILD/zte-pond" --migrate -c "$BUILD/pon.uci" --legacy-identity "$BUILD/legacy.id"
+grep -q '^# sentinel$' "$BUILD/pon.uci"
+
+# 4. Shell syntax check on init script and loopback script
+sh -n overlays/package/utils/zte-pon-tools/files/zte-pond.init
+sh -n tools/zte-pon-tools/test-no-fiber-loopback.sh
+
+echo "PASS: zte-pon-tools host C11 build (standalone + multicall) and --migrate smoke tests"

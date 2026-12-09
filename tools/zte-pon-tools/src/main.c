@@ -16,6 +16,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -25,6 +26,7 @@
 #endif
 
 #define ZTE_IPC_CLIENT_TIMEOUT_MS 50ULL
+#define ZTE_IPC_SEND_TIMEOUT_MS   250ULL
 
 static volatile sig_atomic_t g_stop_flag = 0;
 static volatile sig_atomic_t g_reload_flag = 0;
@@ -267,6 +269,8 @@ static int open_ipc_server(const char *sock_path, dev_t *out_dev, ino_t *out_ino
 		*out_dev = 0;
 	if (out_ino)
 		*out_ino = 0;
+	if (!sock_path || !*sock_path || strlen(sock_path) >= sizeof(sun.sun_path))
+		return -ENAMETOOLONG;
 
 	ensure_parent_dir(sock_path);
 	unlink(sock_path);
@@ -958,6 +962,187 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 	pon_leds_apply(ctx, pon_mode, los_mode, net_mode);
 }
 
+static bool write_omci_pdu(struct zte_pond_ctx *ctx, const uint8_t *buf,
+			   size_t len, const char *kind)
+{
+	ssize_t w;
+
+	if (!ctx || ctx->pon_fd < 0 || !buf || len == 0U)
+		return false;
+	do {
+		w = write(ctx->pon_fd, buf, len);
+	} while (w < 0 && errno == EINTR);
+	if (w < 0 || (size_t)w != len) {
+		zte_pond_log_event_prio(ctx, LOG_ERR, "omci",
+					"Failed to write OMCI %s (%zuB): %s",
+					kind, len,
+					w < 0 ? strerror(errno) : "short write");
+		return false;
+	}
+	ctx->tx_messages++;
+	return true;
+}
+
+static bool read_self_process_start(char *out, size_t out_sz)
+{
+	FILE *fp;
+	char buf[1024];
+	size_t n;
+	char *rp, *p;
+	unsigned int idx = 0;
+
+	if (!out || out_sz < 2U)
+		return false;
+	out[0] = '\0';
+	fp = fopen("/proc/self/stat", "r");
+	if (!fp)
+		return false;
+	n = fread(buf, 1, sizeof(buf) - 1U, fp);
+	fclose(fp);
+	buf[n] = '\0';
+	rp = strrchr(buf, ')');
+	if (!rp)
+		return false;
+	p = rp + 1;
+	while (*p) {
+		char *tok;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (!*p)
+			break;
+		tok = p;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
+			p++;
+		if (idx == 19U) {
+			size_t tlen = (size_t)(p - tok);
+
+			if (tlen == 0U || tlen >= out_sz)
+				return false;
+			memcpy(out, tok, tlen);
+			out[tlen] = '\0';
+			return true;
+		}
+		idx++;
+	}
+	return false;
+}
+
+static long long boottime_now_s(void)
+{
+	struct timespec ts;
+#ifdef CLOCK_BOOTTIME
+	if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0)
+		return (long long)ts.tv_sec;
+#endif
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+		return (long long)ts.tv_sec;
+	return 0;
+}
+
+static void publish_status_json(const struct zte_pond_ctx *ctx,
+				const char *status_path)
+{
+	struct zte_strbuf sb;
+	char proc_start[64] = { 0 };
+	char tmp_path[256];
+	int fd;
+	size_t off = 0;
+	bool is_epon, cfg_valid, id_cfg, oam_en;
+	const char *oam_disc;
+
+	if (!ctx || !status_path || !*status_path)
+		return;
+	if ((size_t)snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld",
+			     status_path, (long)getpid()) >= sizeof(tmp_path))
+		return;
+
+	(void)read_self_process_start(proc_start, sizeof(proc_start));
+	is_epon = zte_mode_is_epon(ctx->cfg.pon_mode);
+	oam_en = oam_engine_enabled(ctx);
+	cfg_valid = !ctx->cfg.pon_mac_invalid && !ctx->cfg.enh_psk_invalid;
+	id_cfg = ctx->cfg.sn[0] != '\0' || ctx->cfg.loid[0] != '\0' ||
+		 ctx->cfg.regid[0] != '\0';
+	oam_disc = !oam_en ? "disabled" :
+		   (ctx->oam_discovery_complete ? "complete" :
+		    (ctx->oam_remote_stable ? "negotiating" : "idle"));
+
+	sb_init(&sb, 1024);
+	sb_appendf(&sb,
+		   "{\"schema\":1,\"pid\":%ld,\"process_start\":",
+		   (long)getpid());
+	sb_put_json_str(&sb, proc_start);
+	sb_appendf(&sb,
+		   ",\"updated_s\":%lld"
+		   ",\"enabled\":%s"
+		   ",\"configuration_valid\":%s"
+		   ",\"identity_configured\":%s"
+		   ",\"engine_ready\":%s"
+		   ",\"omci_engine_ready\":%s"
+		   ",\"oam_engine_ready\":%s"
+		   ",\"transport_ready\":%s"
+		   ",\"service_ready\":%s"
+		   ",\"backend_state\":",
+		   boottime_now_s(),
+		   ctx->cfg.enabled ? "true" : "false",
+		   cfg_valid ? "true" : "false",
+		   id_cfg ? "true" : "false",
+		   (ctx->cfg.enabled && ctx->pon_fd >= 0) ? "true" : "false",
+		   (ctx->cfg.enabled && !is_epon && ctx->pon_fd >= 0) ? "true" : "false",
+		   (oam_en && ctx->oam_fd >= 0) ? "true" : "false",
+		   ctx->channel_available ? "true" : "false",
+		   ctx->service_ready ? "true" : "false");
+	sb_put_json_str(&sb, ctx->backend_state);
+	sb_puts(&sb, ",\"pon_mode\":");
+	sb_put_json_str(&sb, ctx->cfg.mode_str);
+	sb_puts(&sb, ",\"active_mode\":");
+	sb_put_json_str(&sb, zte_mode_to_str(ctx->cfg.pon_mode));
+	sb_puts(&sb, ",\"mode_error\":0,\"oam_operator\":");
+	sb_put_json_str(&sb, ctx->cfg.oam_profile);
+	sb_puts(&sb, ",\"oam_discovery\":");
+	sb_put_json_str(&sb, oam_disc);
+	sb_appendf(&sb, ",\"oam_ctc_version\":%u,\"oam_auth\":",
+		   (unsigned int)ctx->oam_ctc_version);
+	sb_put_json_str(&sb, zte_auth_meaning_str(ctx->auth_status));
+	sb_appendf(&sb,
+		   ",\"oam_rx_frames\":%llu,\"oam_tx_frames\":%llu"
+		   ",\"omci_rx_frames\":%llu,\"omci_tx_frames\":%llu"
+		   ",\"error\":%d,\"kernel_identity_error\":0}\n",
+		   (unsigned long long)(is_epon ? ctx->rx_messages : 0ULL),
+		   (unsigned long long)(is_epon ? ctx->tx_messages : 0ULL),
+		   (unsigned long long)(!is_epon ? ctx->rx_messages : 0ULL),
+		   (unsigned long long)(!is_epon ? ctx->tx_messages : 0ULL),
+		   (ctx->cfg.enabled && ctx->pon_fd < 0) ? ENOENT : 0);
+
+	if (!sb.oom && sb.buf) {
+		ensure_parent_dir(status_path);
+		fd = open(tmp_path,
+			  O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+			  0644);
+		if (fd >= 0) {
+			bool ok = true;
+
+			while (off < sb.len) {
+				ssize_t w = write(fd, sb.buf + off, sb.len - off);
+
+				if (w > 0) {
+					off += (size_t)w;
+					continue;
+				}
+				if (w < 0 && errno == EINTR)
+					continue;
+				ok = false;
+				break;
+			}
+			if (close(fd) != 0)
+				ok = false;
+			if (!ok || rename(tmp_path, status_path) != 0)
+				unlink(tmp_path);
+		}
+	}
+	sb_free(&sb);
+}
+
 static void drain_omci_channel(struct zte_pond_ctx *ctx)
 {
 	uint8_t rx_buf[ZTE_PON_OMCI_MAX_PDU + 16];
@@ -1004,19 +1189,32 @@ static void drain_omci_channel(struct zte_pond_ctx *ctx)
 			 */
 			if (ctx->esc_pending_msk_push) {
 				struct zte_pon_msk msk_req;
+				int msk_rc;
 
 				memset(&msk_req, 0, sizeof(msk_req));
 				memcpy(msk_req.msk, ctx->esc_pending_msk, 16U);
 				msk_req.ik_mode = ctx->cfg.omci_ik_mode;
-				(void)ioctl(ctx->pon_fd, ZTE_PON_IOC_SET_MSK, &msk_req);
+				msk_rc = ioctl(ctx->pon_fd, ZTE_PON_IOC_SET_MSK,
+					       &msk_req);
 				zte_secure_zero(&msk_req, sizeof(msk_req));
 				zte_secure_zero(ctx->esc_pending_msk,
 						sizeof(ctx->esc_pending_msk));
 				ctx->esc_pending_msk_push = false;
+				if (msk_rc < 0) {
+					size_t res_off = (tx_len >= 11U && tx_buf[3] == 0x0bU) ? 10U : 8U;
+
+					ctx->esc_msk_active = false;
+					ctx->avc_count = 0;
+					if (tx_len > res_off)
+						tx_buf[res_off] = 0x01U; /* OMCI_RES_PROC_ERROR */
+					zte_pond_log_event_prio(
+						ctx, LOG_ERR, "me332",
+						"ZTE_PON_IOC_SET_MSK failed: %s (returning OMCI processing error)",
+						strerror(errno));
+				}
 			}
 
-			if (write(ctx->pon_fd, tx_buf, tx_len) > 0)
-				ctx->tx_messages++;
+			(void)write_omci_pdu(ctx, tx_buf, tx_len, "response");
 
 			while (ctx->test_res_count > 0U) {
 				size_t tr_len = zte_omci_pop_test_result_pdu(ctx,
@@ -1024,8 +1222,7 @@ static void drain_omci_channel(struct zte_pond_ctx *ctx)
 									     sizeof(tx_buf));
 				if (tr_len == 0U)
 					break;
-				if (write(ctx->pon_fd, tx_buf, tr_len) > 0)
-					ctx->tx_messages++;
+				(void)write_omci_pdu(ctx, tx_buf, tr_len, "test_result");
 			}
 
 			while (ctx->avc_count > 0U) {
@@ -1034,8 +1231,7 @@ static void drain_omci_channel(struct zte_pond_ctx *ctx)
 								      sizeof(tx_buf));
 				if (avc_len == 0U)
 					break;
-				if (write(ctx->pon_fd, tx_buf, avc_len) > 0)
-					ctx->tx_messages++;
+				(void)write_omci_pdu(ctx, tx_buf, avc_len, "avc");
 			}
 		}
 
@@ -1064,6 +1260,7 @@ static void reload_runtime_cfg(struct zte_pond_ctx *ctx, const char *pon_cfg_pat
 	(void)zte_load_uci_cfg(pon_cfg_path, "/etc/config/zte-pon",
 			       &ctx->fac, &new_cfg);
 	ctx->cfg = new_cfg;
+	zte_secure_zero(&new_cfg, sizeof(new_cfg));
 	load_local_mac(ctx);
 	snapshot_uci_mac_state(ctx, pon_cfg_path);
 
@@ -1073,8 +1270,11 @@ static void reload_runtime_cfg(struct zte_pond_ctx *ctx, const char *pon_cfg_pat
 			   strcmp(old_epon_auth_mode, ctx->cfg.epon_auth_mode) != 0;
 	zte_secure_zero(old_loid_passwd, sizeof(old_loid_passwd));
 
-	if (!oam_engine_enabled(ctx) ||
-	    strcmp(old_netdev, ctx->cfg.netdev) != 0) {
+	if (!oam_engine_enabled(ctx)) {
+		zte_oam_close_socket(ctx);
+		zte_oam_reset_state(ctx);
+		ctx->next_oam_open_ms = 0;
+	} else if (strcmp(old_netdev, ctx->cfg.netdev) != 0) {
 		zte_oam_close_socket(ctx);
 		ctx->next_oam_open_ms = 0;
 	}
@@ -1126,6 +1326,7 @@ static void reload_runtime_cfg(struct zte_pond_ctx *ctx, const char *pon_cfg_pat
 			   ctx->cfg.epon_auth_mode,
 			   ctx->cfg.loid[0] ? "set" : "empty");
 	log_cfg_warnings(ctx);
+	ctx->next_status_write_ms = 0;
 }
 
 static void poll_uci_and_live_mac(struct zte_pond_ctx *ctx,
@@ -1314,6 +1515,7 @@ static void handle_ipc_accept(struct zte_pond_ctx *ctx, const char *pon_cfg_path
 	sb_puts(&sb, "\n");
 	if (!sb.oom && sb.buf) {
 		size_t off = 0;
+		uint64_t send_deadline = zte_mono_ms() + ZTE_IPC_SEND_TIMEOUT_MS;
 
 		while (off < sb.len) {
 			ssize_t w = send(cfd, sb.buf + off, sb.len - off,
@@ -1330,9 +1532,9 @@ static void handle_ipc_accept(struct zte_pond_ctx *ctx, const char *pon_cfg_path
 				struct pollfd pfd;
 				int rem, pr;
 
-				if (now >= deadline)
+				if (now >= send_deadline)
 					break;
-				rem = (int)(deadline - now);
+				rem = (int)(send_deadline - now);
 				pfd.fd = cfd;
 				pfd.events = POLLOUT;
 				pfd.revents = 0;
@@ -1351,11 +1553,14 @@ static void handle_ipc_accept(struct zte_pond_ctx *ctx, const char *pon_cfg_path
 /* --- Built-in zte-pondctl UNIX socket client --- */
 static int run_pondctl_client(int argc, char **argv)
 {
-	const char *sock_path = ZTE_PON_SOCK_PATH;
+	const char *env_sock = getenv("ZTE_PON_SOCK_PATH");
+	const char *sock_path = (env_sock && *env_sock) ? env_sock : ZTE_PON_SOCK_PATH;
 	const char *cmd = "status";
 	uint32_t after_seq = 0;
 	struct sockaddr_un sun;
+	struct timeval tv;
 	char req[64], buf[4096];
+	size_t req_len, woff = 0;
 	int fd, i;
 	ssize_t n;
 
@@ -1388,9 +1593,18 @@ static int run_pondctl_client(int argc, char **argv)
 		return 1;
 	}
 
+	if (!sock_path || strlen(sock_path) >= sizeof(sun.sun_path)) {
+		fprintf(stderr, "IPC socket path too long\n");
+		return 1;
+	}
+
 	fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0)
 		return 1;
+	tv.tv_sec = 2;
+	tv.tv_usec = 0;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
 	memset(&sun, 0, sizeof(sun));
 	sun.sun_family = AF_UNIX;
@@ -1400,13 +1614,33 @@ static int run_pondctl_client(int argc, char **argv)
 		return 1;
 	}
 
-	if (write(fd, req, strlen(req)) < 0) {
+	req_len = strlen(req);
+	while (woff < req_len) {
+		ssize_t w = write(fd, req + woff, req_len - woff);
+
+		if (w > 0) {
+			woff += (size_t)w;
+			continue;
+		}
+		if (w < 0 && errno == EINTR)
+			continue;
 		close(fd);
 		return 1;
 	}
-	while ((n = read(fd, buf, sizeof(buf))) > 0) {
-		if (fwrite(buf, 1, (size_t)n, stdout) != (size_t)n)
-			break;
+	for (;;) {
+		n = read(fd, buf, sizeof(buf));
+		if (n > 0) {
+			if (fwrite(buf, 1, (size_t)n, stdout) != (size_t)n)
+				break;
+			continue;
+		}
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0) {
+			close(fd);
+			return 1;
+		}
+		break;
 	}
 	fflush(stdout);
 	close(fd);
@@ -1420,9 +1654,15 @@ int main(int argc, char **argv)
 #endif
 {
 	const char *prog = strrchr(argv[0], '/');
-	const char *pon_cfg_path = "/etc/config/pon";
+	const char *env_cfg = getenv("ZTE_PON_CFG_PATH");
+	const char *env_sock = getenv("ZTE_PON_SOCK_PATH");
+	const char *env_status = getenv("ZTE_PON_STATUS_JSON_PATH");
+	const char *pon_cfg_path = (env_cfg && *env_cfg) ? env_cfg : "/etc/config/pon";
 	const char *dev_path = ZTE_PON_DEV_PATH;
-	const char *sock_path = ZTE_PON_SOCK_PATH;
+	const char *sock_path = (env_sock && *env_sock) ? env_sock : ZTE_PON_SOCK_PATH;
+	const char *status_path = (env_status && *env_status) ? env_status : ZTE_PON_STATUS_JSON;
+	const char *legacy_id_path = ZTE_PON_LEGACY_IDENTITY;
+	bool do_migrate = false;
 	struct zte_pond_ctx *ctx;
 	struct sigaction sa;
 	int i;
@@ -1441,10 +1681,27 @@ int main(int argc, char **argv)
 			dev_path = argv[++i];
 		else if ((!strcmp(argv[i], "-s") || !strcmp(argv[i], "--sock")) && i + 1 < argc)
 			sock_path = argv[++i];
+		else if (!strcmp(argv[i], "--status-file") && i + 1 < argc)
+			status_path = argv[++i];
+		else if (!strcmp(argv[i], "--legacy-identity") && i + 1 < argc)
+			legacy_id_path = argv[++i];
+		else if (!strcmp(argv[i], "--migrate"))
+			do_migrate = true;
 		else if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--version")) {
 			printf("zte-pond %s\n", ZTE_POND_VERSION);
 			return 0;
 		}
+	}
+
+	if (do_migrate) {
+		int mrc = zte_migrate_legacy_identity(pon_cfg_path, legacy_id_path);
+
+		if (mrc != 0) {
+			fprintf(stderr, "zte-pond --migrate failed: %s\n",
+				strerror(-mrc));
+			return 1;
+		}
+		return 0;
 	}
 
 	ctx = calloc(1, sizeof(*ctx));
@@ -1491,6 +1748,8 @@ int main(int argc, char **argv)
 				"zte-pond v%s started (mode=%s, dev=%s)",
 				ZTE_POND_VERSION, ctx->cfg.mode_str, dev_path);
 	log_cfg_warnings(ctx);
+	publish_status_json(ctx, status_path);
+	ctx->next_status_write_ms = zte_mono_ms() + 2000ULL;
 
 	while (!g_stop_flag) {
 		struct pollfd pfds[3];
@@ -1502,6 +1761,8 @@ int main(int argc, char **argv)
 		if (g_reload_flag) {
 			g_reload_flag = 0;
 			reload_runtime_cfg(ctx, pon_cfg_path);
+			publish_status_json(ctx, status_path);
+			ctx->next_status_write_ms = zte_mono_ms() + 2000ULL;
 		}
 
 		if (ctx->cfg.enabled && ctx->pon_fd < 0) {
@@ -1634,10 +1895,18 @@ int main(int argc, char **argv)
 			}
 		}
 
-		if (zte_mode_is_epon(ctx->cfg.pon_mode))
+		if (oam_engine_enabled(ctx))
 			zte_oam_periodic(ctx, zte_mono_ms());
+
+		now_ms = zte_mono_ms();
+		if (now_ms >= ctx->next_status_write_ms) {
+			publish_status_json(ctx, status_path);
+			ctx->next_status_write_ms = now_ms + 2000ULL;
+		}
 	}
 
+	if (status_path && *status_path)
+		unlink(status_path);
 	pon_leds_apply(ctx, 0, 0, 0);
 	zte_oam_close_socket(ctx);
 	if (ctx->sock_fd >= 0) {

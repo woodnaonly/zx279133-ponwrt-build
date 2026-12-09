@@ -95,7 +95,9 @@ EOF
 
 ZTE_PON_CFG_PATH="$TMP_DIR/pon.uci" \
 ZTE_PON_SOCK_PATH="$TMP_DIR/zte-pond.sock" \
+ZTE_PON_STATUS_JSON_PATH="$TMP_DIR/zte-pond-status.json" \
 	$POND_BIN -c "$TMP_DIR/pon.uci" -s "$TMP_DIR/zte-pond.sock" \
+	--status-file "$TMP_DIR/zte-pond-status.json" \
 	>"$TMP_DIR/pond.log" 2>&1 &
 POND_PID=$!
 
@@ -124,7 +126,7 @@ if [ -w "$DBG_DIR/inject_rx" ]; then
 	echo '0003490a01010000c0000000000000000000000000000000000000000000000000000000000000000000002800000000' > "$DBG_DIR/inject_rx"
 	sleep 1
 	assert_laser_off "after:omci_inject"
-	json_out="$(ZTE_PON_SOCK_PATH="$TMP_DIR/zte-pond.sock" $PONCTL_BIN status-json)"
+	json_out="$(ZTE_PON_CFG_PATH="$TMP_DIR/pon.uci" ZTE_PON_SOCK_PATH="$TMP_DIR/zte-pond.sock" $PONCTL_BIN -c "$TMP_DIR/pon.uci" -s "$TMP_DIR/zte-pond.sock" status-json)"
 	echo "$json_out" | grep -Eq '"omci_rx_cnt"[[:space:]]*:[[:space:]]*"?[1-9]' || \
 		fail "OMCI RX counter did not advance: $json_out"
 	echo "PASS: synthetic OMCI frames ingested by zte-pond (laser OFF)"
@@ -135,7 +137,7 @@ fi
 echo "=== [4/5] Synthetic IEEE 802.3ah / CTC EPON OAM (0x8809) loopback ==="
 ZTE_PON_CFG_PATH="$TMP_DIR/pon.uci" \
 ZTE_PON_SOCK_PATH="$TMP_DIR/zte-pond.sock" \
-	$PONCTL_BIN init epon >/dev/null || fail "switch to epon failed"
+	$PONCTL_BIN -c "$TMP_DIR/pon.uci" -s "$TMP_DIR/zte-pond.sock" init epon >/dev/null || fail "switch to epon failed"
 assert_laser_off "mode:epon_oam"
 if [ -w "$DBG_DIR/test_o5" ]; then
 	echo 1 > "$DBG_DIR/test_o5"
@@ -154,6 +156,7 @@ if [ -w "$DBG_DIR/test_o5" ]; then
 	echo 0 > "$DBG_DIR/test_o5"
 fi
 assert_laser_off "final"
-ZTE_PON_SOCK_PATH="$TMP_DIR/zte-pond.sock" $PONCTL_BIN status-json >/dev/null || \
+ZTE_PON_CFG_PATH="$TMP_DIR/pon.uci" ZTE_PON_SOCK_PATH="$TMP_DIR/zte-pond.sock" \
+	$PONCTL_BIN -c "$TMP_DIR/pon.uci" -s "$TMP_DIR/zte-pond.sock" status-json >/dev/null || \
 	fail "zte-ponctl status-json failed"
 echo "PASS: all 5 no-fiber loopback & eye-safety checks succeeded"

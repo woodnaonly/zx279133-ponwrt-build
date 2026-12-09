@@ -95,19 +95,24 @@ struct ext_vlan_map {
  */
 static bool me84_allows_untagged(uint8_t fwd_op)
 {
-	if (fwd_op <= 0x0bU)
-		return true;
 	switch (fwd_op) {
-	case 0x10U:
+	case 0x00U:
+	case 0x01U:
+	case 0x03U:
+	case 0x05U:
+	case 0x07U:
+	case 0x09U:
+	case 0x0bU:
+	case 0x0dU:
+	case 0x0fU:
 	case 0x11U:
-	case 0x14U:
-	case 0x15U:
+	case 0x13U:
+	case 0x16U:
 	case 0x18U:
-	case 0x19U:
+	case 0x1aU:
 	case 0x1cU:
-	case 0x1dU:
+	case 0x1eU:
 	case 0x20U:
-	case 0x21U:
 		return true;
 	default:
 		return false;
@@ -122,15 +127,31 @@ static bool me84_allows_tagged_vid(bool has_vf, uint8_t fwd_op,
 
 	if (!has_vf)
 		return true;
+	/* Action 0x01: discard all tagged frames, bridge untagged only */
+	if (fwd_op == 0x01U)
+		return false;
+	/* Bridge-all-tagged actions (ITU-T G.988 Table 9.3.11-1) */
+	switch (fwd_op) {
+	case 0x00U:
+	case 0x02U:
+	case 0x05U:
+	case 0x06U:
+	case 0x09U:
+	case 0x0aU:
+	case 0x0dU:
+	case 0x0eU:
+	case 0x15U:
+		return true;
+	default:
+		break;
+	}
 	if (vf_cnt > 0U) {
 		for (vi = 0; vi < vf_cnt; vi++) {
 			if (vf_vids[vi] == vid)
 				return true;
 		}
-		return false;
 	}
-	/* ME 84 present with 0 entries: only transparent bridge-all ops allow tagged */
-	return (fwd_op == 0x00U || fwd_op == 0x01U || fwd_op == 0x0fU);
+	return false;
 }
 
 static size_t parse_me171_rules(const struct zte_pond_ctx *ctx,
@@ -1740,9 +1761,11 @@ void zte_pond_format_mib_json(const struct zte_pond_ctx *ctx,
 			   (unsigned int)e->entity_id,
 			   (unsigned int)e->attrs[1].val[0],
 			   (unsigned int)flow_be16(e->attrs[7].val),
-			   (unsigned int)e->attrs[8].val[0]);
+			   (unsigned int)e->attrs[5].val[0]);
 		tbl = zte_omci_get_table(ctx, e, 6);
 		if (tbl) {
+			bool first_rule = true;
+
 			for (r = 0; r < tbl->row_count; r++) {
 				const uint8_t *d = tbl->rows[r].data;
 				uint32_t w0, w1, w2, w3;
@@ -1752,7 +1775,8 @@ void zte_pond_format_mib_json(const struct zte_pond_ctx *ctx,
 				w1 = flow_be32(&d[4]);
 				w2 = flow_be32(&d[8]);
 				w3 = flow_be32(&d[12]);
-				if (r > 0U) sb_puts(sb, ",");
+				if (!first_rule) sb_puts(sb, ",");
+				first_rule = false;
 				sb_appendf(sb,
 					   "{\"raw\":\"%08x%08x%08x%08x\","
 					   "\"fo_p\":%u,\"fo_v\":%u,"
@@ -1799,8 +1823,8 @@ void zte_pond_format_mib_json(const struct zte_pond_ctx *ctx,
 		first = false;
 		sb_appendf(sb, "{\"eid\":%u,\"algo\":%u,\"status\":%u}",
 			   (unsigned int)e->entity_id,
-			   (unsigned int)e->attrs[1].val[0],
-			   (unsigned int)e->attrs[12].val[0]);
+			   (unsigned int)e->attrs[4].val[0],
+			   (unsigned int)e->attrs[9].val[0]);
 	}
 	sb_puts(sb, "]}");
 }

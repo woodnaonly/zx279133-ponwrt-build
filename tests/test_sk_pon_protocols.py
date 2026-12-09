@@ -22,7 +22,7 @@ K_PON_HW_H = ROOT / "kernel-overlays-73/include/linux/zx279133-pon-hw.h"
 K_ZTE_PON_H = ROOT / "kernel-overlays-73/include/uapi/linux/zte_pon.h"
 DTS = ROOT / "kernel-overlays-73/arch/arm64/boot/dts/zte/zx279133-sk-d840n.dts"
 CFG = ROOT / "scripts/configure-sk-d840n.sh"
-OAM_H = ROOT / "overlays/package/libs/libzxpon-omci/zxpon-omci.h"
+ZTE_PON_SRC = ROOT / "tools/zte-pon-tools/src"
 
 
 def check_repo():
@@ -237,13 +237,20 @@ def check_repo():
     assert "sb_put_json_str(&sb, fac.regid)" not in status_json_m.group(0)
     assert r',\"regid\":' not in status_json_m.group(0)
 
-    # 3. Rust OAM FFI header exports full IEEE/CTC OAM ABI
-    oam_h = OAM_H.read_text(encoding="utf-8")
-    for fn in (
-        "zxpon_oam_new", "zxpon_oam_free", "zxpon_oam_reset",
-        "zxpon_oam_dispatch", "zxpon_oam_tick", "zxpon_oam_status",
+    # 3. Unified pure-C11 zte-pon-tools protocol engine contracts (OMCI + IEEE/CTC OAM + status JSON)
+    assert not (ROOT / "overlays/package/libs/libzxpon-omci").exists(), "retired libzxpon-omci must stay deleted"
+    assert not (ROOT / "overlays/package/utils/zxpond").exists(), "retired zxpond must stay deleted"
+    pond_h = (ZTE_PON_SRC / "zte_pond.h").read_text(encoding="utf-8")
+    for tok in (
+        "zte_oam_handle_rx", "zte_oam_periodic", "zte_oam_reset_state",
+        "zte_ct_memeq", "zte_migrate_legacy_identity", "ZTE_PON_STATUS_JSON",
     ):
-        assert fn in oam_h, f"missing {fn} in zxpon-omci.h"
+        assert tok in pond_h, f"missing {tok} in zte_pond.h"
+    epon_oam_c = (ZTE_PON_SRC / "epon_oam.c").read_text(encoding="utf-8")
+    for tok in ("handle_ctc_ext_oam", "handle_ctc_set", "0x86U", "zte_read_bosa_ddm_raw"):
+        assert tok in epon_oam_c, f"missing {tok} in epon_oam.c"
+    omci_mib_c = (ZTE_PON_SRC / "omci_mib.c").read_text(encoding="utf-8")
+    assert "zte_ct_memeq" in omci_mib_c and "a->writable" in omci_mib_c
 
     # 4. Patch 330 carries all 6 PON SerDes 49-word profiles & EPON/GPON PLL words
     p330 = P330.read_text(encoding="utf-8")

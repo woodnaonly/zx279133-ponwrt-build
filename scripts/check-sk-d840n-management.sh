@@ -10,17 +10,18 @@ ROOT=$(find "$TREE/build_dir" -maxdepth 3 -type d -name root-zte | head -1)
 [ -n "$ROOT" ] || { echo 'No staged root-zte image'; exit 1; }
 MANIFEST=$(find "$TREE/bin/targets" -name '*.manifest' | head -1)
 [ -n "$MANIFEST" ] || { echo 'No target image manifest'; exit 1; }
-for package in zxpond libzxpon-omci luci-app-sk-d840n-pon luci-mod-system firewall4 nftables tc-tiny luci-app-firewall rpcd-mod-ucode ucode-mod-fs; do
+for package in zte-pon-tools luci-app-sk-d840n-pon luci-mod-system firewall4 nftables tc-tiny luci-app-firewall rpcd-mod-ucode ucode-mod-fs; do
 	grep -q "^$package " "$MANIFEST" || { echo "Image manifest is missing $package"; exit 1; }
 done
 skd840n_check_theme_image "$ROOT" "$MANIFEST"
 python3 tools/check-sk-mtd-rw.py --tree "$TREE" --root "$ROOT" --manifest "$MANIFEST"
 python3 tools/check-sk-offload.py --root "$ROOT" --manifest "$MANIFEST"
-[ -L "$ROOT/etc/rc.d/S96zxpond" ] || { echo 'Protocol daemon is not enabled in the image'; exit 1; }
-for file in usr/sbin/zxpond etc/init.d/zxpond lib/upgrade/keep.d/zxpond sbin/fw4 etc/init.d/firewall etc/config/firewall \
+[ -L "$ROOT/etc/rc.d/S96zte-pond" ] || { echo 'Protocol daemon is not enabled in the image'; exit 1; }
+for file in usr/sbin/zte-pond usr/sbin/zte-ponctl etc/init.d/zte-pond lib/upgrade/keep.d/zte-pon-tools sbin/fw4 etc/init.d/firewall etc/config/firewall \
 	usr/sbin/nft usr/share/rpcd/ucode/luci.skd840n-pon usr/share/rpcd/ucode/luci.skd840n-system \
 	usr/share/rpcd/acl.d/luci-app-sk-d840n-pon.json usr/share/luci/menu.d/luci-app-sk-d840n-pon.json \
 	www/luci-static/resources/skd840n/ui.js www/luci-static/resources/skd840n/cpufreq.js \
+	www/luci-static/resources/skd840n/wanport.js www/luci-static/resources/skd840n/status.css \
 	usr/libexec/sk-cpu-freq etc/init.d/sk-cpufreq etc/config/sk_cpu \
 	etc/uci-defaults/13_zte-dhcp-duid-ll etc/init.d/network \
 	etc/hotplug.d/iface/15-zx279133-wan-ports; do
@@ -34,7 +35,7 @@ if grep -qE '^ppp(-mod-pppoe)? ' "$MANIFEST"; then
 	grep -q 'check_static_dhcpv6' "$ROOT/lib/netifd/ppp6-up" || { echo 'lib/netifd/ppp6-up is missing static dhcpv6 guard'; exit 1; }
 	[ -x "$ROOT/lib/netifd/proto/ppp.sh" ] || { echo 'Image root is missing executable lib/netifd/proto/ppp.sh'; exit 1; }
 fi
-for view in overview hardware config internet iptv acceleration diagnostics cpu; do
+for view in overview hardware config internet iptv acceleration diagnostics cpu wanport; do
 	[ -s "$ROOT/www/luci-static/resources/view/skd840n/$view.js" ] || { echo "Missing $view page"; exit 1; }
 done
 [ "$(stat -c %a "$ROOT/etc/pon/identity")" = 600 ] || { echo 'Legacy credentials are not mode 0600'; exit 1; }

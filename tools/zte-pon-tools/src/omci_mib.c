@@ -248,7 +248,7 @@ static const struct me_spec g_me_specs[] = {
 	    A_RO_RT(11,4), A_RO_RT(12,4), A_RO_RT(13,4), A_RO_RT(14,4), A_END } },
 	{ 329, ORIGIN_ONU, ACTS_ONU_RW,
 	  { A_RW(1,1), A_RO(2,1), A_RW(3,25), A_RW_DEF2(4,0xff,0xff), A_RO(5,2), A_END } },
-	{ 332, ORIGIN_ONU, ACTS_ONU_RW | ACT_BIT(OMCI_ACT_GET_NEXT),
+	{ 332, ORIGIN_ONU, ACTS_ONU_RW | ACT_BIT(OMCI_ACT_GET_NEXT) | ACT_BIT(OMCI_ACT_SET_TABLE),
 	  { A_RW(1,16), A_TBL_RW(2,17), A_RW(3,1), A_RO_DEF1(4,1),
 	    A_TBL_RO(5,16), A_TBL_RO(6,16), A_TBL_RW(7,17), A_RW(8,1),
 	    A_RO(9,1), A_RO(10,16), A_TBL_RW(11,18), A_RO_DEF2(12,0x00,0x80), A_END } },
@@ -1193,13 +1193,12 @@ static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 	const struct zte_omci_table *olt_tbl = zte_omci_get_table(ctx, esc, 2);
 	const struct zte_omci_table *onu_tbl = zte_omci_get_table(ctx, esc, 5);
 	const struct zte_omci_table *olt_res = zte_omci_get_table(ctx, esc, 7);
-	uint8_t psk_cfg[16], psk_zero[16] = { 0 };
+	uint8_t psk_cfg[16];
 	uint8_t rx_mac[32] = { 0 }, exp_mac[32] = { 0 };
 	uint8_t msk[16], msk_name[16], matched_psk[16] = { 0 };
-	const uint8_t *psks[2];
 	enum zte_enh_row_mode matched_mode = ctx->esc_active_mode;
 	enum zte_esc_crypto matched_crypto = ctx->esc_active_crypto;
-	size_t ncand = 0, rx_len, r, ci, pi;
+	size_t ncand = 0, rx_len, r, ci;
 	bool matched = false, ok;
 	uint8_t st;
 
@@ -1265,21 +1264,17 @@ static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 	}
 
 	derive_active_psk(&ctx->cfg, psk_cfg);
-	psks[0] = psk_cfg;
-	psks[1] = psk_zero;
 
-	for (pi = 0; pi < 2U && !matched; pi++) {
-		for (ci = 0; ci < ncand && !matched; ci++) {
-			if (me332_compute_auth_result(psks[pi], olt_tbl, onu_tbl,
-						      cands[ci].mode, cands[ci].crypto,
-						      ctx->cfg.sn_bytes, false,
-						      exp_mac, NULL) &&
-			    memcmp(rx_mac, exp_mac, cands[ci].cmp_len) == 0) {
-				matched = true;
-				matched_mode = cands[ci].mode;
-				matched_crypto = cands[ci].crypto;
-				memcpy(matched_psk, psks[pi], 16U);
-			}
+	for (ci = 0; ci < ncand && !matched; ci++) {
+		if (me332_compute_auth_result(psk_cfg, olt_tbl, onu_tbl,
+					      cands[ci].mode, cands[ci].crypto,
+					      ctx->cfg.sn_bytes, false,
+					      exp_mac, NULL) &&
+		    zte_ct_memeq(rx_mac, exp_mac, cands[ci].cmp_len)) {
+			matched = true;
+			matched_mode = cands[ci].mode;
+			matched_crypto = cands[ci].crypto;
+			memcpy(matched_psk, psk_cfg, 16U);
 		}
 	}
 
@@ -1617,7 +1612,16 @@ void zte_omci_refresh_identity(struct zte_pond_ctx *ctx)
 	} else if (ctx->cfg.enh_sec_enable && e && ctx->esc_auth_state <= 1U) {
 		set_u8(e, 4, (uint8_t)ctx->esc_active_crypto);
 	} else if (!ctx->cfg.enh_sec_enable && e) {
-		e->used = false;
+		size_t ti;
+
+		for (ti = 1U; ti <= ZTE_MAX_ATTRS; ti++) {
+			int16_t tidx = e->attrs[ti].tbl_idx;
+
+			if (tidx >= 0 && (size_t)tidx < ZTE_MAX_TABLE_SLOTS)
+				memset(&ctx->tables[tidx], 0,
+				       sizeof(ctx->tables[tidx]));
+		}
+		memset(e, 0, sizeof(*e));
 	}
 }
 
@@ -1821,7 +1825,13 @@ static void apply_table_row_write(struct zte_pond_ctx *ctx,
 		return;
 	}
 
-	tbl_insert_sorted(t, v, a->len >= 8U ? 8U : 2U, v, a->len);
+	{
+		uint8_t key_len = (a->len >= 8U) ? 8U :
+				  (a->len >= 2U ? 2U : a->len);
+
+		if (key_len > 0U)
+			tbl_insert_sorted(t, v, key_len, v, a->len);
+	}
 }
 
 static size_t format_omci_resp(uint16_t tci, uint8_t action, uint8_t dev_id,
@@ -2120,6 +2130,7 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 	}
 
 	case OMCI_ACT_SET: {
+		const struct me_spec *spec = find_me_spec(class_id);
 		struct zte_omci_me *e = mib_find_aliased(ctx, class_id, entity_id);
 		uint16_t mask;
 		const uint8_t *content;
@@ -2133,13 +2144,17 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 						       OMCI_RES_PARAM_ERROR, tx, tx_cap);
 			return 0;
 		}
+		if (spec && !(spec->actions & ACT_BIT(OMCI_ACT_SET))) {
+			*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
+						       class_id, entity_id,
+						       OMCI_RES_NOT_SUPPORTED, tx, tx_cap);
+			return 0;
+		}
 		mask = get_be16(payload);
 		content = payload + 2U;
 		content_len = payload_len - 2U;
 
 		if (!e) {
-			const struct me_spec *spec = find_me_spec(class_id);
-
 			if (spec) {
 				e = mib_instantiate(ctx, spec, entity_id, true);
 			} else {
@@ -2157,7 +2172,7 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 			return 0;
 		}
 
-		/* Pass 1: validate attribute bounds */
+		/* Pass 1: validate attribute bounds and writability */
 		for (idx = 1U; idx <= ZTE_MAX_ATTRS; idx++) {
 			struct zte_omci_attr *a;
 
@@ -2168,6 +2183,12 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 				*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 							       class_id, entity_id,
 							       OMCI_RES_PARAM_ERROR, tx, tx_cap);
+				return 0;
+			}
+			if (!a->writable) {
+				*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
+							       class_id, entity_id,
+							       OMCI_RES_ATTR_FAILED, tx, tx_cap);
 				return 0;
 			}
 			if (class_id == 332 && (idx == 3U || idx == 8U) &&
@@ -2252,6 +2273,7 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 	}
 
 	case OMCI_ACT_SET_TABLE: {
+		const struct me_spec *spec = find_me_spec(class_id);
 		struct zte_omci_me *e = mib_find_aliased(ctx, class_id, entity_id);
 		uint16_t mask;
 		uint8_t idx, target_idx = 0;
@@ -2259,6 +2281,12 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		struct zte_omci_attr *a;
 		size_t off;
 
+		if (spec && !(spec->actions & ACT_BIT(OMCI_ACT_SET_TABLE))) {
+			*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
+						       class_id, entity_id,
+						       OMCI_RES_NOT_SUPPORTED, tx, tx_cap);
+			return 0;
+		}
 		if (!e || payload_len < 2U) {
 			*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 						       class_id, entity_id,
@@ -2284,6 +2312,12 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 			*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 						       class_id, entity_id,
 						       OMCI_RES_PARAM_ERROR, tx, tx_cap);
+			return 0;
+		}
+		if (!a->writable) {
+			*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
+						       class_id, entity_id,
+						       OMCI_RES_ATTR_FAILED, tx, tx_cap);
 			return 0;
 		}
 		for (off = 2U; off < payload_len; off += a->len)

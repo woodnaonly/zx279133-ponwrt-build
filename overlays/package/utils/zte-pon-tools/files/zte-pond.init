@@ -58,16 +58,15 @@ migrate_legacy_pon_mac() {
 }
 
 start_service() {
-	/usr/sbin/zxpond --migrate || return 1
+	/usr/sbin/zte-pond --migrate || return 1
 	migrate_legacy_pon_mac
 	chmod 600 /etc/config/pon
 	[ ! -L /etc/pon/identity ] && [ -f /etc/pon/identity ] && chmod 600 /etc/pon/identity
-	# When the unified hardware PON driver (/dev/zte-pon) is active, yield
-	# runtime control to zte-pond so legacy zxpond cannot race or probe
-	# removed genetlink "zxpon".
-	[ -c /dev/zte-pon ] && return 0
+	if [ -c /dev/zte-pon ]; then
+		/usr/sbin/zte-ponctl apply || true
+	fi
 	procd_open_instance
-	procd_set_param command /usr/sbin/zxpond
+	procd_set_param command /usr/sbin/zte-pond
 	procd_set_param respawn 3600 5 0
 	procd_set_param file /etc/config/pon /etc/config/network
 	procd_close_instance
@@ -78,5 +77,10 @@ service_triggers() {
 }
 
 reload_service() {
+	migrate_legacy_pon_mac
+	chmod 600 /etc/config/pon
+	if [ -c /dev/zte-pon ]; then
+		/usr/sbin/zte-ponctl apply || true
+	fi
 	restart
 }

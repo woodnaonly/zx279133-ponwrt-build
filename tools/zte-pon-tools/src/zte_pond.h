@@ -98,7 +98,7 @@ struct zte_pon_l2br_status {
 #endif
 
 #ifndef ZTE_PON_IOC_GET_EPON_INFO
-#define ZTE_PON_EPON_INFO_VERSION	1U
+#define ZTE_PON_EPON_INFO_VERSION	2U
 #define ZTE_PON_EPON_CTRL_F_FEC_TX	(1U << 0)
 #define ZTE_PON_EPON_CTRL_F_FEC_RX	(1U << 1)
 #define ZTE_PON_EPON_CTRL_F_SILENCE	(1U << 2)
@@ -168,6 +168,8 @@ struct zte_pon_epon_info {
 
 #define ZTE_POND_VERSION		"2.0.0"
 #define ZTE_PON_SOCK_PATH		"/var/run/zte-pond.sock"
+#define ZTE_PON_STATUS_JSON		"/var/run/zte-pond-status.json"
+#define ZTE_PON_LEGACY_IDENTITY		"/etc/pon/identity"
 #define ZTE_PON_FACTORY_CACHE		"/tmp/zte-pon-factory"
 #define ZTE_PON_CALIB_LOCK		"/var/lock/zte-pon-calib.lock"
 #define ZTE_PON_CALIB_STATE		"/var/run/zte-pon-calib.state"
@@ -200,6 +202,7 @@ void sb_appendf(struct zte_strbuf *sb, const char *fmt, ...)
 	__attribute__((format(printf, 2, 3)));
 
 void zte_secure_zero(void *ptr, size_t len);
+bool zte_ct_memeq(const void *a, const void *b, size_t len);
 uint64_t zte_mono_ms(void);
 bool zte_hex_to_bytes(const char *hex, uint8_t *out, size_t out_len);
 void zte_bytes_to_hex(const uint8_t *in, size_t in_len, char *out, bool upper);
@@ -226,7 +229,7 @@ struct zte_factory_info {
 	char model[64];
 	char hw_ver[32];
 	char sn[20];
-	char vendor_id[8];
+	char vendor_id[12];
 	char vssn[16];
 	char regid[80];
 	char loid[32];
@@ -267,6 +270,7 @@ struct zte_uci_cfg {
 	bool enabled;
 	uint8_t pon_mode;
 	bool pon_mode_explicit;
+	bool pon_mode_auto;
 	char mode_str[24];
 	char netdev[16];
 	char sn[20];
@@ -284,7 +288,8 @@ struct zte_uci_cfg {
 	bool omci_tx_mode_set;
 	uint8_t omci_ik_mode;
 	bool omci_ik_mode_set;
-	char vendor_id[8];
+	char vendor_id[12];
+	uint8_t vendor_id_bytes[4];
 	char equipment_id[24];
 	char onu_model[8];
 	char hw_ver[16];
@@ -320,6 +325,7 @@ bool zte_uci_read_netdev_mac(const char *net_cfg_path, const char *ifname,
 int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 		     const struct zte_factory_info *fac,
 		     struct zte_uci_cfg *out);
+int zte_migrate_legacy_identity(const char *destination, const char *legacy);
 
 /* Compact pooled table storage for OMCI table attributes */
 struct zte_omci_row {
@@ -536,6 +542,7 @@ struct zte_pond_ctx {
 	bool led_net_uci_owned;
 	uint64_t next_led_poll_ms;
 	uint64_t next_led_own_check_ms;
+	uint64_t next_status_write_ms;
 
 	/* Event ring */
 	struct zte_pond_event events[ZTE_MAX_EVENTS];
