@@ -60,7 +60,7 @@ migrate_legacy_pon_mac() {
 start_service() {
 	/usr/sbin/zte-pond --migrate || return 1
 	migrate_legacy_pon_mac
-	chmod 600 /etc/config/pon
+	[ ! -L /etc/config/pon ] && [ -f /etc/config/pon ] && chmod 600 /etc/config/pon
 	[ ! -L /etc/pon/identity ] && [ -f /etc/pon/identity ] && chmod 600 /etc/pon/identity
 	if [ -c /dev/zte-pon ]; then
 		/usr/sbin/zte-ponctl apply || true
@@ -77,10 +77,31 @@ service_triggers() {
 }
 
 reload_service() {
+	local want_en prev_en
 	migrate_legacy_pon_mac
-	chmod 600 /etc/config/pon
+	[ ! -L /etc/config/pon ] && [ -f /etc/config/pon ] && chmod 600 /etc/config/pon
+	[ ! -L /etc/pon/identity ] && [ -f /etc/pon/identity ] && chmod 600 /etc/pon/identity
+	want_en=$(uci -q get pon.pon.enabled 2>/dev/null || uci -q get pon.main.enabled 2>/dev/null || echo 1)
+	case "$want_en" in
+	0|false|no|off) want_en=0 ;;
+	*) want_en=1 ;;
+	esac
+	prev_en=""
+	if [ -f /var/run/zte-pond-status.json ]; then
+		if grep -q '"enabled":true' /var/run/zte-pond-status.json 2>/dev/null; then
+			prev_en=1
+		elif grep -q '"enabled":false' /var/run/zte-pond-status.json 2>/dev/null; then
+			prev_en=0
+		fi
+	fi
+	if ! pidof zte-pond >/dev/null 2>&1 || [ ! -S /var/run/zte-pond.sock ] || \
+	   { [ -n "$prev_en" ] && [ "$prev_en" != "$want_en" ]; }; then
+		restart
+		return 0
+	fi
 	if [ -c /dev/zte-pon ]; then
 		/usr/sbin/zte-ponctl apply || true
+	else
+		/usr/sbin/zte-pond --ctl reload >/dev/null 2>&1 || true
 	fi
-	restart
 }

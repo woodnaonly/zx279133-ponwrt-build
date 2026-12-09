@@ -478,6 +478,20 @@ static void oam_add_flow(struct zte_pond_ctx *ctx, uint16_t u_vid,
 	ctx->vlan_rule_count++;
 }
 
+static void oam_add_unicast_vid(struct zte_pond_ctx *ctx, uint16_t vid)
+{
+	uint8_t i;
+
+	if (!ctx || vid < 1U || vid > 4094U)
+		return;
+	for (i = 0; i < ctx->unicast_vid_cnt && i < 16U; i++) {
+		if (ctx->unicast_vids[i] == vid)
+			return;
+	}
+	if (ctx->unicast_vid_cnt < 16U)
+		ctx->unicast_vids[ctx->unicast_vid_cnt++] = vid;
+}
+
 static bool epon_auth_is_mac_only(const struct zte_pond_ctx *ctx)
 {
 	return ctx && strcmp(ctx->cfg.epon_auth_mode, "mac") == 0;
@@ -753,16 +767,17 @@ static void handle_ctc_get(struct zte_pond_ctx *ctx,
 		if (oam_is_obj_context(branch)) {
 			if (pos < len) {
 				uint8_t w = p[pos];
+				size_t ctx_w = (w == 0U) ? 128U : (size_t)w;
 
-				if (w < 0x80U && pos + 1U + w <= len &&
-				    roff + 4U + w < sizeof(resp)) {
+				if (w < 0x80U && pos + 1U + ctx_w <= len &&
+				    roff + 4U + ctx_w < sizeof(resp)) {
 					resp[roff++] = branch;
 					oam_put_be16(&resp[roff], leaf);
 					roff += 2U;
 					resp[roff++] = w;
-					memcpy(&resp[roff], &p[pos + 1], w);
-					roff += w;
-					pos += 1U + w;
+					memcpy(&resp[roff], &p[pos + 1], ctx_w);
+					roff += ctx_w;
+					pos += 1U + ctx_w;
 					continue;
 				}
 			}
@@ -786,7 +801,7 @@ static void handle_ctc_get(struct zte_pond_ctx *ctx,
 			uint8_t sn_len = (ctx->oam_ctc_version >= 0x30U) ? 54U : 38U;
 
 			resp[roff++] = sn_len;
-			pad_fixed_ascii(&resp[roff], 4U, ctx->cfg.vendor_id);
+			memcpy(&resp[roff], ctx->cfg.vendor_id_bytes, 4U);
 			pad_fixed_ascii(&resp[roff + 4], 4U, short_model);
 			memcpy(&resp[roff + 8], ctx->local_mac, 6U);
 			pad_fixed_ascii(&resp[roff + 14], 8U, ctx->cfg.hw_ver);
@@ -937,22 +952,49 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 			bool en = (v == 2U);
 
 			if (v == 2U || v == 3U) {
+				if (ctx->cfg.pon_mode == ZTE_PON_MODE_10GEPON_SYM) {
+					if (!en) {
+						/* 10G-EPON Sym RS-FEC is mandatory ON per 802.3av */
+						status = 0x86U; /* Bad_Parameters */
+						zte_pond_log_event_prio(
+							ctx, LOG_WARNING, "oam",
+							"Rejected CTC FEC disable in 10G-EPON Sym mode (RS-FEC mandatory)");
+					} else {
+						status = 0x80U; /* Set_OK (already enabled) */
+					}
+				} else {
 #ifdef __linux__
-				/* 10G-EPON Sym RS-FEC is mandatory ON per 802.3av */
-				if (ctx->pon_fd >= 0 &&
-				    ctx->cfg.pon_mode != ZTE_PON_MODE_10GEPON_SYM) {
-					struct zte_pon_epon_ctrl ctrl;
+					if (ctx->pon_fd < 0) {
+						status = 0x87U; /* No_Resources */
+					} else {
+						struct zte_pon_epon_ctrl ctrl;
 
-					memset(&ctrl, 0, sizeof(ctrl));
-					ctrl.flags = ZTE_PON_EPON_CTRL_F_FEC_TX;
-					ctrl.fec_tx = en ? 1U : 0U;
-					(void)ioctl(ctx->pon_fd,
-						    ZTE_PON_IOC_SET_EPON_CTRL, &ctrl);
-				}
+						memset(&ctrl, 0, sizeof(ctrl));
+						ctrl.flags = ZTE_PON_EPON_CTRL_F_FEC_TX;
+						ctrl.fec_tx = en ? 1U : 0U;
+						if (ioctl(ctx->pon_fd,
+							  ZTE_PON_IOC_SET_EPON_CTRL,
+							  &ctrl) < 0) {
+							status = 0x87U; /* No_Resources */
+							zte_pond_log_event_prio(
+								ctx, LOG_WARNING, "oam",
+								"CTC FEC mode set -> %s failed: %s",
+								en ? "enable" : "disable",
+								strerror(errno));
+						} else {
+							zte_pond_log_event(
+								ctx, "oam",
+								"CTC FEC mode set -> %s",
+								en ? "enable" : "disable");
+							status = 0x80U; /* Set_OK */
+						}
+					}
+#else
+					zte_pond_log_event(ctx, "oam", "CTC FEC mode set -> %s",
+							   en ? "enable" : "disable");
+					status = 0x80U; /* Set_OK */
 #endif
-				zte_pond_log_event(ctx, "oam", "CTC FEC mode set -> %s",
-						   en ? "enable" : "disable");
-				status = 0x80U; /* Set_OK */
+				}
 			}
 		} else if (branch == 0xc7U && leaf == 0x0021U && width >= 1U) {
 			/* CTC Port VLAN configuration */
@@ -965,8 +1007,7 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 				uint16_t vid = oam_be16(&p[pos + 7]) & 0x0fffU;
 
 				if (vid >= 1U && vid <= 4094U) {
-					if (ctx->unicast_vid_cnt < 16U)
-						ctx->unicast_vids[ctx->unicast_vid_cnt++] = vid;
+					oam_add_unicast_vid(ctx, vid);
 					oam_add_flow(ctx, vid, vid,
 						     ZTE_PON_VLAN_PASS);
 				}

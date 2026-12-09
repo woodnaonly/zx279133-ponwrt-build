@@ -25,6 +25,7 @@
 #include <linux/i2c.h>
 #include <net/if.h>
 #include <net/if_arp.h>
+#include <sys/file.h>
 #endif
 
 struct pon_sysfs_extra {
@@ -1445,7 +1446,7 @@ static int cmd_apply(const char *dev_path, const char *pon_cfg_path,
 	kcfg.omci_tx_mode = ucfg.omci_tx_mode;
 	kcfg.omci_ik_mode = ucfg.omci_ik_mode;
 
-	if (ucfg.sn[0]) {
+	if (ucfg.sn[0] || ucfg.loid[0] || ucfg.loid_passwd[0] || ucfg.regid[0]) {
 		kcfg.flags |= ZTE_PON_CFG_F_SET_CRED;
 		snprintf(kcfg.sn, sizeof(kcfg.sn), "%s", ucfg.sn);
 		snprintf(kcfg.loid, sizeof(kcfg.loid), "%s", ucfg.loid);
@@ -2427,7 +2428,7 @@ static int update_uci_file_opt(const char *cfg_path, const char *sec_name,
 			       const char *extra_val)
 {
 	struct zte_strbuf out, line_sb;
-	char tmp_path[320];
+	char tmp_path[512];
 	FILE *fp;
 	bool in_target = false, saw_target = false;
 	bool wrote_key = false, wrote_extra = false;
@@ -2499,6 +2500,10 @@ static int update_uci_file_opt(const char *cfg_path, const char *sec_name,
 	}
 
 	if (in_target) {
+		if ((val && !wrote_key) || (extra_key && extra_val && !wrote_extra)) {
+			if (out.len > 0U && out.buf && out.buf[out.len - 1U] != '\n')
+				sb_puts(&out, "\n");
+		}
 		if (val && !wrote_key) {
 			sb_append_uci_opt_line(&out, key, val);
 			wrote_key = true;
@@ -2547,7 +2552,9 @@ static int update_uci_file_opt(const char *cfg_path, const char *sec_name,
 	{
 		size_t off = 0;
 
-		while (off < out.len) {
+		if (fchmod(fd, 0600) != 0)
+			rc = -errno;
+		while (rc == 0 && off < out.len) {
 			ssize_t w = write(fd, out.buf + off, out.len - off);
 
 			if (w < 0) {
@@ -2572,12 +2579,32 @@ static int update_uci_file_opt(const char *cfg_path, const char *sec_name,
 	return rc;
 }
 
+static void ensure_file_mode_0600(const char *path)
+{
+#ifdef __linux__
+	struct stat st;
+	int fd;
+
+	if (!path || !*path)
+		return;
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0)
+		return;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
+		(void)fchmod(fd, 0600);
+	close(fd);
+#else
+	if (path && *path)
+		(void)chmod(path, 0600);
+#endif
+}
+
 static void persist_uci_netdev_mac(const char *pon_cfg_path,
 				   const char *ifname, const char *norm_mac)
 {
 	struct zte_strbuf dump;
 	const char *net_cfg_path = zte_get_net_cfg_path();
-	char net_dir[192] = { 0 }, net_pkg[64] = { 0 };
+	char net_dir[512] = { 0 }, net_pkg[64] = { 0 };
 	bool custom_net = split_uci_pkg_path(net_cfg_path, net_dir,
 					     sizeof(net_dir), net_pkg,
 					     sizeof(net_pkg)) &&
@@ -2587,7 +2614,7 @@ static void persist_uci_netdev_mac(const char *pon_cfg_path,
 	size_t ndev = 0, nif = 0, i;
 	char cur_sec[64] = { 0 }, cur_type[32] = { 0 };
 	char cur_name[64] = { 0 }, cur_dev[64] = { 0 };
-	char expr[160], pkg_prefix[72];
+	char expr[384], pkg_prefix[72];
 	size_t pfx_len;
 	int show_rc;
 
@@ -2724,7 +2751,7 @@ static void persist_uci_netdev_mac(const char *pon_cfg_path,
 
 	{
 		char active_sec[64] = { 0 };
-		char confdir[192] = { 0 }, pkg[64] = { 0 };
+		char confdir[512] = { 0 }, pkg[64] = { 0 };
 
 		(void)zte_uci_detect_pon_section(pon_cfg_path, active_sec,
 						 sizeof(active_sec), NULL);
@@ -2741,6 +2768,8 @@ static void persist_uci_netdev_mac(const char *pon_cfg_path,
 				(void)run_uci_pkg_op(confdir, "delete", expr);
 			}
 			(void)run_uci_pkg_op(confdir, "commit", pkg);
+			ensure_file_mode_0600((pon_cfg_path && *pon_cfg_path) ?
+					      pon_cfg_path : "/etc/config/pon");
 		} else if (pon_cfg_path && *pon_cfg_path) {
 			(void)update_uci_file_opt(pon_cfg_path, active_sec,
 						  "mac_address", "macaddr", NULL,
@@ -2834,8 +2863,9 @@ static int persist_uci_pon_opt(const char *pon_cfg_path,
 			       const char *uci_key, const char *val)
 {
 	char active_sec[64] = { 0 };
-	char confdir[192] = { 0 }, pkg[64] = { 0 };
-	char expr[192];
+	char confdir[512] = { 0 }, pkg[64] = { 0 };
+	char expr[384];
+	char regid_hex72[73] = { 0 };
 	bool has_luci_keys = false;
 	const char *alias_del = NULL;
 	const char *extra_key = NULL;
@@ -2858,14 +2888,24 @@ static int persist_uci_pon_opt(const char *pon_cfg_path,
 		alias_del = "regid";
 		if (!strcmp(active_sec, "pon") || has_luci_keys) {
 			if (store_val[0] == '0' &&
-			    (store_val[1] == 'x' || store_val[1] == 'X') &&
-			    is_all_hex_len(store_val + 2, 72U)) {
-				store_val += 2;
-				extra_key = "registration_id_format";
-				extra_val = "hex";
-			} else if (is_all_hex_len(store_val, 72U) ||
-				   (store_val[0] == '0' &&
-				    (store_val[1] == 'x' || store_val[1] == 'X'))) {
+			    (store_val[1] == 'x' || store_val[1] == 'X')) {
+				const char *hexp = store_val + 2;
+				size_t hlen = strlen(hexp);
+
+				if (hlen >= 2U && hlen <= 72U &&
+				    (hlen % 2U) == 0U &&
+				    is_all_hex_len(hexp, hlen)) {
+					memcpy(regid_hex72, hexp, hlen);
+					memset(regid_hex72 + hlen, '0', 72U - hlen);
+					regid_hex72[72] = '\0';
+					store_val = regid_hex72;
+					extra_key = "registration_id_format";
+					extra_val = "hex";
+				} else {
+					extra_key = "registration_id_format";
+					extra_val = "text";
+				}
+			} else if (is_all_hex_len(store_val, 72U)) {
 				extra_key = "registration_id_format";
 				extra_val = "hex";
 			} else if (store_val[0]) {
@@ -2877,34 +2917,49 @@ static int persist_uci_pon_opt(const char *pon_cfg_path,
 
 	if (split_uci_pkg_path(eff_path, confdir, sizeof(confdir),
 			       pkg, sizeof(pkg))) {
-		snprintf(expr, sizeof(expr), "%s.%s=pon", pkg, active_sec);
-		if (run_uci_pkg_op(confdir, "set", expr) == 0) {
-			int op_rc;
+		int n = snprintf(expr, sizeof(expr), "%s.%s=pon", pkg, active_sec);
 
-			snprintf(expr, sizeof(expr), "%s.%s.%s=%s",
-				 pkg, active_sec, uci_key, store_val);
-			op_rc = run_uci_pkg_op(confdir, "set", expr);
+		if (n > 0 && (size_t)n < sizeof(expr) &&
+		    run_uci_pkg_op(confdir, "set", expr) == 0) {
+			int op_rc = 0;
+
+			n = snprintf(expr, sizeof(expr), "%s.%s.%s=%s",
+				     pkg, active_sec, uci_key, store_val);
+			if (n < 0 || (size_t)n >= sizeof(expr))
+				op_rc = -ENAMETOOLONG;
+			else
+				op_rc = run_uci_pkg_op(confdir, "set", expr);
 			if (op_rc == 0 && alias_del) {
-				snprintf(expr, sizeof(expr), "%s.%s.%s",
-					 pkg, active_sec, alias_del);
-				(void)run_uci_pkg_op(confdir, "delete", expr);
+				n = snprintf(expr, sizeof(expr), "%s.%s.%s",
+					     pkg, active_sec, alias_del);
+				if (n > 0 && (size_t)n < sizeof(expr))
+					(void)run_uci_pkg_op(confdir, "delete", expr);
 			}
 			if (op_rc == 0 && extra_key && extra_val) {
-				snprintf(expr, sizeof(expr), "%s.%s.%s=%s",
-					 pkg, active_sec, extra_key, extra_val);
-				op_rc = run_uci_pkg_op(confdir, "set", expr);
+				n = snprintf(expr, sizeof(expr), "%s.%s.%s=%s",
+					     pkg, active_sec, extra_key, extra_val);
+				if (n < 0 || (size_t)n >= sizeof(expr))
+					op_rc = -ENAMETOOLONG;
+				else
+					op_rc = run_uci_pkg_op(confdir, "set", expr);
 			}
 			if (op_rc == 0)
 				op_rc = run_uci_pkg_op(confdir, "commit", pkg);
 			zte_secure_zero(expr, sizeof(expr));
-			if (op_rc == 0)
+			zte_secure_zero(regid_hex72, sizeof(regid_hex72));
+			if (op_rc == 0) {
+				ensure_file_mode_0600(eff_path);
 				return 0;
+			}
 		}
 	}
 
 	rc = update_uci_file_opt(eff_path, active_sec, uci_key, alias_del,
 				 store_val, extra_key, extra_val);
+	if (rc == 0)
+		ensure_file_mode_0600(eff_path);
 	zte_secure_zero(expr, sizeof(expr));
+	zte_secure_zero(regid_hex72, sizeof(regid_hex72));
 	return rc;
 }
 
@@ -3434,53 +3489,56 @@ static void fill_bin_calib_res(struct zte_pon_bin_calib_res *res,
 static int acquire_calib_lock(void)
 {
 #ifdef __linux__
-	int attempt;
+	struct stat st;
+	int fd, rc;
 
 	(void)mkdir("/var/lock", 0755);
-	for (attempt = 0; attempt < 2; attempt++) {
-		if (mkdir(ZTE_PON_CALIB_LOCK, 0700) == 0) {
-			char pid_buf[32];
-			int fd, n;
-
-			fd = open(ZTE_PON_CALIB_LOCK "/pid",
-				  O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
-				  0600);
-			if (fd < 0) {
-				int err = -errno;
-
-				(void)rmdir(ZTE_PON_CALIB_LOCK);
-				return err;
-			}
-			n = snprintf(pid_buf, sizeof(pid_buf), "%ld\n",
-				     (long)getpid());
-			if (n > 0) {
-				ssize_t w;
-
-				do {
-					w = write(fd, pid_buf, (size_t)n);
-				} while (w < 0 && errno == EINTR);
-			}
-			close(fd);
-			return 0;
-		}
-		if (errno != EEXIST)
-			return -errno;
-		if (zte_is_calib_lock_active())
-			return -EBUSY;
-		(void)unlink(ZTE_PON_CALIB_LOCK "/pid");
-		(void)rmdir(ZTE_PON_CALIB_LOCK);
+	fd = open(ZTE_PON_CALIB_LOCK,
+		  O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (fd < 0)
+		return -errno;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return -EINVAL;
 	}
-	return -EBUSY;
+	do {
+		rc = flock(fd, LOCK_EX | LOCK_NB);
+	} while (rc < 0 && errno == EINTR);
+	if (rc < 0) {
+		int err = (errno == EWOULDBLOCK || errno == EAGAIN) ?
+			  -EBUSY : -errno;
+
+		close(fd);
+		return err;
+	}
+	if (ftruncate(fd, 0) == 0) {
+		char pid_buf[32];
+		int n = snprintf(pid_buf, sizeof(pid_buf), "%ld\n",
+				 (long)getpid());
+
+		if (n > 0) {
+			ssize_t w;
+
+			do {
+				w = write(fd, pid_buf, (size_t)n);
+			} while (w < 0 && errno == EINTR);
+		}
+	}
+	return fd;
 #else
 	return 0;
 #endif
 }
 
-static void release_calib_lock(void)
+static void release_calib_lock(int lock_fd)
 {
 #ifdef __linux__
-	(void)unlink(ZTE_PON_CALIB_LOCK "/pid");
-	(void)rmdir(ZTE_PON_CALIB_LOCK);
+	if (lock_fd >= 0) {
+		(void)flock(lock_fd, LOCK_UN);
+		close(lock_fd);
+	}
+#else
+	(void)lock_fd;
 #endif
 }
 
@@ -4059,17 +4117,17 @@ static int cmd_calibrate_bin_locked(const char *blob_path, int bus, bool force,
 static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 				struct zte_pon_bin_calib_res *res_out)
 {
-	int lrc, rc;
+	int lock_fd, rc;
 
-	lrc = acquire_calib_lock();
-	if (lrc != 0) {
+	lock_fd = acquire_calib_lock();
+	if (lock_fd < 0) {
 		fprintf(stderr,
 			"zte-ponctl: BOSA calibration lock %s unavailable: %s\n",
-			ZTE_PON_CALIB_LOCK, strerror(-lrc));
+			ZTE_PON_CALIB_LOCK, strerror(-lock_fd));
 		return 1;
 	}
 	rc = cmd_calibrate_bin_locked(blob_path, bus, force, res_out);
-	release_calib_lock();
+	release_calib_lock(lock_fd);
 	return rc;
 }
 

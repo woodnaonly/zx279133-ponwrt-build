@@ -417,6 +417,8 @@ struct zte_pond_ctx {
 	int sock_fd;
 	dev_t sock_dev;
 	ino_t sock_ino;
+	dev_t status_dev;
+	ino_t status_ino;
 	uint64_t next_sock_check_ms;
 	int oam_fd;
 	int oam_ifindex;
@@ -580,6 +582,7 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 			size_t *tx_len_out);
 size_t zte_omci_pop_avc_pdu(struct zte_pond_ctx *ctx, uint8_t dev_id,
 			    uint8_t *tx, size_t tx_cap);
+void zte_omci_rollback_me332_msk(struct zte_pond_ctx *ctx);
 size_t zte_omci_pop_test_result_pdu(struct zte_pond_ctx *ctx,
 				    uint8_t *tx, size_t tx_cap);
 const char *zte_omci_me_name(uint16_t class_id);

@@ -34,9 +34,9 @@ ZTE_PON_UAPI_H:=$(firstword $(wildcard \
 	$(if $(LINUX_DIR),$(LINUX_DIR)/include/uapi/linux/zte_pon.h) \
 	$(if $(LINUX_DIR),$(LINUX_DIR)/user_headers/include/linux/zte_pon.h)))
 
+ZTE_PON_INCLUDES:=-I$(PKG_BUILD_DIR)/uapi -I$(PKG_BUILD_DIR)/src
 ZTE_PON_CFLAGS:=-std=c11 -D_GNU_SOURCE -Os -Wall -Wextra -Wshadow -Wformat=2 \
-	-ffunction-sections -fdata-sections \
-	-I$(PKG_BUILD_DIR)/uapi -I$(PKG_BUILD_DIR)/src
+	-ffunction-sections -fdata-sections
 
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)/src $(PKG_BUILD_DIR)/uapi/linux
@@ -47,7 +47,7 @@ define Build/Prepare
 endef
 
 define Build/Compile
-	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) $(ZTE_PON_CFLAGS) \
+	$(TARGET_CC) $(ZTE_PON_INCLUDES) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) $(ZTE_PON_CFLAGS) \
 		-o $(PKG_BUILD_DIR)/zte-pond \
 		$(PKG_BUILD_DIR)/src/uci_cfg.c \
 		$(PKG_BUILD_DIR)/src/omci_mib.c \
@@ -55,7 +55,7 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/src/epon_oam.c \
 		$(PKG_BUILD_DIR)/src/main.c \
 		$(TARGET_LDFLAGS) -Wl,--gc-sections -lm
-	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) $(ZTE_PON_CFLAGS) \
+	$(TARGET_CC) $(ZTE_PON_INCLUDES) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) $(ZTE_PON_CFLAGS) \
 		-o $(PKG_BUILD_DIR)/zte-ponctl \
 		$(PKG_BUILD_DIR)/src/uci_cfg.c \
 		$(PKG_BUILD_DIR)/src/ponctl.c \

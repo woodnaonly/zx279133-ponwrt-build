@@ -19,6 +19,7 @@
 #ifdef __linux__
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #endif
 
@@ -1581,19 +1582,25 @@ static char *parse_uci_token(char **cursor, char *tok, size_t tok_sz)
 		*cursor = p;
 		return tok;
 	}
-	if (*p == '\'' || *p == '"')
-		quote = *p++;
 
 	while (*p) {
 		if (quote) {
 			if (*p == quote) {
+				quote = 0;
 				p++;
-				break;
+				continue;
 			}
 			if (quote == '"' && *p == '\\' && p[1])
 				p++;
-		} else if (isspace((unsigned char)*p) || *p == '#') {
-			break;
+		} else {
+			if (isspace((unsigned char)*p) || *p == '#')
+				break;
+			if (*p == '\'' || *p == '"') {
+				quote = *p++;
+				continue;
+			}
+			if (*p == '\\' && p[1])
+				p++;
 		}
 		if (o + 1 < tok_sz)
 			tok[o++] = *p;
@@ -1706,15 +1713,46 @@ static bool uci_read_first_line(const char *path, char *out, size_t out_sz)
 
 bool zte_is_calib_lock_active(void)
 {
-	char buf[32];
-	long pid;
+#ifdef __linux__
+	struct stat st;
+	int fd, rc;
 
-	if (!uci_read_first_line(ZTE_PON_CALIB_LOCK "/pid", buf, sizeof(buf)))
+	fd = open(ZTE_PON_CALIB_LOCK,
+		  O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0) {
+		if (errno == EISDIR) {
+			char buf[32];
+			long pid;
+
+			if (!uci_read_first_line(ZTE_PON_CALIB_LOCK "/pid",
+						 buf, sizeof(buf)))
+				return false;
+			pid = strtol(buf, NULL, 10);
+			if (pid <= 1)
+				return false;
+			return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+		}
 		return false;
-	pid = strtol(buf, NULL, 10);
-	if (pid <= 1)
+	}
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
 		return false;
-	return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+	}
+	do {
+		rc = flock(fd, LOCK_SH | LOCK_NB);
+	} while (rc < 0 && errno == EINTR);
+	if (rc < 0) {
+		bool busy = (errno == EWOULDBLOCK || errno == EAGAIN);
+
+		close(fd);
+		return busy;
+	}
+	(void)flock(fd, LOCK_UN);
+	close(fd);
+	return false;
+#else
+	return false;
+#endif
 }
 
 int zte_find_pon_i2c_bus(void)
@@ -2972,17 +3010,43 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 					      out->equipment_id, sizeof(out->equipment_id));
 		if (!sn_parsed) {
 			uint8_t mac_fb[6];
+			bool mac_derived = false;
 
 			memcpy(out->sn_bytes, out->vendor_id_bytes, 4U);
 			if (out->pon_mac_set) {
 				memcpy(&out->sn_bytes[4], &out->pon_mac_bytes[2], 4U);
+				mac_derived = true;
 			} else if (fac && fac->mac[0] &&
 				   zte_parse_mac_str(fac->mac, mac_fb)) {
 				memcpy(&out->sn_bytes[4], &mac_fb[2], 4U);
+				mac_derived = true;
 			} else if (read_live_netdev_mac(out->netdev, mac_fb)) {
 				memcpy(&out->sn_bytes[4], &mac_fb[2], 4U);
+				mac_derived = true;
 			} else {
 				memset(&out->sn_bytes[4], 0, 4U);
+			}
+			if (mac_derived && !out->sn[0] &&
+			    (out->sn_bytes[0] | out->sn_bytes[1] | out->sn_bytes[2] |
+			     out->sn_bytes[3] | out->sn_bytes[4] | out->sn_bytes[5] |
+			     out->sn_bytes[6] | out->sn_bytes[7]) != 0U) {
+				if (isalnum((unsigned char)out->sn_bytes[0]) &&
+				    isalnum((unsigned char)out->sn_bytes[1]) &&
+				    isalnum((unsigned char)out->sn_bytes[2]) &&
+				    isalnum((unsigned char)out->sn_bytes[3])) {
+					snprintf(out->sn, sizeof(out->sn),
+						 "%c%c%c%c%02X%02X%02X%02X",
+						 (char)out->sn_bytes[0],
+						 (char)out->sn_bytes[1],
+						 (char)out->sn_bytes[2],
+						 (char)out->sn_bytes[3],
+						 (unsigned int)out->sn_bytes[4],
+						 (unsigned int)out->sn_bytes[5],
+						 (unsigned int)out->sn_bytes[6],
+						 (unsigned int)out->sn_bytes[7]);
+				} else {
+					zte_bytes_to_hex(out->sn_bytes, 8U, out->sn, true);
+				}
 			}
 		}
 	}

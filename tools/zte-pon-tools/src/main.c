@@ -1040,7 +1040,7 @@ static long long boottime_now_s(void)
 	return 0;
 }
 
-static void publish_status_json(const struct zte_pond_ctx *ctx,
+static void publish_status_json(struct zte_pond_ctx *ctx,
 				const char *status_path)
 {
 	struct zte_strbuf sb;
@@ -1089,7 +1089,7 @@ static void publish_status_json(const struct zte_pond_ctx *ctx,
 		   id_cfg ? "true" : "false",
 		   (ctx->cfg.enabled && ctx->pon_fd >= 0) ? "true" : "false",
 		   (ctx->cfg.enabled && !is_epon && ctx->pon_fd >= 0) ? "true" : "false",
-		   (oam_en && ctx->oam_fd >= 0) ? "true" : "false",
+		   (oam_en && (ctx->pon_fd >= 0 || ctx->oam_fd >= 0)) ? "true" : "false",
 		   ctx->channel_available ? "true" : "false",
 		   ctx->service_ready ? "true" : "false");
 	sb_put_json_str(&sb, ctx->backend_state);
@@ -1102,8 +1102,8 @@ static void publish_status_json(const struct zte_pond_ctx *ctx,
 	sb_puts(&sb, ",\"oam_discovery\":");
 	sb_put_json_str(&sb, oam_disc);
 	sb_appendf(&sb, ",\"oam_ctc_version\":%u,\"oam_auth\":",
-		   (unsigned int)ctx->oam_ctc_version);
-	sb_put_json_str(&sb, zte_auth_meaning_str(ctx->auth_status));
+		   (unsigned int)(oam_en ? ctx->oam_ctc_version : 0U));
+	sb_put_json_str(&sb, oam_en ? zte_auth_meaning_str(ctx->auth_status) : "disabled");
 	sb_appendf(&sb,
 		   ",\"oam_rx_frames\":%llu,\"oam_tx_frames\":%llu"
 		   ",\"omci_rx_frames\":%llu,\"omci_tx_frames\":%llu"
@@ -1120,9 +1120,12 @@ static void publish_status_json(const struct zte_pond_ctx *ctx,
 			  O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
 			  0644);
 		if (fd >= 0) {
-			bool ok = true;
+			struct stat st;
+			bool ok = true, have_stat = false;
 
-			while (off < sb.len) {
+			if (fchmod(fd, 0644) != 0)
+				ok = false;
+			while (ok && off < sb.len) {
 				ssize_t w = write(fd, sb.buf + off, sb.len - off);
 
 				if (w > 0) {
@@ -1134,10 +1137,16 @@ static void publish_status_json(const struct zte_pond_ctx *ctx,
 				ok = false;
 				break;
 			}
+			if (ok && fstat(fd, &st) == 0)
+				have_stat = true;
 			if (close(fd) != 0)
 				ok = false;
-			if (!ok || rename(tmp_path, status_path) != 0)
+			if (!ok || rename(tmp_path, status_path) != 0) {
 				unlink(tmp_path);
+			} else if (have_stat) {
+				ctx->status_dev = st.st_dev;
+				ctx->status_ino = st.st_ino;
+			}
 		}
 	}
 	sb_free(&sb);
@@ -1196,21 +1205,26 @@ static void drain_omci_channel(struct zte_pond_ctx *ctx)
 				msk_req.ik_mode = ctx->cfg.omci_ik_mode;
 				msk_rc = ioctl(ctx->pon_fd, ZTE_PON_IOC_SET_MSK,
 					       &msk_req);
-				zte_secure_zero(&msk_req, sizeof(msk_req));
-				zte_secure_zero(ctx->esc_pending_msk,
-						sizeof(ctx->esc_pending_msk));
-				ctx->esc_pending_msk_push = false;
-				if (msk_rc < 0) {
-					size_t res_off = (tx_len >= 11U && tx_buf[3] == 0x0bU) ? 10U : 8U;
+				{
+					int msk_err = (msk_rc < 0) ? errno : 0;
 
-					ctx->esc_msk_active = false;
-					ctx->avc_count = 0;
-					if (tx_len > res_off)
-						tx_buf[res_off] = 0x01U; /* OMCI_RES_PROC_ERROR */
-					zte_pond_log_event_prio(
-						ctx, LOG_ERR, "me332",
-						"ZTE_PON_IOC_SET_MSK failed: %s (returning OMCI processing error)",
-						strerror(errno));
+					zte_secure_zero(&msk_req, sizeof(msk_req));
+					zte_secure_zero(ctx->esc_pending_msk,
+							sizeof(ctx->esc_pending_msk));
+					ctx->esc_pending_msk_push = false;
+					if (msk_rc < 0) {
+						size_t res_off = (tx_len >= 11U && tx_buf[3] == 0x0bU) ? 10U : 8U;
+
+						zte_omci_rollback_me332_msk(ctx);
+						if (tx_len > res_off)
+							tx_buf[res_off] = 0x01U; /* OMCI_RES_PROC_ERROR */
+						if (ctx->last_tx.valid)
+							ctx->last_tx.result = 0x01U;
+						zte_pond_log_event_prio(
+							ctx, LOG_ERR, "me332",
+							"ZTE_PON_IOC_SET_MSK failed: %s (returning OMCI processing error)",
+							strerror(msk_err));
+					}
 				}
 			}
 
@@ -1451,6 +1465,8 @@ static void handle_ipc_accept(struct zte_pond_ctx *ctx, const char *pon_cfg_path
 			pfd.events = POLLIN;
 			pfd.revents = 0;
 			pr = poll(&pfd, 1, rem);
+			if (pr < 0 && errno == EINTR)
+				continue;
 			if (pr <= 0)
 				break;
 			continue;
@@ -1539,6 +1555,8 @@ static void handle_ipc_accept(struct zte_pond_ctx *ctx, const char *pon_cfg_path
 				pfd.events = POLLOUT;
 				pfd.revents = 0;
 				pr = poll(&pfd, 1, rem);
+				if (pr < 0 && errno == EINTR)
+					continue;
 				if (pr <= 0)
 					break;
 				continue;
@@ -1774,6 +1792,15 @@ int main(int argc, char **argv)
 		} else if (!ctx->cfg.enabled &&
 			   (ctx->pon_fd >= 0 || ctx->oam_fd >= 0)) {
 			if (ctx->pon_fd >= 0) {
+				struct zte_pon_config scfg;
+
+				memset(&scfg, 0, sizeof(scfg));
+				scfg.flags = ZTE_PON_CFG_F_STOP_LASER;
+				if (ioctl(ctx->pon_fd, ZTE_PON_IOC_SET_CONFIG, &scfg) < 0)
+					zte_pond_log_event_prio(
+						ctx, LOG_WARNING, "laser",
+						"ZTE_PON_CFG_F_STOP_LASER failed on disable: %s",
+						strerror(errno));
 				close(ctx->pon_fd);
 				ctx->pon_fd = -1;
 			}
@@ -1783,6 +1810,7 @@ int main(int argc, char **argv)
 			ctx->service_ready = false;
 			pon_leds_apply(ctx, 0, 0, 0);
 			snprintf(ctx->backend_state, sizeof(ctx->backend_state), "disabled");
+			ctx->next_status_write_ms = 0;
 		}
 
 		now_ms = zte_mono_ms();
@@ -1905,8 +1933,15 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (status_path && *status_path)
-		unlink(status_path);
+	if (status_path && *status_path && ctx->status_ino != 0) {
+		struct stat st;
+
+		/* Only remove status_path if it still belongs to this process instance. */
+		if (lstat(status_path, &st) == 0 &&
+		    st.st_dev == ctx->status_dev &&
+		    st.st_ino == ctx->status_ino)
+			unlink(status_path);
+	}
 	pon_leds_apply(ctx, 0, 0, 0);
 	zte_oam_close_socket(ctx);
 	if (ctx->sock_fd >= 0) {
