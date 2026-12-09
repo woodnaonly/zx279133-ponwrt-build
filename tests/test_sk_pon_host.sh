@@ -29,8 +29,16 @@ gcc $CFLAGS -DZTE_CORE_MULTICALL=1 -fsyntax-only \
 # Capture stdout before grepping so a non-zero binary exit is never swallowed by a pipe.
 ver_out=$("$BUILD/zte-pond" --version)
 printf '%s\n' "$ver_out" | grep -q '^zte-pond '
+pond_ver=${ver_out#zte-pond }
+ctl_ver_out=$("$BUILD/zte-ponctl" --version 2>"$BUILD/ponctl_ver.err")
+[ ! -s "$BUILD/ponctl_ver.err" ]
+[ "$ctl_ver_out" = "zte-ponctl $pond_ver" ]
+ctl_v_out=$("$BUILD/zte-ponctl" -V 2>"$BUILD/ponctl_v.err")
+[ ! -s "$BUILD/ponctl_v.err" ]
+[ "$ctl_v_out" = "zte-ponctl $pond_ver" ]
 help_out=$("$BUILD/zte-ponctl" --help)
 printf '%s\n' "$help_out" | grep -q 'Usage: zte-ponctl'
+printf '%s\n' "$help_out" | grep -q -- '--version'
 
 cat > "$BUILD/legacy.id" <<'EOF'
 SN=5445535401020304

@@ -88,8 +88,10 @@ BRIDGE=br-lan
 PANEL_PORTS="lan1 lan2 lan3 lan4"
 CONDUIT=lan-cpu0
 
+KMSG=${SKW_KMSG:-/dev/kmsg}
+
 log() {
-	{ echo "sk-wan-switch: $*" >>/dev/kmsg; } 2>/dev/null
+	{ echo "sk-wan-switch: $*" >>"$KMSG"; } 2>/dev/null
 	printf 'sk-wan-switch: %s\n' "$*" >&2
 }
 
@@ -205,7 +207,6 @@ mgmt_port() {
 			awk '$2 ~ /^[0-9a-fA-F][0-9a-fA-F]:/ && tolower($3) != "yes" {print $1; exit}')
 	fi
 	[ -n "$portno" ] || return 0
-	log "the client is on port number: [$portno]"
 	for d in "$PREFIX"/sys/class/net/$BRIDGE/brif/*; do
 		[ -d "$d" ] || continue
 		have=$(cat "$d/port_no" 2>/dev/null)

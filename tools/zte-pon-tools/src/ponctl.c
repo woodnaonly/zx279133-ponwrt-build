@@ -4176,7 +4176,13 @@ static void print_usage(FILE *out)
 		"  datapath | gemport       Show active OMCI T-CONT/GEM/VLAN flows\n"
 		"  l2br [--json|-j]         Show D-13 v2 pure-L2 optical bridge offload status\n"
 		"  sn|mac|loid|loid-password|regid [val]  Get or set credential\n"
-		"  watch [secs]             Monitor live PON counters (default 15s)\n");
+		"  watch [secs]             Monitor live PON counters (default 15s)\n"
+		"Options:\n"
+		"  -d, --dev <path>         PON device path (default /dev/zte-pon)\n"
+		"  -c, --config <path>      UCI PON config path (default /etc/config/pon)\n"
+		"  -s, --sock <path>        zte-pond IPC socket path\n"
+		"  -V, --version            Show version information\n"
+		"  -h, --help               Show this help message\n");
 }
 
 #ifdef ZTE_CORE_MULTICALL
@@ -4219,6 +4225,9 @@ int main(int argc, char **argv)
 			pon_cfg_path = argv[++i];
 		} else if ((!strcmp(argv[i], "-s") || !strcmp(argv[i], "--sock")) && i + 1 < argc) {
 			sock_path = argv[++i];
+		} else if (!strcmp(argv[i], "-V") || !strcmp(argv[i], "--version")) {
+			printf("zte-ponctl %s\n", ZTE_POND_VERSION);
+			return 0;
 		} else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
 			print_usage(stdout);
 			return 0;

@@ -288,6 +288,34 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(mp.returncode, 0, mp.stderr)
         self.assertEqual(mp.stdout.strip(), "lan2")
 
+    def test_status_and_mgmt_port_are_quiet_on_stderr_and_kmsg(self):
+        """Read-only status and mgmt-port queries must not pollute stderr or /dev/kmsg."""
+        self.board.neighbour("192.168.9.25", "84:47:09:5b:bd:2c")
+        self.board.showmacs("1 84:47:09:5b:bd:2c\n")
+        kmsg = self.board.root / "tmp" / "kmsg"
+        env = {"SKW_KMSG": fx.posix(kmsg)}
+
+        for args in (["status", "192.168.9.25"], ["status"],
+                     ["mgmt-port", "192.168.9.25"], ["mgmt-port"]):
+            proc = self.board.run(fx.SWITCH, args, extra_env=env)
+            self.assertEqual(proc.returncode, 0, f"{args}: {proc.stdout}{proc.stderr}")
+            self.assertEqual(proc.stderr, "", f"{args} polluted stderr: {proc.stderr!r}")
+            kmsg_text = kmsg.read_text(encoding="utf-8") if kmsg.exists() else ""
+            self.assertEqual(kmsg_text, "", f"{args} polluted kmsg: {kmsg_text!r}")
+            if args[0] == "status":
+                parsed = json.loads(proc.stdout)
+                self.assertIs(parsed["ok"], True)
+                self.assertEqual(parsed["mgmt_port"], "lan1")
+            else:
+                self.assertEqual(proc.stdout.strip(), "lan1")
+
+        # Negative control: real error paths still log to stderr and kmsg.
+        err_proc = self.apply("--device", "lan-cpu0", "--proto", "dhcp", extra_env=env)
+        self.assertNotEqual(err_proc.returncode, 0)
+        self.assertIn("must be one of", err_proc.stderr)
+        self.assertTrue(kmsg.is_file())
+        self.assertIn("must be one of", kmsg.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     sys.exit(0 if fx.run_tests(sys.modules[__name__]) else 1)

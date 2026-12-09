@@ -1,0 +1,14 @@
+#!/bin/sh /etc/rc.common
+# One-shot config replay and legacy-rule cleanup. No service process or timer.
+START=99
+
+start() {
+	if [ -s /etc/config/client_limits ] && grep -q 'config client' /etc/config/client_limits; then
+		if [ -x /usr/sbin/npu-debug ]; then
+			/usr/sbin/npu-debug --mount || logger -t client-limits "NPU debug interface unavailable; restoring client limits anyway"
+		elif [ ! -d /sys/kernel/debug ]; then
+			mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+		fi
+	fi
+	ubus call luci.client-limits restore '{}'
+}

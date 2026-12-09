@@ -1,0 +1,10 @@
+#!/bin/sh
+# Refresh conntrack client-quota IP bindings when DHCP leases change.
+case "${ACTION:-}" in
+	add|update|old) ;;
+	*) exit 0 ;;
+esac
+
+[ -s /etc/config/client_limits ] || exit 0
+grep -q 'config client' /etc/config/client_limits || exit 0
+ubus call luci.client-limits restore '{}' >/dev/null 2>&1 || true

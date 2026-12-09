@@ -28,10 +28,18 @@ def run(root, qemu):
         ver = exec_bin(pond, '--version')
         assert ver.returncode == 0, (ver.returncode, ver.stdout, ver.stderr)
         assert ver.stdout.startswith('zte-pond '), ver.stdout
+        ver_str = ver.stdout.strip().split(' ', 1)[1]
+
+        for flag in ('--version', '-V'):
+            ctl_ver = exec_bin(ponctl, flag)
+            assert ctl_ver.returncode == 0, (flag, ctl_ver.returncode, ctl_ver.stdout, ctl_ver.stderr)
+            assert ctl_ver.stderr == '', (flag, ctl_ver.stderr)
+            assert ctl_ver.stdout.strip() == f'zte-ponctl {ver_str}', (flag, ctl_ver.stdout)
 
         hlp = exec_bin(ponctl, '--help')
         assert hlp.returncode == 0, (hlp.returncode, hlp.stdout, hlp.stderr)
         assert 'Usage: zte-ponctl' in hlp.stdout, hlp.stdout
+        assert '--version' in hlp.stdout, hlp.stdout
 
         # Valid legacy identity migrates atomically into 0600 /etc/config/pon with enabled='0'.
         legacy = directory / 'identity'
