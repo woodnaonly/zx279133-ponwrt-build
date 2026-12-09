@@ -1,4 +1,20 @@
-# tests/：本地排演套件（**不接进 CI**）
+# tests/：CI 门禁回归与本地测试说明
+
+本目录包含两类测试：
+
+1. **现役 CI 门禁与离线回归套件（已接入 GitHub Actions）**：
+   - 接入 `.github/workflows/build-sk-d840n-73.yml`（`check-gates` 与 `build` 作业）、`check-zrec.yml` 与 `check-sk-ppu-esp.yml`；
+   - 包括 `test_sk_*.py`、`test_sk_*_ui.js`、`test_sk_pon_host.sh`（C11 独立+multicall 编译、UCI/SN/OMCI/OAM 单元测试与 `--migrate` 冒烟）、`test_sysupgrade.py`、`test_bootweb_ci_workflow.py`、`test_zrec_contract.py`、`test_workflow_shell_parses.py`、`test_gatecheck.py`、`test_ctl_payload.py`、`test_itbcheck_parsers.py`、`test_mtd_rw.py`、`test_conduit_netdev_name.py`、`test_release_kernel_version.py`、`test_trialsurvey_*.py` 等；
+   - 自包含且不依赖外部 `staging/` 夹具，可直接在纯仓库克隆中运行 `pytest` / `python3` / `node` / `sh tests/test_sk_pon_host.sh`。
+2. **早期本地排演残留说明**：
+   - 历史 6.18 时期指向已删除文件（`build-sk-d840n.yml`、`diagnose-config.yml`、`zxpon.h`、`kernel-overlays/`、`staging/diag-20261014/`）的损坏排演脚本已从本目录清理。
+   - 其余带 `# 本地排演套件` 标注的早期 shell 脚本仍仅作历史参考，未接入 CI。
+
+---
+
+> 以下保留 2026-10 早期本地排演套件的原始设计记录作为历史归档（其中文件计数与 `regress_round_backup.sh` 等旧脚本名已过时）。
+
+# 历史归档：早期本地排演套件（**不接进 CI**）
 
 这 107 个文件是 `tools/` 与 `overlays/` 行为的离线回归：一个 runner
 （`regress_round_backup.sh`）、**42 个套件**、25 个被套件调用的助手脚本、

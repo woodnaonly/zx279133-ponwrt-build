@@ -40,7 +40,8 @@ The release line is based on ImmortalWrt 25.12.1, pinned to base commit `31e2ac4
 | Ethernet | Code supports the four panel LAN ports; LAN1 is the physical 2.5G port. All four panel ports can be chosen as the second WAN, but rated speed or CI success does not establish negotiated speed, 2.5G throughput, cold-boot behavior or long-term stability |
 | LuCI management | Includes Argon, ONU management pages (read-only status RPCs via `luci.skd840n-pon` with least-privilege read/write ACL isolation) and firewall4; the "WAN port" page is a separate page in the ONU menu, and having a UI does not establish working line service |
 | PON / OMCI / OAM | The kernel uses the unified `zx279133-pon-hw` driver (`/dev/zte-pon` ABI v2, eye-safe deferred laser TX by default) paired with the single-track pure-C11 userspace package `zte-pon-tools` (`/usr/sbin/zte-pond`, `/usr/sbin/zte-ponctl`, `/etc/init.d/zte-pond`) covering ITU-T G.988 OMCI, IEEE 802.3ah / CTC EPON OAM, and BOSA DDM. End-to-end live-OLT ISP registration has not completed hardware acceptance; do not treat this as certified ISP ONU firmware |
-| Hardware acceleration | Build checks cover kernel/tool availability; hardware offload of real traffic has not completed acceptance testing. The ONU acceleration page is read-only; offload options on the native firewall page require careful operator testing |
+| Hardware acceleration & crypto | Built-in NPU ACL #164 hardware flow offload (with guarded dual-queue RX-hash), `nft` flowtable / TC flower, and the 32-slot async hardware IPsec Crypto API driver (`zx279133-ipsec`, AES-CBC/CTR/GCM/authenc/HMAC). Build gates verify availability; real-traffic offload and crypto throughput acceptance remain subject to operator testing, and the ONU acceleration page is read-only |
+| CPU frequency scaling | Ships `sk-cpu-freq` and the LuCI CPU page (`admin/onu/cpu`), validating live kernel OPP/governor allowlists and persisting to `/etc/config/sk_cpu` |
 | Bootweb | A specific test device has resident installation and physical Reset re-entry records; public CI packages remain offline candidate prereleases, not universally flashable U-Boot images |
 
 See the [#337 acceptance report](bootweb/reports/2026-11-05-native241-337-acceptance.json) and [ONU management notes](docs/100-sk-d840n-onu-management-port.md) for evidence and PON limitations. Passing CI confirms that build and the checks it ran, not optical registration, unbricking or hardware performance.
@@ -51,7 +52,7 @@ See the [#337 acceptance report](bootweb/reports/2026-11-05-native241-337-accept
 
 | Workflow | Kernel | Publication | Outputs |
 | --- | --- | --- | --- |
-| `ZX279133 SK-D840N Build (Linux 7.3 line)`, `build-sk-d840n-73.yml` | vanilla `linux-7.3.6` + `kernel-patches/7.3/` + `kernel-patches/7.3-local/` | Publishes Releases tagged `skd840n_73_flash_<run_number>_<run_id>` and `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifacts `sk-d840n-73-images-flash`, `sk-d840n-73-images-initramfs`, `sk-d840n-73-logs` on failure, and the Bootweb candidate `sk-d840n-bootweb-native241` (a candidate only, never published as a Release) |
+| `ZX279133 SK-D840N Build (Linux 7.3 line)`, `build-sk-d840n-73.yml` | vanilla `linux-7.3.6` + `kernel-patches/7.3/` + `kernel-patches/7.3-local/` | Publishes Releases tagged `skd840n_73_flash_<run_number>_<run_id>` and `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifacts `sk-d840n-73-images-flash`, `sk-d840n-73-images-initramfs`, `sk-d840n-73-logs-flash` / `sk-d840n-73-logs-initramfs` on failure, and the Bootweb candidate `sk-d840n-bootweb-native241` (a candidate only, never published as a Release) |
 
 Key points:
 
@@ -86,7 +87,7 @@ Firmware now comes from two places: the Releases page carries what the 7.3 line 
 | `immortalwrt-zte-zx279133-rootfs.cpio.gz` | The same rootfs in cpio form, for offline inspection | No |
 | `sha256sums` | SHA256 for the files above | No |
 
-Actions artifacts (`sk-d840n-73-images-flash`, `sk-d840n-73-images-initramfs`, `sk-d840n-73-logs` on failure, and the Bootweb candidate `sk-d840n-bootweb-native241`):
+Actions artifacts (`sk-d840n-73-images-flash`, `sk-d840n-73-images-initramfs`, `sk-d840n-73-logs-flash` / `sk-d840n-73-logs-initramfs` on failure, and the Bootweb candidate `sk-d840n-bootweb-native241`):
 
 | Contents | Notes |
 | --- | --- |
@@ -278,7 +279,7 @@ The [early installation record](docs/05-openwrt-flash-procedure.md) and [flashin
 
 The initramfs release's `immortalwrt-zte-zx279133-skyworth_sk-d840n-initramfs.itb` is for a verified U-Boot RAM boot path. It does not automatically replace installed firmware, but the boot path, memory ranges, watchdog handling and rollback method must be verified beforehand.
 
-The RAM image includes `zrec`. Once booted and confirmed reachable as that RAM system, open `http://192.168.9.1/` for its recovery page. Running in RAM does not itself write flash; flashing actions on the page do. Independently verify the matching maintenance bundle and partitions. Normal flash images exclude `zrec`. See the [trial script](templates/trial-kexec.sh) and [RAM diagnostic script](trial-files/etc/rc.d/S15trial); diagnostic images include automatic reboot logic and are not intended for daily use.
+The RAM image includes `zrec`. Once booted and confirmed reachable as that RAM system, open `http://192.168.9.1/` for its recovery page. Running in RAM does not itself write flash; flashing actions on the page do. Independently verify the matching maintenance bundle and partitions. Normal flash images exclude `zrec`. Released 7.3 `initramfs` RAM images do **not** embed the `S15trial` auto-reboot script; [templates/trial-kexec.sh](templates/trial-kexec.sh) and [trial-files/etc/rc.d/S15trial](trial-files/etc/rc.d/S15trial) are separate manual kexec diagnostic overlays (those diagnostic overlays include automatic reboot logic and are not intended for daily use).
 
 ### Devices with resident Bootweb already installed
 
@@ -302,19 +303,20 @@ System firmware builds on GitHub Actions Ubuntu runners; Bootweb uses an indepen
 
 | mode | Output |
 | --- | --- |
-| `initramfs` (default) | RAM image; publishes the release `skd840n_73_initramfs_<run_number>_<run_id>` and uploads the artifact `sk-d840n-73-images-initramfs` |
-| `flash` | System upgrade file and partition images; publishes the release `skd840n_73_flash_<run_number>_<run_id>` and uploads the artifact `sk-d840n-73-images-flash` |
+| `both` (default) | Builds both `initramfs` and `flash` modes and produces their respective artifacts / Releases |
+| `initramfs` | Builds the RAM image only; publishes `skd840n_73_initramfs_<run_number>_<run_id>` and uploads `sk-d840n-73-images-initramfs` |
+| `flash` | Builds the sysupgrade and partition images only; publishes `skd840n_73_flash_<run_number>_<run_id>` and uploads `sk-d840n-73-images-flash` |
 
 - `clean_cache` defaults to `false`. Set it to `true` to ignore the `dl/` download cache.
 - `publish_release` defaults to `true`. Disable it to skip Release publication; successful jobs still provide Artifacts. It can be disabled for comparative RAM testing.
 - `bootweb` defaults to `false`. Enable it on a manual run to also build the Bootweb candidate artifact.
-- `ipsec_kat` defaults to `false`. Builds a RAM-only cold-boot IPsec diagnostic artifact (never publishes or flashes).
+- `ipsec_kat` defaults to `false`. Builds a RAM-only cold-boot IPsec diagnostic artifact (`initramfs` only, mutually exclusive with `CONFIG_CRYPTO_DEV_ZX279133_IPSEC`, never publishes or flashes).
 - Actions artifacts are kept for 14 days.
 
 Notes:
 
-- Release publication requires repository permission for the workflow to write contents. Check Actions settings and logs if publication fails; a failed packaging step does not provide usable firmware.
-- Download from your fork's Releases or that run's Actions Artifacts after success. For failures, use logs for diagnosis, not incomplete images. Pushes affecting certain paths also trigger builds; a change to a `.md` file such as this README triggers a full build.
+- Release publication requires repository permission for the workflow to write contents; workflows default to top-level `contents: read`, and only the `build` job requests `contents: write`. Check Actions settings and logs if publication fails; a failed packaging step does not provide usable firmware.
+- Download from your fork's Releases or that run's Actions Artifacts after success. For failures, use the per-mode `sk-d840n-73-logs-<mode>` artifact (including `compile.log` and `compile-diag.log`) for diagnosis, not incomplete images. Pushes touching code, patch, config, or test paths trigger builds; documentation-only (`docs/**` / `*.md`) changes do not trigger a full firmware compile.
 - Release tags use the `skd840n_73_…` prefix.
 
 The [Linux 7.3 workflow](.github/workflows/build-sk-d840n-73.yml) defines pinned sources and dependencies, overlays, checks and packaging. Consult `configs/sk-d840n-73.json` and `kernel-patches/7.3-local/MANIFEST.json` for the pinned kernel version and patch manifest.

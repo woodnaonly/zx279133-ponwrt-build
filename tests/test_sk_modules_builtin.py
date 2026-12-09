@@ -43,6 +43,11 @@ OBJECTS = (
     "zx279133-switch",
     "fnoffload",
     "zx279133-pon-hw",
+    "zx279133-bosa",
+    "zx279133-i2c",
+    "phy-zx279133-pon-serdes",
+    "phy-zx279133-uni-serdes",
+    "zx279133_wdt",
     "zx279133-ipsec",
 )
 
@@ -55,6 +60,11 @@ KERNEL_SHAPE = (
     "kernel/drivers/net/ethernet/zte/zx279133-switch.ko",
     "kernel/drivers/net/ethernet/zte/fnoffload.ko",
     "kernel/drivers/net/ethernet/zte/zx279133-pon-hw.ko",
+    "kernel/drivers/phy/zte/zx279133-bosa.ko",
+    "kernel/drivers/phy/zte/zx279133-i2c.ko",
+    "kernel/drivers/phy/zte/phy-zx279133-pon-serdes.ko",
+    "kernel/drivers/phy/zte/phy-zx279133-uni-serdes.ko",
+    "kernel/drivers/watchdog/zx279133_wdt.ko",
     "kernel/drivers/crypto/zx279133-ipsec.ko",
 )
 
@@ -68,9 +78,9 @@ NOISE = ("kernel/drivers/net/mdio/mdio-zx279133.ko",
          "kernel/drivers/gpio/gpio-zx279133.ko")
 
 
-def run(path):
+def run(path, *extra):
     """Run the gate and return (returncode, stdout)."""
-    proc = subprocess.run([sys.executable, str(GATE), "--list", str(path)],
+    proc = subprocess.run([sys.executable, str(GATE), "--list", str(path), *extra],
                           capture_output=True, text=True)
     return proc.returncode, proc.stdout
 
@@ -131,18 +141,28 @@ def main(argv=None):
         if args.verbose:
             print("one missing: rc=%d %s" % (rc3, out3.strip()))
 
-        # ---- KAT diagnostic image replaces zx279133-ipsec with zx279133-ipsec-kat
+        # ---- KAT diagnostic image strictly distinguishes zx279133-ipsec vs zx279133-ipsec-kat
         kat_list = tmp / "kat-modules.builtin"
         kat_entries = list(KERNEL_SHAPE[:-1]) + [
             "kernel/drivers/crypto/zx279133-ipsec-kat.ko",
         ]
         kat_list.write_text("\n".join(kat_entries) + "\n",
                             encoding="utf-8", newline="\n")
-        rc_kat, out_kat = run(kat_list)
+        rc_kat_strict, out_kat_strict = run(kat_list)
+        checks += 1
+        if rc_kat_strict != 1:
+            failures.append("standard mode accepted KAT-only list (rc=%d):\n%s"
+                            % (rc_kat_strict, out_kat_strict))
+        rc_kat, out_kat = run(kat_list, "--ipsec-kat")
         checks += 1
         if rc_kat != 0:
-            failures.append("KAT diagnostic list failed (rc=%d):\n%s"
+            failures.append("KAT diagnostic list failed with --ipsec-kat (rc=%d):\n%s"
                             % (rc_kat, out_kat))
+        rc_std_under_kat, out_std_under_kat = run(kernel_list, "--ipsec-kat")
+        checks += 1
+        if rc_std_under_kat != 1:
+            failures.append("--ipsec-kat accepted standard IPsec-only list (rc=%d):\n%s"
+                            % (rc_std_under_kat, out_std_under_kat))
 
         # ---- and an empty list ----------------------------------------
         empty_list = tmp / "empty-modules.builtin"

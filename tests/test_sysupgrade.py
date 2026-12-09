@@ -70,7 +70,7 @@ def uimage(raw=b"self-contained ARM64 kernel" * 32):
 def members(layout="native241"):
     return {"CONTROL": b"BOARD=skyworth_sk-d840n\n", "kernel": uimage(),
             "dtb": dtb(layout),
-            "root": bytes.fromhex("8519") + bytes(126)}
+            "root": bytes.fromhex("851903200c000000b1b01ee4") + bytes(116)}
 
 
 def make_image(path, parts=None, *, compressed=False, signed=False,
@@ -353,7 +353,7 @@ class PlatformTests(TemporaryTest):
         self.assertEqual([int(s) for s in result.stdout.split()], list(firmware.LIMITS.values()))
 
     def run_platform(self, action, *, capacities=None, backup=None, default_backup=False,
-                     live="native241", checker_missing=False, readonly=()):
+                     save_config=None, live="native241", checker_missing=False, readonly=()):
         capacities = capacities or {"kernel": 1024, "dtb": 4096, "root": 2048}
         script = self.directory / "platform.sh"
         config = self.directory / "sysupgrade.tgz"
@@ -364,6 +364,8 @@ class PlatformTests(TemporaryTest):
                           encoding="utf-8", newline="\n")
         if default_backup:
             config.write_bytes(b"saved default configuration")
+        if save_config is None:
+            save_config = 1 if default_backup else 0
         log = self.directory / "mtd.log"
         log.write_bytes(b"")
         written = self.directory / "written"
@@ -393,6 +395,7 @@ mtd() {{
     cp "$src" {quote(written)}/"$label"
 }}
 sync() {{ :; }}
+SAVE_CONFIG={int(save_config)}
 UPGRADE_BACKUP={quote(backup) if backup else "''"}
 {action} {quote(self.image)}
 """
@@ -485,11 +488,16 @@ UPGRADE_BACKUP={quote(backup) if backup else "''"}
         make_image(self.image)
         backup = self.directory / "custom-backup.tgz"
         backup.write_bytes(b"saved configuration")
-        for options in ({"backup": backup}, {"default_backup": True}):
+        for options in ({"backup": backup}, {"default_backup": True, "save_config": 1}):
             result, writes = self.run_platform("platform_do_upgrade", **options)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(writes[0].startswith("-j "), writes)
             self.assertEqual([w.split()[-1] for w in writes], ["root", "dtb", "kernel"])
+        # When SAVE_CONFIG=0 and UPGRADE_BACKUP is empty, stale /tmp/sysupgrade.tgz must not be restored.
+        result, writes = self.run_platform("platform_do_upgrade", default_backup=True, save_config=0)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(writes[0].startswith("-j "), writes)
+        self.assertEqual([w.split()[-1] for w in writes], ["root", "dtb", "kernel"])
 
     def test_layout_changes_unknown_live_and_missing_checker_never_write(self):
         for image_layout, live, missing in (("current240", "native241", False),

@@ -102,7 +102,7 @@ exec "$SK_TEST_PYTHON" "$SK_TEST_STATE/uci_mock.py" "$@"
                'PATH': directory.as_posix() + os.pathsep + os.environ['PATH']}
         state_path = directory / 'state.json'
         base = {'luci.main': 'core', 'luci.main.mediaurlbase': '/luci-static/bootstrap',
-                'luci.main.lang': 'en', 'luci.main.resourcebase': '/luci-static/resources',
+                'luci.main.lang': 'auto', 'luci.main.resourcebase': '/luci-static/resources',
                 'luci.themes': 'internal', 'luci.themes.Bootstrap': '/luci-static/bootstrap',
                 'luci.themes.BootstrapDark': '/luci-static/bootstrap-dark',
                 'luci.themes.BootstrapLight': '/luci-static/bootstrap-light',
@@ -123,16 +123,21 @@ exec "$SK_TEST_PYTHON" "$SK_TEST_STATE/uci_mock.py" "$@"
             assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
             return state()
 
-        def check_defaults(saved, primary='#123456'):
+        def check_defaults(saved, primary='#123456', expected_lang='zh_cn',
+                           expect_resourcebase=True, expect_existing_themes=True):
             values = saved['committed']
             assert values[MARKER] == '2'
             assert values['argon.@global[0].mode'] == 'light'
-            assert values['luci.main.lang'] == 'zh_cn'
+            assert values['luci.main'] == 'core'
+            assert values['luci.main.lang'] == expected_lang
             assert values['luci.main.mediaurlbase'] == '/luci-static/argon'
             assert values['luci.themes'] == 'internal'
-            assert {k: v for k, v in values.items() if k.startswith('luci.themes.')} == {
-                'luci.themes.Argon': '/luci-static/argon'}
-            assert values['luci.main.resourcebase'] == base['luci.main.resourcebase']
+            assert values['luci.themes.Argon'] == '/luci-static/argon'
+            if expect_existing_themes:
+                # 95-skd840n-argon must not unconditionally wipe other luci.themes entries.
+                assert values.get('luci.themes.Bootstrap') == '/luci-static/bootstrap'
+            if expect_resourcebase:
+                assert values['luci.main.resourcebase'] == base['luci.main.resourcebase']
             assert values.get('argon.@global[0].primary') == primary
             assert not saved['pending']
             marker_write = saved['calls'].index(['set', MARKER + '=2'])
@@ -155,11 +160,23 @@ exec "$SK_TEST_PYTHON" "$SK_TEST_STATE/uci_mock.py" "$@"
             reset(values)
             check_defaults(run())
 
+        # An explicit non-auto user language choice (e.g. 'en') must not be overwritten.
+        reset({**base, 'luci.main.lang': 'en'})
+        check_defaults(run(), expected_lang='en')
+
+        # Missing luci.main.lang defaults to zh_cn.
+        reset({key: value for key, value in base.items() if key != 'luci.main.lang'})
+        check_defaults(run(), expected_lang='zh_cn')
+
+        # Missing luci.main section is auto-created as luci.main=core.
+        reset({key: value for key, value in base.items() if not key.startswith('luci.main')})
+        check_defaults(run(), expected_lang='zh_cn', expect_resourcebase=False)
+
         # A valid but empty Argon config gains its required global section.
         reset({key: value for key, value in base.items() if not key.startswith('argon.')})
         check_defaults(run(), primary=None)
         reset({key: value for key, value in base.items() if not key.startswith('luci.themes')})
-        check_defaults(run())
+        check_defaults(run(), expect_existing_themes=False)
 
         # Subsequent runs preserve the user's later language/appearance choices.
         previous = state()['committed']
@@ -169,8 +186,7 @@ exec "$SK_TEST_PYTHON" "$SK_TEST_STATE/uci_mock.py" "$@"
         assert saved['committed'] == previous and not saved['pending']
         assert saved['calls'] == [['get', MARKER]]
 
-        for failure in ('get luci.main', 'set argon.@global[0].mode=light', 'commit argon',
-                        'delete luci.themes', 'set luci.themes=internal',
+        for failure in ('set argon.@global[0].mode=light', 'commit argon',
                         'set luci.themes.Argon=/luci-static/argon',
                         'set luci.main.mediaurlbase=/luci-static/argon',
                         'set luci.main.lang=zh_cn', 'commit luci',
@@ -180,7 +196,18 @@ exec "$SK_TEST_PYTHON" "$SK_TEST_STATE/uci_mock.py" "$@"
             assert saved['committed'][MARKER] == '1', failure
             assert saved['pending'].get(MARKER) != '2', failure
             check_defaults(run())
-    print('PASS: Argon-only light/Chinese defaults, v1 upgrade, preserved later choices, build-host guards and failed-write retries')
+
+        # Also verify failure injection when luci.main or luci.themes must be created.
+        reset({key: value for key, value in base.items() if not key.startswith('luci.main')})
+        saved = run(1, SK_TEST_FAIL='set luci.main=core')
+        assert saved['committed'].get(MARKER) != '2'
+        check_defaults(run(), expect_resourcebase=False)
+
+        reset({key: value for key, value in base.items() if not key.startswith('luci.themes')})
+        saved = run(1, SK_TEST_FAIL='set luci.themes=internal')
+        assert saved['committed'].get(MARKER) != '2'
+        check_defaults(run(), expect_existing_themes=False)
+    print('PASS: Argon light/Chinese defaults, preserved user language/themes, auto-created luci.main, v1 upgrade, build-host guards and failed-write retries')
 
 
 def nat_test(ucode):

@@ -16,7 +16,8 @@ on:
       - tools/ponctl.c
       - .github/workflows/build-ponctl.yml
 
-permissions: write-all
+permissions:
+  contents: read
 
 jobs:
   build:

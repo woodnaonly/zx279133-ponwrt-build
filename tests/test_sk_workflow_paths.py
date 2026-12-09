@@ -344,18 +344,32 @@ def main():
                           % (name, victim, expected),
                           ", ".join(sorted(names)[:3]))
 
-            # 8. A workflow that reads every document has to collect them.
-            #    The text hygiene gate reads every .md in the repository, so
-            #    the workflow that runs it has to be started by a change to
-            #    a document - otherwise a document can grow a character no
-            #    reader can see and no run would ever look at it.
+            # 8. A lightweight workflow that reads every document has to collect
+            #    them, whereas a full firmware compile workflow intentionally
+            #    excludes docs/** so doc edits do not trigger a multi-hour build.
             runs_hygiene = any(item.endswith(GATE_MODULE.READS_EVERY_DOCUMENT)
                                for item in invocations)
+            heavy_build = GATE_MODULE.is_full_firmware_build(text)
             entry = GATE_MODULE.covers_documents(entries)
             if not runs_hygiene:
                 check(True,
                       "%s: it does not run the text hygiene gate, so the "
                       "documents are not its business" % name)
+            elif heavy_build:
+                check(entry is None,
+                      "%s: full firmware build intentionally excludes docs/** "
+                      "from push paths" % name,
+                      "docs trigger entry still present: %s" % entry)
+                light = copy_as(
+                    re.sub(r"^\s*-\s*name:\s*['\"]?Compile['\"]?\s*$",
+                           "      - name: CheckOnly", text, flags=re.M),
+                    work, "lightdocs", name)
+                names, rc = failed_checks(light, ROOT)
+                expected = "%s: the documents are covered by paths" % name
+                check(expected in names,
+                      "%s: non-compile workflow without docs/** -> red on %r"
+                      % (name, expected),
+                      ", ".join(sorted(names)[:3]))
             elif entry is None:
                 check(False, "%s: the documents are collected" % name)
             else:

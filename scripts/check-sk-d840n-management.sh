@@ -23,11 +23,14 @@ for file in usr/sbin/zte-pond usr/sbin/zte-ponctl etc/init.d/zte-pond lib/upgrad
 	www/luci-static/resources/skd840n/ui.js www/luci-static/resources/skd840n/cpufreq.js \
 	www/luci-static/resources/skd840n/wanport.js www/luci-static/resources/skd840n/status.css \
 	usr/libexec/sk-cpu-freq etc/init.d/sk-cpufreq etc/config/sk_cpu \
+	usr/libexec/sk-wan-switch usr/libexec/sk-wan-adapt \
+	etc/uci-defaults/94-skd840n-pon \
 	etc/uci-defaults/13_zte-dhcp-duid-ll etc/init.d/network \
 	etc/hotplug.d/iface/15-zx279133-wan-ports; do
 	[ -s "$ROOT/$file" ] || { echo "Image root is missing $file"; exit 1; }
 done
-for execfile in etc/uci-defaults/13_zte-dhcp-duid-ll etc/init.d/network; do
+for execfile in usr/libexec/sk-wan-switch usr/libexec/sk-wan-adapt \
+	etc/uci-defaults/94-skd840n-pon etc/uci-defaults/13_zte-dhcp-duid-ll etc/init.d/network; do
 	[ -x "$ROOT/$execfile" ] || { echo "Image root script is not executable: $execfile"; exit 1; }
 done
 if grep -qE '^ppp(-mod-pppoe)? ' "$MANIFEST"; then

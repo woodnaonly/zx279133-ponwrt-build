@@ -1,5 +1,7 @@
 # PON stack inventory — SK-D840N (Sanechips/ZTE ZX279133)
 
+> **Historical reverse-engineering reference (2026-10-10, stock 4.19 BSP)**: This inventory documents the vendor 4.19 kernel modules (`np_133.ko`, `zte_xgpon.ko`, `/dev/gpondrv_dev`, Monitor netlink 25-28) captured during initial bring-up. The active Linux 7.3 (`7.3.6`) firmware replaces that closed BSP stack with the open-source `zx279133-pon-hw` kernel driver (`/dev/zte-pon` ABI v2) and the single-track pure-C11 `zte-pon-tools` package (`/usr/sbin/zte-pond`, `/usr/sbin/zte-ponctl`). See `docs/100-sk-d840n-onu-management-port.md` and `README.md` for the current stack.
+
 Collected 2026-10-10 from three sources: reading the running unit with read-only commands
 (`tools/ponsurvey.sh`, `tools/ponprobe.sh`, output in `staging/ponprobe.log`), disassembling
 the vendor modules copied off it (`tools/ponelf.py`, `tools/pondec.py`), and reading the

@@ -127,6 +127,41 @@ def error_is_in(line, target):
     return name == wanted or name.endswith("/" + wanted)
 
 
+def discover_owned_headers(repo_root=None):
+    """Relative paths of kernel headers owned by this repository's overlays/patches."""
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[1]
+    owned = set()
+    overlay = root / "kernel-overlays-73"
+    if overlay.is_dir():
+        for path in overlay.rglob("*.h"):
+            owned.add(path.relative_to(overlay).as_posix())
+    patches = root / "kernel-patches" / "7.3-local"
+    if patches.is_dir():
+        for patch in sorted(patches.glob("*.patch")):
+            for line in read(patch).splitlines():
+                match = re.match(r"^\+\+\+ b/(\S+\.h)$", line)
+                if match:
+                    owned.add(match.group(1))
+    return owned
+
+
+def error_is_in_owned_header(line, owned_headers):
+    """Whether an error line points to a repository-owned overlay/patch header."""
+    match = ERROR_RE.match(line.strip())
+    if not match:
+        return False
+    name = match.group("file").replace("\\", "/")
+    for rel in owned_headers:
+        if name == rel or name.endswith("/" + rel):
+            return True
+    return False
+
+
+def error_is_ours(line, target, owned_headers=()):
+    """Whether an error is in the checked source file or a repository-owned header."""
+    return error_is_in(line, target) or error_is_in_owned_header(line, owned_headers)
+
+
 # How many of each kind of generated header a complete environment has.
 NEEDED = {"arch": 3, "syscall": 5, "shadow": 1, "bounds": 1}
 
@@ -206,8 +241,10 @@ def write_generated(gen_root, settings, version):
             autoconf.append("/* #define %s is not set */" % name)
             auto.append("# %s is not set" % name)
             continue
-        if value in ("y", "m"):
+        if value == "y":
             autoconf.append("#define %s 1" % name)
+        elif value == "m":
+            autoconf.append("#define %s_MODULE 1" % name)
         else:
             autoconf.append("#define %s %s" % (name, value))
         auto.append("%s=%s" % (name, value))
@@ -741,16 +778,17 @@ def main():
     common = ["-fsyntax-only"] + base_args + [
         "-Wall", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
         "-Wno-unknown-warning-option", "-Wno-attributes", "-Wno-pointer-sign",
-        "-Wno-sign-compare", "-Wno-int-conversion", "-Wno-incompatible-pointer-types",
+        "-Wno-sign-compare",
         "-Wno-gnu-anonymous-struct", "-Wno-declaration-after-statement",
     ]
 
+    owned_headers = discover_owned_headers()
     objdir = Path(args.objdir) if args.objdir else None
     if objdir:
         objdir.mkdir(parents=True, exist_ok=True)
     objects = []
 
-    failures = 0
+    failures = 1 if incomplete else 0
     unjudgeable = 0
     for rel in args.file:
         target = tree / rel
@@ -796,9 +834,11 @@ def main():
         # and then the errors in our files may be a consequence of that
         # rather than a mistake of ours.  So those are reported and the
         # file is not failed on them.
-        ours = [line for line in errors if error_is_in(line, target)]
-        elsewhere = [line for line in errors if not error_is_in(line, target)]
-        if elsewhere or incomplete:
+        ours = [line for line in errors if error_is_ours(line, target, owned_headers)]
+        owned_header_errors = [line for line in errors
+                               if error_is_in_owned_header(line, owned_headers)]
+        elsewhere = [line for line in errors if not error_is_ours(line, target, owned_headers)]
+        if (elsewhere or incomplete) and not owned_header_errors:
             print("WARN  %s" % rel)
             if incomplete:
                 unjudgeable += 1

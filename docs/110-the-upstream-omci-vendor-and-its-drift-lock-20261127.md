@@ -1,5 +1,7 @@
 # 110 — 把上游 OMCI 引擎钉住：锁文件、漂移门禁，以及 CTC 私有 OAM 会话为什么进得来却开不了
 
+> **历史归档与架构演进说明**：本文记录 2026-11-27 早期基于 Rust `libzxpon-omci` + `zxpond` + `UPSTREAM.lock.json` 的方案与漂移锁定背景。该双轨 Rust/C 栈现已退役并从仓库移除；当前 Linux 7.3（`7.3.6`）发布线已统一为纯 C11 单轨 `zte-pon-tools`（`tools/zte-pon-tools/src/`）+ 内核 `zx279133-pon-hw`（`/dev/zte-pon` ABI v2），并同时内置 ITU-T G.988 OMCI 与 IEEE 802.3ah / CTC EPON OAM 引擎。现行架构见 `docs/100-sk-d840n-onu-management-port.md` 与 `README.md`。
+
 > 本文承接 `docs/100-sk-d840n-onu-management-port.md`（ONU 管理口与 OMCI 引擎的来源）。
 > 本文记录的是**另一件事**：我们从 `pbs05/openwrt-pon-userspace` 取的那一小块 OMCI
 > 引擎，是怎么被钉住的；上游继续演进时，我们怎么知道它漂移了；以及上游新加的

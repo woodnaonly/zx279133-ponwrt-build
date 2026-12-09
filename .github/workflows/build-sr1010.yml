@@ -11,7 +11,7 @@ on:
       clean_cache:
         description: '忽略缓存全新编译'
         required: false
-        default: 'false'
+        default: false
         type: boolean
       immortalwrt_ref:
         description: 'cnjn/ImmortalWrt 分支'
@@ -44,7 +44,8 @@ env:
   # other's - and this workflow exists precisely to re-validate against that one.
   KVER: '6.18.38'
 
-permissions: write-all
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -78,21 +79,23 @@ jobs:
           sudo -E timedatectl set-timezone "Asia/Shanghai"
 
       - name: Clone ImmortalWrt (cnjn SR1010 fork)
+        env:
+          INPUT_IW_REF: ${{ inputs.immortalwrt_ref }}
         run: |
-          IW_REF="${{ inputs.immortalwrt_ref }}"
-          [ -n "$IW_REF" ] || IW_REF="$IW_BRANCH"
+          IW_REF="${INPUT_IW_REF:-$IW_BRANCH}"
           echo "cloning $IW_URL @ $IW_REF"
           git clone --depth 1 -b "$IW_REF" "$IW_URL" openwrt
           cd openwrt && git log -1 --format='== ImmortalWrt head: %h %s (%cd)' --date=short
 
       - name: Clone mainline kernel tree (linux submodule)
+        env:
+          INPUT_KERNEL_REF: ${{ inputs.kernel_ref }}
         run: |
           # Sibling layout on purpose: the upstream openwrt/scripts/configure-sr1010-initramfs.sh
           # defaults KERNEL_TREE to ../linux-mainline-zte-zxslc-sr1010/linux-<version>. That
           # default is in the ImmortalWrt fork, not in this repo, so the version is checked
           # here rather than assumed - which is the point of the test -f lines below.
-          K_REF="${{ inputs.kernel_ref }}"
-          [ -n "$K_REF" ] || K_REF="$KERNEL_BRANCH"
+          K_REF="${INPUT_KERNEL_REF:-$KERNEL_BRANCH}"
           echo "cloning $KERNEL_URL @ $K_REF"
           git clone --branch "$K_REF" --recurse-submodules --shallow-submodules "$KERNEL_URL" linux-mainline-zte-zxslc-sr1010
           test -f linux-mainline-zte-zxslc-sr1010/linux-$KVER/Makefile
@@ -100,7 +103,7 @@ jobs:
           make -C linux-mainline-zte-zxslc-sr1010/linux-$KVER kernelversion
 
       - name: Cache dl/
-        if: ${{ inputs.clean_cache != 'true' }}
+        if: ${{ inputs.clean_cache != true }}
         uses: actions/cache@v4
         with:
           path: openwrt/dl
@@ -151,7 +154,7 @@ jobs:
             echo "## Images"
             echo '```'
             ls -l out
-            sha256sum out/*.itb 2>/dev/null
+            sha256sum out/*.itb 2>/dev/null || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

@@ -45,9 +45,21 @@ def _find_bash():
     return "bash"
 
 
+def _find_sh():
+    found = shutil.which("sh")
+    if found:
+        return found
+    for cand in (r"C:\Program Files\Git\usr\bin\sh.exe", r"C:\Program Files\Git\bin\sh.exe"):
+        if Path(cand).is_file():
+            return cand
+    return _find_bash()
+
+
 def sh_syntax(name, path):
-    r = subprocess.run([_find_bash(), "-n", str(path)], capture_output=True, text=True)
-    check("sh syntax: " + name, r.returncode == 0, r.stderr.strip())
+    r_sh = subprocess.run([_find_sh(), "-n", str(path)], capture_output=True, text=True)
+    check("sh -n syntax: " + name, r_sh.returncode == 0, r_sh.stderr.strip())
+    r_bash = subprocess.run([_find_bash(), "-n", str(path)], capture_output=True, text=True)
+    check("bash -n syntax: " + name, r_bash.returncode == 0, r_bash.stderr.strip())
 
 
 def main():
@@ -188,6 +200,15 @@ def main():
           not re.search(r"^\s*local ", OPS, re.M))
     check("mtd argument order matches the proven flasher (image then label)",
           'mtd write "$src" "$target"' in OPS and 'mtd erase "$target"' in OPS)
+
+    # 10. check-zrec.yml path triggers and non-pipefail negative tests
+    zrec_wf = (PKG.parents[3] / ".github/workflows/check-zrec.yml").read_text(encoding="utf-8")
+    for req_path in (".github/workflows/check-zrec.yml",
+                     "overlays/package/utils/zrec/**",
+                     "tests/test_zrec_contract.py"):
+        check("check-zrec.yml triggers on %s" % req_path, req_path in zrec_wf)
+    check("check-zrec.yml does not grant permissions: write-all",
+          "permissions: write-all" not in zrec_wf)
 
     print()
     if failures:

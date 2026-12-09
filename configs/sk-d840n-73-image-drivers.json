@@ -133,6 +133,62 @@
         { "root": "board", "path": "drivers/crypto/zx279133-ipsec.c" },
         { "root": "repo", "path": "kernel-overlays-73/drivers/crypto/zx279133-ipsec.c" }
       ]
+    },
+    {
+      "label": "the Unim SPI-NAND flash driver",
+      "needle": "UM19A1HISW",
+      "why": "the Unim UM19A1HISW SPI-NAND entry needed to probe the board's 256 MiB flash",
+      "sources": [
+        { "root": "tree", "path": "drivers/mtd/nand/spi/unim.c" },
+        { "root": "board", "path": "drivers/mtd/nand/spi/unim.c" },
+        { "root": "repo", "path": "kernel-overlays-73/drivers/mtd/nand/spi/unim.c" }
+      ]
+    },
+    {
+      "label": "the ZX279133 optical BOSA driver",
+      "needle": "BOSA %s (PN='%s' id=0x%02x caps=0x%02x) ready",
+      "why": "the GN28L95/96 optical transceiver frontend driver for LOS/DDM telemetry and laser control",
+      "sources": [
+        { "root": "tree", "path": "drivers/phy/zte/zx279133-bosa.c" },
+        { "root": "repo", "path": "kernel-patches/7.3-local/340-sk-zx279133-bosa-optical.patch" }
+      ]
+    },
+    {
+      "label": "the ZX279133 I2C controller driver",
+      "needle": "ZX279133 I2C bus %d ready",
+      "why": "the I2C0 master driver required to reach the on-board optical BOSA transceiver",
+      "sources": [
+        { "root": "tree", "path": "drivers/phy/zte/zx279133-i2c.c" },
+        { "root": "repo", "path": "kernel-patches/7.3-local/340-sk-zx279133-bosa-optical.patch" }
+      ]
+    },
+    {
+      "label": "the ZX279133 PON SerDes PHY driver",
+      "needle": "PON SerDes configured for %s, status %#x/%#x",
+      "why": "the 6-mode PON SerDes PHY driver supporting GPON/XG-PON/XGS-PON/EPON/10G-EPON",
+      "sources": [
+        { "root": "tree", "path": "drivers/phy/zte/phy-zx279133-pon-serdes.c" },
+        { "root": "repo", "path": "kernel-patches/7.3-local/330-sk-pon-serdes-all-modes.patch" }
+      ]
+    },
+    {
+      "label": "the ZX279133 UNI SerDes PHY driver",
+      "needle": "Uni SerDes 1G: mode %#x, pll %#x",
+      "why": "the board's UNI SerDes PHY driver with the measured 1G/2.5G copper lane profiles",
+      "sources": [
+        { "root": "tree", "path": "drivers/phy/zte/phy-zx279133-uni-serdes.c" },
+        { "root": "board", "path": "drivers/phy/zte/phy-zx279133-uni-serdes.c" },
+        { "root": "repo", "path": "kernel-overlays-73/drivers/phy/zte/phy-zx279133-uni-serdes.c" }
+      ]
+    },
+    {
+      "label": "the ZX279133 hardware watchdog driver",
+      "needle": "zx279133-wdt: restart timeout did not reset chip",
+      "why": "the WDT0 + CRM hardware restart driver required so reboot and sysupgrade do not hang",
+      "sources": [
+        { "root": "tree", "path": "drivers/watchdog/zx279133_wdt.c" },
+        { "root": "repo", "path": "kernel-patches/7.3-local/320-sk-zx279133-wdt-reliable-restart.patch" }
+      ]
     }
   ]
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-# 本地排演套件（local rehearsal suite）：依赖 staging/ 下的真实构建产物，
-# 在只 clone 本仓库的环境里跑不起来，也**没有**接进 CI。
-# 为什么、怎么跑、缺的那个夹具从哪来：同目录 README.md。
-"""Every `run:` block in every workflow must parse as shell. 30 checks with controls.
+# SPDX-License-Identifier: GPL-2.0-only
+"""Every `run:` block in every workflow must parse as shell.
+
+Wired into CI `check-gates` and collected by pytest via `test_workflow_shell_parses()`.
 
 THE BUG THIS EXISTS FOR
 -----------------------
@@ -12,9 +12,7 @@ early, so the step could not run at all - and `bash` blamed an innocent `gsub()`
 further down. The gate that round 24 spent its effort repairing had never executed once.
 
 Nothing caught it because:
-  * check_workflow_yaml.py only proves the YAML parses, not the shell;
-  * test_gate_endtoend.sh extracts only the *verdict* half of the gate, which is a
-    separate run: block that happens to be well formed;
+  * YAML parsing only proves the YAML structure, not the shell inside `run:` blocks;
   * the YAML parser had no reason to look inside a block scalar.
 
 CALIBRATION
@@ -178,7 +176,8 @@ awk '
 
     print('\n=== 4. the driver gate step specifically ===')
     gate = [(n, j, i, l, r) for n, j, i, l, r in allb
-            if 'dtb compatible has a driver' in l]
+            if n == 'build-sk-d840n-73.yml'
+            and l == 'Gate: every compatible the device tree names has a driver']
     if len(gate) == 1:
         ok('the gate step is found, exactly one')
         n, j, i, l, r = gate[0]
@@ -187,16 +186,19 @@ awk '
             ok('and it parses')
         else:
             bad('the driver gate step does not parse', err)
-        # and its awk program must be extractable, which is what proved the truncation
-        if re.search(r"awk\s+'", r) and "compat.txt" in r:
-            ok('and it still contains the scan')
+        if 'tools/check-sk-dtb-compat.py' in r and '--dts' in r and '--image' in r:
+            ok('and it invokes check-sk-dtb-compat.py with --dts and --image')
         else:
-            bad('the gate step no longer has the compat scan - shape changed')
-    elif len(gate) > 1:
-        bad('expected at most one legacy driver-gate step, found %d' % len(gate))
+            bad('the gate step no longer invokes check-sk-dtb-compat.py with --dts/--image')
+    else:
+        bad('expected exactly one 7.3 compatible driver-gate step, found %d' % len(gate))
 
     print('\n=== %d passed, %d failed ===' % (P, F))
     return 1 if F else 0
+
+
+def test_workflow_shell_parses():
+    assert main() == 0
 
 
 if __name__ == '__main__':

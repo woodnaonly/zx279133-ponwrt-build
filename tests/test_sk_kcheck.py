@@ -20,6 +20,7 @@ check the rule itself.
 """
 import importlib.util
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +70,44 @@ def main():
         "a warning is not an error")
     check(not kcheck.error_is_in("some free text", target),
         "a line that is not an error line is not ours")
+
+    owned = kcheck.discover_owned_headers(ROOT)
+    check("include/uapi/linux/zte_pon.h" in owned,
+          "overlay headers are discovered as repository-owned")
+    check("drivers/net/ethernet/zte/zx279133.h" in owned,
+          "patched local headers are discovered as repository-owned")
+    check(kcheck.error_is_ours(
+        "linux-7.3.6/include/uapi/linux/zte_pon.h:42:5: error: bad field",
+        target, owned),
+        "an error in a repository-owned overlay header counts as ours")
+    check(kcheck.error_is_ours(
+        "linux-7.3.6/drivers/net/ethernet/zte/zx279133.h:10:1: error: bad decl",
+        target, owned),
+        "an error in a patched local header counts as ours")
+    check(not kcheck.error_is_ours(
+        "linux-7.3.6/include/linux/skbuff.h:12:3: error: x", target, owned),
+        "an error in an unowned upstream header is still not ours")
+
+    print("\n=m emits CONFIG_FOO_MODULE and dangerous warning suppressions are absent")
+    with tempfile.TemporaryDirectory(prefix="sk-kcheck-gen-") as tmp:
+        gen_root = Path(tmp)
+        kcheck.write_generated(gen_root, {
+            "CONFIG_FOO_Y": "y",
+            "CONFIG_FOO_M": "m",
+            "CONFIG_FOO_N": None,
+        }, "7.3.6")
+        autoconf_text = (gen_root / "include" / "generated" / "autoconf.h").read_text(encoding="utf-8")
+        check("#define CONFIG_FOO_Y 1" in autoconf_text,
+              "=y emits #define CONFIG_FOO_Y 1")
+        check("#define CONFIG_FOO_M_MODULE 1" in autoconf_text,
+              "=m emits #define CONFIG_FOO_M_MODULE 1")
+        check("#define CONFIG_FOO_M 1" not in autoconf_text,
+              "=m does not emit built-in #define CONFIG_FOO_M 1")
+    kcheck_source = (ROOT / "tools" / "kcheck.py").read_text(encoding="utf-8")
+    check("-Wno-int-conversion" not in kcheck_source,
+          "kcheck does not suppress -Wno-int-conversion")
+    check("-Wno-incompatible-pointer-types" not in kcheck_source,
+          "kcheck does not suppress -Wno-incompatible-pointer-types")
 
     print("\nthe configuration fragments are read the way the build reads them")
     settings = kcheck.parse_config(

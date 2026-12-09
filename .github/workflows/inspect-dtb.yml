@@ -12,11 +12,13 @@ on:
       - .github/workflows/inspect-dtb.yml
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   decompile:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -30,24 +32,39 @@ jobs:
 
       - name: Decompile each DTB
         run: |
+          set -euo pipefail
+          shopt -s nullglob
           mkdir -p decompiled
-          for f in dtb/*.dtb; do
+          dtbs=(dtb/*.dtb)
+          if [ "${#dtbs[@]}" -eq 0 ]; then
+            echo "::error::no dtb/*.dtb files found" >&2
+            exit 1
+          fi
+          for f in "${dtbs[@]}"; do
             b=$(basename "$f" .dtb)
             echo "=== $f"
-            dtc -f -I dtb -O dts -o "decompiled/$b.dts" "$f" 2>&1 | sed 's/^/    /' || true
-            fdtdump "$f" > "decompiled/$b.fdtdump.txt" 2>&1 || true
+            dtc -f -I dtb -O dts -o "decompiled/$b.dts" "$f" 2>&1 | sed 's/^/    /'
+            test -s "decompiled/$b.dts"
+            fdtdump "$f" > "decompiled/$b.fdtdump.txt" 2>&1
+            test -s "decompiled/$b.fdtdump.txt"
             # Vendor trees sometimes carry a node named like the unit address only
             grep -m1 -E 'compatible = ' "decompiled/$b.dts" 2>/dev/null || true
           done
           ls -l decompiled
-          wc -l decompiled/*.dts 2>/dev/null || true
+          wc -l decompiled/*.dts
 
       - name: Commit results back to main
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -f decompiled
           if git diff --cached --quiet; then echo "no changes"; exit 0; fi
-          git commit -m "decompiled board device trees (dtc $$(dtc --version | head -1))"
-          git pull --rebase origin main || true
+          DTC_VER=$(dtc --version | head -1)
+          git commit -m "decompiled board device trees (dtc $DTC_VER)"
+          if ! git pull --rebase origin main; then
+            echo "::error::git pull --rebase origin main failed; aborting push" >&2
+            git rebase --abort || true
+            exit 1
+          fi
           git push origin HEAD:main

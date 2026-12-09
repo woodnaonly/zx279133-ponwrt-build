@@ -27,13 +27,13 @@ on:
       mode:
         description: '构建模式'
         required: false
-        default: 'initramfs'
+        default: 'both'
         type: choice
-        options: ['initramfs', 'flash']
+        options: ['both', 'initramfs', 'flash']
       clean_cache:
         description: '忽略 dl/ 缓存'
         required: false
-        default: 'false'
+        default: false
         type: boolean
       publish_release:
         description: '发布 Release（RAM 对照测试请关闭）'
@@ -61,11 +61,6 @@ on:
       # build, or the image is built from a checkout a fresh clone would not
       # reproduce.
       - .gitattributes
-      # This line runs the text hygiene gate, and that gate reads every
-      # document in the repository.  A document that grows a character no
-      # reader can see has to start a build that would notice - and this is
-      # the line that runs it.
-      - docs/**
       - kernel-patches/**
       - tools/prepare-sk-kernel-73.py
       - tools/apply-sk-overlay-73.sh
@@ -145,6 +140,7 @@ on:
       # which paths start a build, so a change to it changes what the build
       # checks and has to start a build.
       - tests/test_sk_workflows.py
+      - tests/test_workflow_shell_parses.py
       - tests/test_itbcheck_parsers.py
       # The gate that says the receive path proves what it hands over, and the
       # controls that say whether it still notices when the proof is taken out.
@@ -340,12 +336,6 @@ on:
       # The WDT0 hardware restart contract: without watchdog0 enabled and
       # wired to CRM 0x10e10208, reboot / sysupgrade hangs until power-cycle.
       - tests/test_sk_reboot_watchdog.py
-      # Every markdown file in the repository, not just this line's own
-      # document: the text hygiene control reads all of them, and this line
-      # is the only line that runs it - the release line does not - so a
-      # broken character in a document outside docs/101- would have reached
-      # the repository without a build ever checking it.
-      - '**.md'
 
 env:
   IW_URL: https://github.com/cnjn/ImmortalWrt
@@ -356,7 +346,8 @@ env:
   KVER: '7.3.6'
   KERNEL_TREE: linux-7.3.6
 
-permissions: write-all
+permissions:
+  contents: read
 
 jobs:
   check-gates:
@@ -390,10 +381,10 @@ jobs:
           python3 tests/test_sk_layout.py
           python3 tests/test_sk_uboot.py
           python3 tests/test_sk_workflows.py
+          python3 tests/test_workflow_shell_parses.py
           python3 tests/test_itbcheck_parsers.py
-          # The gate that says which of the two lines publishes: the 7.3
-          # line is the release line and the 6.18 line only builds, so
-          # exactly one of them may publish a release.
+          # The gate that says only the 7.3 release line publishes and retired
+          # workflows stay absent.
           python3 tools/check-sk-release-line.py --tree "$GITHUB_WORKSPACE"
           python3 tests/test_sk_release_line.py --tree "$GITHUB_WORKSPACE"
           python3 tests/test_conduit_netdev_name.py
@@ -506,19 +497,21 @@ jobs:
   build:
     name: ${{ matrix.mode }}
     needs: check-gates
+    permissions:
+      contents: write
     env:
       IPSEC_KAT: ${{ inputs.ipsec_kat == true }}
     strategy:
       fail-fast: false
       matrix:
-        mode: ${{ fromJSON(inputs.ipsec_kat == true && '["initramfs"]' || '["initramfs","flash"]') }}
+        mode: ${{ fromJSON((inputs.ipsec_kat == true || inputs.mode == 'initramfs') && '["initramfs"]' || (inputs.mode == 'flash' && '["flash"]' || '["initramfs","flash"]')) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 400
     steps:
       - uses: actions/checkout@v4
 
       - name: Reject conflicting IPsec diagnostic inputs
-        if: inputs.ipsec_kat == true && inputs.mode != 'initramfs'
+        if: inputs.ipsec_kat == true && inputs.mode == 'flash'
         run: |
           echo '::error::IPsec KAT requires initramfs mode'
           exit 1
@@ -734,6 +727,7 @@ jobs:
           # the OpenWrt package directory so the package compiles the exact
           # authoritative sources from tools/zte-pon-tools/src and
           # kernel-overlays-73/include/uapi/linux/zte_pon.h.
+          rm -rf openwrt/package/utils/zte-pon-tools/src
           cp -a tools/zte-pon-tools/src openwrt/package/utils/zte-pon-tools/src
           mkdir -p openwrt/package/utils/zte-pon-tools/uapi/linux
           cp -a kernel-overlays-73/include/uapi/linux/zte_pon.h \
@@ -942,11 +936,22 @@ jobs:
           #   copy with the 1G profile measured off the board (the tree's own
           #   7.3 PHY carries only the vendor's 10G profile, and the copper
           #   side of the board hangs on the UNI SerDes).
+          cat > "$RUNNER_TEMP/kcheck-pins.config" <<'EOF'
+          CONFIG_DEBUG_FS=y
+          CONFIG_ZTE_ZX279133_NATIVE_DEBUG=y
+          CONFIG_PHY_ZX279133_UNI_SERDES=y
+          CONFIG_ZX279133_WATCHDOG=y
+          CONFIG_IPV6=y
+          CONFIG_BRIDGE=y
+          CONFIG_NF_FLOW_TABLE_CLIENT_STATS=y
+          EOF
           python3 tools/kcheck.py \
             --tree "$KERNEL_TREE" \
             --config openwrt/target/linux/generic/config-7.3 \
             --config openwrt/target/linux/zte/config-7.3 \
             --config openwrt/target/linux/zte/zx279133/config-7.3 \
+            --config configs/sk-d840n-offload.config \
+            --config "$RUNNER_TEMP/kcheck-pins.config" \
             --file drivers/clk/clk-zx279133.c \
             --file drivers/crypto/zx279133-ipsec-kat.c \
             --file drivers/crypto/zx279133-ipsec.c \
@@ -1228,58 +1233,15 @@ jobs:
       # The feeds are also where luci-base comes from, and Argon depends on
       # it (LUCI_DEPENDS:=+luci-base ...), so the package could not have been
       # selected even with luci.mk present.
-      # The 7.3 line had no download cache, and that is not a performance
-      # question: it is a correctness one.
-      #
-      # The release line has had this cache for weeks, and the two lines
-      # need the same packages - so the 6.18 line's cache holds packages the
-      # 7.3 line needs as well.  One of them is libbpf, whose source is a
-      # GIT clone:
-      #
-      #   package/libs/libbpf/Makefile
-      #     PKG_SOURCE_PROTO:=git
-      #     PKG_SOURCE_URL:=https://github.com/libbpf/libbpf
-      #
-      # libbpf is in the image because this repository's own iproute2
-      # overlay puts "DEPENDS:=+libbpf" on the ip and tc packages - and
-      # that overlay is used by both lines.
-      #
-      # The two lines do NOT build the same tree, and an earlier version of
-      # this comment said they did.  They clone the same repository, but
-      # different commits of it:
-      #
-      #   6.18 line  cnjn/ImmortalWrt  sr1010-zx279133  1b50aaf4
-      #   7.3  line  cnjn/ImmortalWrt  master          31e2ac4d
-      #
-      # The difference is small - the two trees differ in 196 files - and
-      # libbpf's own package definition is byte for byte the same in both
-      # (package/libs/libbpf/Makefile: 1.6.2, the same PKG_MIRROR_HASH).
-      # So the cached tarball is the right one for both.  The comment that
-      # claimed the two lines share one commit was simply wrong, and it was
-      # wrong in a way that mattered: it made the cache look like a copy of
-      # one build's downloads when it is really a cache shared by two
-      # different trees.
-      #
-      # What the cache does NOT fix is the build.  Run #14 (head 0af2270)
-      # failed with "ERROR: package/libs/libbpf failed to build" while the
-      # 6.18 line's run #364 at the very same commit succeeded, and the
-      # conclusion drawn then was that the package builds here and only the
-      # fetching failed.  Run #25 (head cb0f627) refuted that: with the
-      # download working - the "Download packages" step passed - libbpf
-      # still failed to build.  What it fails at is now the question the
-      # Compile step asks, with a serial verbose pass over the package.
-      #
-      # With the cache, the 7.3 line restores the package instead of
-      # cloning it from github on every run.  The cache is keyed the same
-      # way as the release line's, so the two lines share it: the key
-      # names the build mode and a hash of configs/ and overlays/, and
-      # those are the same directories in both lines.
+      # Cache openwrt/dl across runs unless clean_cache is requested.
+      # Key includes configs, the kernel lock, and both overlay trees so
+      # any package/source definition change invalidates cleanly.
       - name: Cache dl/
-        if: inputs.clean_cache != 'true'
+        if: inputs.clean_cache != true
         uses: actions/cache@v4
         with:
           path: openwrt/dl
-          key: skd840n-dl-${{ matrix.mode }}-${{ hashFiles('configs/*.config', 'overlays/**') }}
+          key: skd840n-dl-${{ matrix.mode }}-${{ hashFiles('configs/*.config', 'configs/sk-d840n-73.json', 'overlays/**', 'overlays-73/**') }}
           restore-keys: skd840n-dl-
 
       - name: Install feeds
@@ -1534,7 +1496,7 @@ jobs:
           # hands OpenWrt an external kernel tree
           # (CONFIG_EXTERNAL_KERNEL_TREE) - the built Image and
           # include/config/kernel.release are both in there, which is what
-          # the "the built kernel is 7.3.4" gate reads.  So the list is
+          # the "the built kernel is 7.3.6" gate reads.  So the list is
           # there too, and the build_dir path is only the fallback.
           #
           # This is also what the trial's judge leans on.  C7 looks the
@@ -1553,7 +1515,11 @@ jobs:
             exit 1
           fi
           echo "modules.builtin: $MB"
-          python3 tools/check-sk-modules-builtin.py --list "$MB"
+          if [ "$IPSEC_KAT" = true ]; then
+            python3 tools/check-sk-modules-builtin.py --list "$MB" --ipsec-kat
+          else
+            python3 tools/check-sk-modules-builtin.py --list "$MB"
+          fi
 
       # The release line has a gate that reads the merged kernel .config of
       # the kernel it actually ships and asserts that the board's
@@ -1695,7 +1661,11 @@ jobs:
             echo "::error::no merged kernel .config for linux-$KVER"
             ls -d openwrt/build_dir/target-*/linux-* 2>&1 || true
             exit 1; }
-          python3 tools/check-sk-offload.py --kernel-config "$KC"
+          if [ "$IPSEC_KAT" = true ]; then
+            python3 tools/check-sk-offload.py --kernel-config "$KC" --ipsec-kat
+          else
+            python3 tools/check-sk-offload.py --kernel-config "$KC"
+          fi
 
       - name: 'Gate: every compatible the device tree names has a driver'
         run: |
@@ -1768,15 +1738,6 @@ jobs:
       # selected in the configuration: a package that defconfig keeps can
       # still fail to install, and an image without the protocol daemon is
       # an image the board comes up with nothing to talk to.
-      #
-      # This is the manifest half of the release line's management gate.
-      # The other half - the staged root's files, the ucode interpreter, the
-      # firewall4 rule generator's own test suite - is deliberately not
-      # copied: that gate is about the release line's product surface, and
-      # this line's job is to produce a 7.3.4 image with the NPU in it.
-      # The package list is the release line's, and every one of them is
-      # already asserted in the resolved configuration by
-      # scripts/configure-sk-d840n.sh.
       - name: 'Gate: the image carries the packages the board needs'
         run: |
           set -e
@@ -1811,7 +1772,7 @@ jobs:
       # says it is complete.
       - name: 'Gate: the image carries the management plane'
         run: |
-          set -e
+          set +e
           sh scripts/check-sk-d840n-management.sh openwrt 2>&1 | tee sk-management-gate.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" != 0 ]; then
@@ -2092,7 +2053,7 @@ jobs:
           # will not look for it - a panic with no serial to read.
           #
           # This reads the blob that was compiled, not the dts we think we
-          # wrote.  The 6.18 line has the same gate (build-sk-d840n.yml).
+          # wrote.
           python3 tools/dtbparts.py /tmp/sk-d840n.dtb layout=native241 root=0xf00000,0xf100000
           python3 tests/test_sk_reboot_watchdog.py --dtb /tmp/sk-d840n.dtb
           python3 tests/test_sk_pon_protocols.py --dtb /tmp/sk-d840n.dtb
@@ -2100,11 +2061,8 @@ jobs:
       # The panel LEDs are how this board says things when it has no console,
       # and the LOS lamp is one of the six readings the board trial takes:
       # it has to follow the optical signal (light present -> lamp dark).
-      # The 6.18 release line has this gate (build-sk-d840n.yml:663); the 7.3
-      # line had none, so a device tree with a changed GPIO, a changed
-      # polarity, a changed trigger or a second consumer of the same pin
-      # would reach the board - and the LOS reading would then mean nothing
-      # without anything looking wrong.
+      # A device tree with a changed GPIO, a changed polarity, a changed
+      # trigger or a second consumer of the same pin must be rejected here.
       #
       # It reads the blob this line compiled, not the dts we think we wrote.
       # The second command is the gate's own negative controls: it mutates the
@@ -2235,12 +2193,14 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: sk-d840n-73-logs
+          name: sk-d840n-73-logs-${{ matrix.mode }}
           path: |
             compile.log
+            compile-diag.log
             sk-configure.log
             sk-management-gate.log
             kernel-provenance-73.json
+          if-no-files-found: ignore
           retention-days: 14
 
   # The bootweb candidate: the public svn308776 native241 resident web UI,
@@ -2249,12 +2209,9 @@ jobs:
   # distribution and uploads the artifact, and the candidate is downloaded
   # from the Actions artifact by whoever wants to try it.
   #
-  # This job used to live in the 6.18 line's workflow, which is retired:
-  # it built nothing any more, so the candidate stopped being built at
-  # all.  It is here now, independent of the firmware job - it needs no
-  # kernel, no OpenWrt tree and no board - so a failure in the firmware
-  # build does not take the candidate with it, and the candidate does not
-  # hold the firmware build up.
+  # Independent of the firmware job: it needs no kernel, no OpenWrt tree
+  # and no board, so a failure in the firmware build does not take the
+  # candidate with it, and the candidate does not hold the firmware build up.
   #
   # On a push it runs; by hand it runs when the bootweb input asks for it.
   bootweb:
@@ -2263,7 +2220,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 40
     permissions:
-      contents: write
+      contents: read
     defaults:
       run:
         shell: pwsh

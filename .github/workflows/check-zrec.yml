@@ -21,7 +21,8 @@ on:
       - overlays/package/utils/zrec/**
       - tests/test_zrec_contract.py
 
-permissions: write-all
+permissions:
+  contents: read
 
 jobs:
   check:
@@ -199,9 +200,16 @@ jobs:
           print("busy released")'
 
           echo '--- zrec-ops refuses what it must, without a board ---'
-          sudo sh /usr/libexec/zrec-ops backup --target=kernel 2>&1 | tee /tmp/no-board
+          rc=0
+          sudo sh /usr/libexec/zrec-ops backup --target=kernel >/tmp/no-board 2>&1 || rc=$?
+          cat /tmp/no-board
+          test "$rc" -ne 0
           grep -qi "no partition labelled" /tmp/no-board
-          sudo sh /usr/libexec/zrec-ops nonsense 2>&1 | grep -qi "unknown operation"
+          rc=0
+          sudo sh /usr/libexec/zrec-ops nonsense >/tmp/no-op 2>&1 || rc=$?
+          cat /tmp/no-op
+          test "$rc" -ne 0
+          grep -qi "unknown operation" /tmp/no-op
 
           echo '--- server log ---'
           tail -20 /tmp/zrec-server.log

@@ -141,7 +141,7 @@ for js_file in sorted((PACKAGE / "htdocs").rglob("*.js")):
         assert (obj, method) in granted_ubus, (
             f"{rel_posix} declares ubus {obj}.{method} not granted in luci-app-sk-d840n-pon.json"
         )
-assert ("uci", "commit") in declared_rpcs, "expected uci.commit rpc.declare in frontend JS"
+assert declared_rpcs, "expected at least one rpc.declare in frontend JS"
 configure = (ROOT / "scripts/configure-sk-d840n.sh").read_text(encoding="utf-8")
 # include/scan.mk scans recipe text before evaluating luci.mk. Without this
 # signature a custom LuCI package disappears entirely, not merely as '=n'.

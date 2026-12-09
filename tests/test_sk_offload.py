@@ -63,6 +63,23 @@ class OffloadTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'CONFIG_NETFILTER_INGRESS=n'):
             quiet_call(gate.validate_config, good + '# CONFIG_NETFILTER_INGRESS is not set\n')
 
+    def test_ipsec_kat_mode_requires_kat_instead_of_mutually_exclusive_ipsec(self):
+        required = gate.required_symbols()
+        kat_cfg = ''.join(
+            f'CONFIG_{name}=y\n' for name in required if name != 'CRYPTO_DEV_ZX279133_IPSEC'
+        ) + '# CONFIG_CRYPTO_DEV_ZX279133_IPSEC is not set\nCONFIG_CRYPTO_DEV_ZX279133_IPSEC_KAT=y\n'
+        with self.assertRaisesRegex(ValueError, 'CONFIG_CRYPTO_DEV_ZX279133_IPSEC=n'):
+            quiet_call(gate.validate_config, kat_cfg)
+        quiet_call(gate.validate_config, kat_cfg, None, True)
+        no_kat = kat_cfg.replace('CONFIG_CRYPTO_DEV_ZX279133_IPSEC_KAT=y\n',
+                                 '# CONFIG_CRYPTO_DEV_ZX279133_IPSEC_KAT is not set\n')
+        with self.assertRaisesRegex(ValueError, 'CONFIG_CRYPTO_DEV_ZX279133_IPSEC_KAT=n'):
+            quiet_call(gate.validate_config, no_kat, None, True)
+        program = str(ROOT / 'tools/check-sk-offload.py')
+        result = subprocess.run([sys.executable, program, '--kernel-config', '-', '--ipsec-kat'],
+                                input=kat_cfg, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_cli_checks_stdin_and_rejects_incomplete_arguments(self):
         program = str(ROOT / 'tools/check-sk-offload.py')
         good = gate.PROFILE.read_text(encoding='utf-8')
@@ -189,6 +206,7 @@ class OffloadTests(unittest.TestCase):
         self.assertIn('python3 tests/test_sk_offload.py', workflow)
         self.assertIn('python3 tools/check-sk-offload.py --kernel-tree "$KERNEL_TREE"', workflow)
         self.assertIn('python3 tools/check-sk-offload.py --kernel-config "$KC"', workflow)
+        self.assertIn('python3 tools/check-sk-offload.py --kernel-config "$KC" --ipsec-kat', workflow)
         self.assertIn('- tests/test_sk_offload.py\n', workflow)
         image_gate = (ROOT / 'scripts/check-sk-d840n-management.sh').read_text(encoding='utf-8')
         self.assertIn('python3 tools/check-sk-offload.py --root "$ROOT" --manifest "$MANIFEST"', image_gate)

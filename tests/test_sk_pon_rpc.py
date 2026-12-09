@@ -298,7 +298,14 @@ def run_tests(ucode):
         assert epon_hw["serdes"]["profile"] == "10gepon_asym"
         assert epon_hw["serdes"]["pll_lock"] is True and epon_hw["serdes"]["rx_los"] is False
 
-        # P1-18: bounded read-only wan_status RPC validates client IP and rejects shell metacharacters
+        # pon-hw-owned marker in eth0/pon_serdes must yield serdes=None when pon-hw debugfs is absent
+        (fixture / "sys/kernel/debug/zx279133-pon-hw/status").unlink()
+        write("/sys/class/net/eth0/pon_serdes",
+              "profile=pon-hw-owned mode=0 pll_lock=0 cdr_lock=0 rx_los=1 pll_reg=0x0 rx_reg=0x0 diff=0\n")
+        owned_res = call("luci.skd840n-pon")
+        assert owned_res["serdes"] is None, owned_res["serdes"]
+
+        # P1-18: bounded read-only wan_status RPC validates IPv4/IPv6 client IP and rejects malformed/injection inputs
         write("/_mock_popen.json", json.dumps({
             "/usr/libexec/sk-wan-switch status": {
                 "rc": 0,
@@ -308,15 +315,41 @@ def run_tests(ucode):
                 "rc": 0,
                 "stdout": json.dumps({"ok": True, "mgmt_port": "lan1", "pending": False, "confirmed": True}),
             },
+            "/usr/libexec/sk-wan-switch status 2001:db8::1": {
+                "rc": 0,
+                "stdout": json.dumps({"ok": True, "mgmt_port": "lan2", "pending": False, "confirmed": True}),
+            },
+            "/usr/libexec/sk-wan-switch status ::1": {
+                "rc": 0,
+                "stdout": json.dumps({"ok": True, "mgmt_port": "", "pending": False, "confirmed": True}),
+            },
         }))
         ws_bare = call("luci.skd840n-pon", "wan_status")
         assert ws_bare["ok"] is True and ws_bare["mgmt_port"] == ""
         ws_ip = call("luci.skd840n-pon", "wan_status", {"client": "192.168.9.25"})
         assert ws_ip["ok"] is True and ws_ip["mgmt_port"] == "lan1"
-        for bad_client in ("192.168.9.25;id", "$(id)", "lan1 --device", "-x", "1.2.3.4\nid"):
+        ws_v6 = call("luci.skd840n-pon", "wan_status", {"client": "2001:db8::1"})
+        assert ws_v6["ok"] is True and ws_v6["mgmt_port"] == "lan2"
+        ws_v6_loop = call("luci.skd840n-pon", "wan_status", {"client": "::1"})
+        assert ws_v6_loop["ok"] is True
+        for bad_client in (
+            "192.168.9.25;id",
+            "$(id)",
+            "lan1 --device",
+            "-x",
+            "1.2.3.4\nid",
+            "2001:db8:::1",
+            "2001::db8::1",
+            ":2001:db8::1",
+            "2001:db8::1:",
+            "2001:db8::gggg",
+            "1:2:3:4:5:6:7:8:9",
+            "2001:db8::1;id",
+            "2001:db8::999.1.2.3",
+        ):
             ws_bad = call("luci.skd840n-pon", "wan_status", {"client": bad_client})
             assert ws_bad["ok"] is False, (bad_client, ws_bad)
-        print("PASS: real ucode RPCs, all-protocol PON/BOSA/SerDes/OAM fields, zx279133-pon-hw debugfs fallback, wan_status read-only RPC, offload_status/ACL164/RX-hash, POSIX-ERE check, missing nodes, PID reuse/zombie/stale state, null values, temperature, no credentials")
+        print("PASS: real ucode RPCs, all-protocol PON/BOSA/SerDes/OAM fields, pon-hw-owned guard, zx279133-pon-hw debugfs fallback, IPv4/IPv6 wan_status RPC, offload_status/ACL164/RX-hash, POSIX-ERE check, missing nodes, PID reuse/zombie/stale state, null values, temperature, no credentials")
 
 
 if __name__ == "__main__":

@@ -167,6 +167,7 @@ PUBLISH_TRIGGERS = [
     # The gate on the gates: it decides which steps this line has and which
     # paths start a build, so a change to it changes what the build checks.
     "tests/test_sk_workflows.py",
+    "tests/test_workflow_shell_parses.py",
     # The gate that says the receive path proves what it hands over, and the
     # controls that say whether it still notices when the proof is taken out.
     "tools/check-sk-rx-delivery.py",
@@ -195,6 +196,7 @@ SHARED_GATES = [
     "tests/test_sk_led_dts_gate.py",
     "tests/test_sk_layout.py",
     "tests/test_sk_uboot.py",
+    "tests/test_workflow_shell_parses.py",
     "tests/test_conduit_netdev_name.py",
     "tests/test_gatecheck.py",
     "tests/test_ctl_payload.py",
@@ -248,6 +250,7 @@ ZTE_DRIVER_SYMBOLS = [
     "ZTE_ZX279133_LAN_CONDUIT",
     "ZTE_ZX279133_SWITCH",
     "ZTE_ZX279133_FNOFFLOAD",
+    "ZTE_ZX279133_PON_HW",
 ]
 
 
@@ -413,6 +416,26 @@ def main():
         return failures.report("workflows")
     failures.check(has_push_trigger(publish),
                    f"{PUBLISH} is started by a push")
+
+    print("\nworkflow permissions are least-privilege")
+    for wf_name, wf_doc in sorted(docs.items()):
+        top_perm = wf_doc.get("permissions")
+        failures.check(top_perm != "write-all",
+                       f"{wf_name} does not grant top-level permissions: write-all")
+        if isinstance(top_perm, dict):
+            failures.check(top_perm.get("contents") == "read",
+                           f"{wf_name} defaults top-level permissions to contents: read")
+
+    print("\ncheck-zrec.yml triggers on zrec package and contract test")
+    zrec_doc = docs.get("check-zrec.yml")
+    failures.check(zrec_doc is not None, "check-zrec.yml is present")
+    if zrec_doc is not None:
+        zrec_triggers = triggers_of(zrec_doc)
+        for req_path in (".github/workflows/check-zrec.yml",
+                         "overlays/package/utils/zrec/**",
+                         "tests/test_zrec_contract.py"):
+            failures.check(req_path in zrec_triggers,
+                           f"check-zrec.yml triggers on {req_path}")
 
     print("\nthe 7.3 release line")
     bringup_jobs = set((publish.get("jobs") or {}).keys())

@@ -129,3 +129,7 @@ run 98 与 run 449 都是这么死的。修法是把选项接上，并且给门�
 
 第 2 节说的「版本不许写进决定」在退役后照样成立：归档工作流的 `env` 块里留着
 `KVER`，发布线门禁从**那里**读另一代的版本号 —— 门禁自己不带版本号。
+
+## 8. 后续更新（单线彻底清理）
+
+原归档工作流 `.github/workflows/build-sk-d840n.yml`、`.github/workflows/diagnose-config.yml` 及退役说明 `docs/112-the-6-18-line-is-retired-20261129.md` 均已从仓库彻底删除，`reference/6.18/` 已重命名为 `reference/vendor-9132-sdt/`；当前 `tools/check-sk-release-line.py` 与 `tests/test_sk_workflows.py` 强制断言上述退役工作流保持不存在。

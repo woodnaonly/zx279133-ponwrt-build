@@ -37,11 +37,19 @@ STUBS = r'''
 #define NULL ((void *)0)
 #endif
 typedef uint8_t u8;
+#define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, val) ((x) = (val))
+#define ZX279133_DATAPATH_USER_WAN (1U << 0)
+#define ZTE_PON_MODE_10GEPON_SYM 3
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - __builtin_offsetof(type, member)))
 #define to_delayed_work(ptr) container_of(ptr, struct delayed_work, work)
 #define msecs_to_jiffies(ms) (ms)
 #define CHECK(condition) do { if (!(condition)) return (__LINE__ % 250) + 1; } while (0)
+struct mutex { int locked; };
+static int fake_current_task;
+#define current ((void *)&fake_current_task)
+static void mutex_lock(struct mutex *m) { m->locked++; }
+static void mutex_unlock(struct mutex *m) { m->locked--; }
 struct work_struct { int unused; };
 struct delayed_work { struct work_struct work; };
 struct gpio_desc { int value; };
@@ -57,7 +65,13 @@ struct zx279133_eth {
     struct led_trigger *los_trigger;
     struct led_trigger *pon_led;
     struct zx279133_pon_hw_ops pon_hw_ops;
+    struct mutex datapath_lock;
+    void *pon_reinit_owner;
+    unsigned int datapath_users;
+    bool datapath_failed;
+    bool wan_phylink_started;
     bool pon_o5_ready;
+    bool pon_epon_10g_us;
     u8 pon_mode;
     bool pon_serdes_attr_ok;
     bool pon_bosa_attr_ok;
@@ -143,10 +157,30 @@ int main(void) {
     wan.carrier = 0;
     zx279133_pon_hw_cb_set_o5_state(NULL, true, 7);
     CHECK(wan.carrier == 0 && pon_lamp == 0);
+    /* Without WAN datapath user, carrier stays OFF while O5 state & LED update. */
+    eth.datapath_users = 0;
     zx279133_pon_hw_cb_set_o5_state(&eth, true, 7);
-    CHECK(wan.carrier == 1 && pon_lamp == LED_FULL && eth.pon_o5_ready == true && eth.pon_mode == 7);
+    CHECK(wan.carrier == 0 && pon_lamp == LED_FULL && eth.pon_o5_ready == true && eth.pon_mode == 7);
+    CHECK(eth.datapath_lock.locked == 0);
+    /* With datapath_failed=true, carrier stays OFF even when WAN user is present. */
+    eth.datapath_users = ZX279133_DATAPATH_USER_WAN;
+    eth.datapath_failed = true;
+    zx279133_pon_hw_cb_set_o5_state(&eth, true, 7);
+    CHECK(wan.carrier == 0 && eth.datapath_lock.locked == 0);
+    eth.datapath_failed = false;
+    /* Healthy WAN datapath user: O5 brings carrier ON and sets pon_epon_10g_us for 10GEPON_SYM. */
+    zx279133_pon_hw_cb_set_o5_state(&eth, true, 7);
+    CHECK(wan.carrier == 1 && pon_lamp == LED_FULL && eth.pon_o5_ready == true && eth.pon_mode == 7 && !eth.pon_epon_10g_us);
+    CHECK(eth.datapath_lock.locked == 0);
+    zx279133_pon_hw_cb_set_o5_state(&eth, true, ZTE_PON_MODE_10GEPON_SYM);
+    CHECK(wan.carrier == 1 && eth.pon_epon_10g_us == true);
+    /* Reentrant call while pon_reinit_owner == current must not double-lock datapath_lock. */
+    eth.pon_reinit_owner = current;
+    eth.datapath_lock.locked = 1;
     zx279133_pon_hw_cb_set_o5_state(&eth, false, 7);
-    CHECK(wan.carrier == 0 && pon_lamp == LED_OFF && eth.pon_o5_ready == false);
+    CHECK(wan.carrier == 0 && pon_lamp == LED_OFF && eth.pon_o5_ready == false && eth.datapath_lock.locked == 1);
+    eth.pon_reinit_owner = NULL;
+    eth.datapath_lock.locked = 0;
     pon.subscriber = 0; pon_lamp = LED_OFF;
     for (i = 0; i < 200; ++i) {
         zx279133_pon_hw_cb_set_o5_state(&eth, (i & 1) != 0, 7);

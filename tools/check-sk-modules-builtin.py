@@ -34,7 +34,13 @@ from pathlib import Path
 #   CONFIG_ZTE_ZX279133_SWITCH        -> zx279133-switch.o
 #   CONFIG_ZTE_ZX279133_FNOFFLOAD     -> fnoffload.o
 #   CONFIG_ZTE_ZX279133_PON_HW        -> zx279133-pon-hw.o
-#   CONFIG_CRYPTO_DEV_ZX279133_IPSEC  -> zx279133-ipsec.o (or zx279133-ipsec-kat.o in KAT builds)
+#   CONFIG_ZX279133_BOSA              -> zx279133-bosa.o
+#   CONFIG_I2C_ZX279133               -> zx279133-i2c.o
+#   CONFIG_PHY_ZX279133_PON_SERDES    -> phy-zx279133-pon-serdes.o
+#   CONFIG_PHY_ZX279133_UNI_SERDES    -> phy-zx279133-uni-serdes.o
+#   CONFIG_ZX279133_WATCHDOG          -> zx279133_wdt.o
+#   CONFIG_CRYPTO_DEV_ZX279133_IPSEC  -> zx279133-ipsec.o (normal builds)
+#   CONFIG_CRYPTO_DEV_ZX279133_IPSEC_KAT -> zx279133-ipsec-kat.o (--ipsec-kat builds)
 #
 # The names are the ones the kernel's Makefile gives them, without the
 # .o suffix.
@@ -44,6 +50,11 @@ DRIVER_OBJECTS = (
     "zx279133-switch",
     "fnoffload",
     "zx279133-pon-hw",
+    "zx279133-bosa",
+    "zx279133-i2c",
+    "phy-zx279133-pon-serdes",
+    "phy-zx279133-uni-serdes",
+    "zx279133_wdt",
 )
 IPSEC_OBJECT = "zx279133-ipsec"
 IPSEC_KAT_OBJECT = "zx279133-ipsec-kat"
@@ -68,6 +79,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--list", type=Path, required=True,
                     help="the kernel's modules.builtin")
+    ap.add_argument("--ipsec-kat", action="store_true",
+                    help="require zx279133-ipsec-kat instead of zx279133-ipsec")
     args = ap.parse_args(argv)
 
     if not args.list.is_file():
@@ -76,8 +89,10 @@ def main(argv=None):
 
     found = objects_in(args.list)
     missing = [o for o in DRIVER_OBJECTS if o not in found]
-    if IPSEC_OBJECT not in found and IPSEC_KAT_OBJECT not in found:
-        missing.append(IPSEC_OBJECT)
+    wanted_ipsec = IPSEC_KAT_OBJECT if args.ipsec_kat else IPSEC_OBJECT
+    forbidden_ipsec = IPSEC_OBJECT if args.ipsec_kat else IPSEC_KAT_OBJECT
+    if wanted_ipsec not in found:
+        missing.append(wanted_ipsec)
     if missing:
         print("FAIL  these driver objects are not in %s: %s"
               % (args.list, ", ".join(missing)))
@@ -87,6 +102,11 @@ def main(argv=None):
             if any(part in name for part in
                    ("npu", "zx279133", "fnoffload")):
                 print("        %s" % name)
+        return 1
+    if forbidden_ipsec in found:
+        print("FAIL  %s contains mutually exclusive %s in %s mode"
+              % (args.list, forbidden_ipsec,
+                 "ipsec-kat" if args.ipsec_kat else "standard"))
         return 1
 
     print("PASS  %s names all required built-in driver objects" % args.list)

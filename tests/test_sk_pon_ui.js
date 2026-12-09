@@ -257,26 +257,12 @@ assert.equal(views.length, 9);
 	assert.match(wanportSrc, /setBusy\(/, 'wanport.js action buttons must lock while submitting');
 	assert.match(wanportSrc, /handleSaveApply:\s*null/, 'view/skd840n/wanport.js must suppress default footer buttons');
 
-	// ZWRT #40 regression: savePolicy() must save + commit single sk_wan package, never uci.apply()
+	// ZWRT #40 regression: skd840n/wanport.js must never call uci.apply() without confirm loop
 	const wanportApiSrc = fs.readFileSync(path.join(resources, 'skd840n/wanport.js'), 'utf8').replace(/\/\/.*$/gm, '');
 	assert.ok(!/uci\.apply\s*\(/.test(wanportApiSrc), 'skd840n/wanport.js must not call uci.apply() without confirm loop');
 	const wpFix = fixture({pon: state, system: cpuSystem});
 	const wpApi = wpFix.load('skd840n/wanport');
-	await wpApi.savePolicy(true, 'lan3');
-	assert.deepEqual(wpFix.uciCalls, [
-		['set', 'sk_wan', 'wan', 'auto', '1'],
-		['set', 'sk_wan', 'wan', 'exclude', 'lan3'],
-		['save'],
-		['commit', 'sk_wan']
-	]);
-	wpFix.uciCalls.length = 0;
-	await wpApi.savePolicy(false, '');
-	assert.deepEqual(wpFix.uciCalls, [
-		['set', 'sk_wan', 'wan', 'auto', '0'],
-		['unset', 'sk_wan', 'wan', 'exclude'],
-		['save'],
-		['commit', 'sk_wan']
-	]);
+	assert.equal(typeof wpApi.savePolicy, 'undefined', 'dead savePolicy helper must stay removed from skd840n/wanport.js');
 
 	// ZWRT round-5: config.js PON MAC single source of truth in /etc/config/network (eth0 device)
 	const macFixNew = fixture({

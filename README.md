@@ -40,7 +40,8 @@
 | 以太网 | 代码适配四个面板 LAN 口；LAN1 是物理 2.5G 口。四个面板口都可以被选作第二条 WAN，但协商速率、2.5G 吞吐、冷启动和长期稳定性不能由端口标称或 CI 成功推断 |
 | LuCI 管理 | 包含 Argon、ONU 管理页面（只读状态 RPC 经 `luci.skd840n-pon`，读写权限按最小化 ACL 隔离）和 firewall4；「WAN 接入口」是 ONU 菜单里的独立页面，功能入口存在不等于线路业务已开通 |
 | PON / OMCI / OAM | 内核统一为 `zx279133-pon-hw`（`/dev/zte-pon` ABI v2，默认延迟开启激光保眼安全），用户态采用单轨纯 C11 包 `zte-pon-tools`（`/usr/sbin/zte-pond`、`/usr/sbin/zte-ponctl`、`/etc/init.d/zte-pond`），提供 ITU-T G.988 OMCI、IEEE 802.3ah / CTC EPON OAM 与 BOSA DDM 管理；实网运营商认证与光纤上线尚未完成全链路实机验收，不能当作已完成运营商认证的光猫固件 |
-| 硬件加速 | 内核与工具的可用性由构建检查覆盖，真实流量的硬件卸载验收仍未完成；ONU 加速页只读，原生防火墙配置中的卸载选项需自行审慎测试 |
+| 硬件加速与加密 | 内核内置 NPU ACL #164 硬件流卸载（含守护型双队列 RX-hash）、`nft` flowtable / TC flower 与 32-slot 异步硬件 IPsec Crypto API 驱动（`zx279133-ipsec`，支持 AES-CBC/CTR/GCM/authenc/HMAC）；可用性由构建与门禁覆盖，真实流量的硬件卸载与加密吞吐验收仍需自行审慎测试，ONU 加速页只读 |
+| CPU 调频与散热 | 提供 `sk-cpu-freq` 与 LuCI「CPU」页（`admin/onu/cpu`），按内核实际暴露的 OPP 与调速器白名单校验并持久化到 `/etc/config/sk_cpu` |
 | Bootweb | 特定测试设备已有常驻版实机安装及实体 Reset 重入记录；公开 CI 包仍是离线候选预发布，不是通用可刷 U-Boot |
 
 实机记录见 [#337 验收报告](bootweb/reports/2026-11-05-native241-337-acceptance.json)，PON 边界见 [ONU 管理说明](docs/100-sk-d840n-onu-management-port.md)。CI 通过仅说明该次构建和所运行的检查通过，不代替光纤入网、救砖或性能验收。
@@ -51,7 +52,7 @@
 
 | 工作流 | 内核 | 发布 | 产物 |
 | --- | --- | --- | --- |
-| `ZX279133 SK-D840N Build (Linux 7.3 line)`，`build-sk-d840n-73.yml` | vanilla `linux-7.3.6` + `kernel-patches/7.3/` + `kernel-patches/7.3-local/` | 发 Release，标签 `skd840n_73_flash_<run_number>_<run_id>` 与 `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifact `sk-d840n-73-images-flash`、`sk-d840n-73-images-initramfs`、失败时的 `sk-d840n-73-logs`，以及 Bootweb 候选包 `sk-d840n-bootweb-native241`（只是候选包，不发布成 Release） |
+| `ZX279133 SK-D840N Build (Linux 7.3 line)`，`build-sk-d840n-73.yml` | vanilla `linux-7.3.6` + `kernel-patches/7.3/` + `kernel-patches/7.3-local/` | 发 Release，标签 `skd840n_73_flash_<run_number>_<run_id>` 与 `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifact `sk-d840n-73-images-flash`、`sk-d840n-73-images-initramfs`、失败时的 `sk-d840n-73-logs-flash` / `sk-d840n-73-logs-initramfs`，以及 Bootweb 候选包 `sk-d840n-bootweb-native241`（只是候选包，不发布成 Release） |
 
 要点说明：
 
@@ -86,7 +87,7 @@
 | `immortalwrt-zte-zx279133-rootfs.cpio.gz` | 同一份 rootfs 的 cpio 形式，供离线查看 | 不可以 |
 | `sha256sums` | 上面这些文件的 SHA256 | 不可以 |
 
-Actions artifacts（`sk-d840n-73-images-flash`、`sk-d840n-73-images-initramfs`、失败时的 `sk-d840n-73-logs`，以及 Bootweb 候选包 `sk-d840n-bootweb-native241`）：
+Actions artifacts（`sk-d840n-73-images-flash`、`sk-d840n-73-images-initramfs`、失败时的 `sk-d840n-73-logs-flash` / `sk-d840n-73-logs-initramfs`，以及 Bootweb 候选包 `sk-d840n-bootweb-native241`）：
 
 | 内容 | 说明 |
 | --- | --- |
@@ -278,7 +279,7 @@ sysupgrade -n /tmp/immortalwrt-sk-d840n-sysupgrade.bin
 
 initramfs 发布里的 `immortalwrt-zte-zx279133-skyworth_sk-d840n-initramfs.itb` 用于经验证的 U-Boot RAM 启动。它不会自动替换已安装固件，但启动路径、内存范围、看门狗及回退方式必须事先核实。
 
-RAM 镜像包含 `zrec`，启动并确认该次 RAM 系统可达后，可打开 `http://192.168.9.1/` 使用恢复页面。RAM 运行本身不写 flash，页面中的刷写操作会写 flash；必须另行核对匹配的维护包与分区。正常 flash 系统不包含 `zrec`。相关入口见 [试运行脚本](templates/trial-kexec.sh) 和 [RAM 诊断脚本](trial-files/etc/rc.d/S15trial)；诊断镜像带有自动重启逻辑，不能作为日常系统使用。
+RAM 镜像包含 `zrec`，启动并确认该次 RAM 系统可达后，可打开 `http://192.168.9.1/` 使用恢复页面。RAM 运行本身不写 flash，页面中的刷写操作会写 flash；必须另行核对匹配的维护包与分区。正常 flash 系统不包含 `zrec`。7.3 线发布的 `initramfs` RAM 镜像**不内置** `S15trial` 自动重启脚本；仓库中的 [试运行脚本](templates/trial-kexec.sh) 与 [RAM 诊断覆盖](trial-files/etc/rc.d/S15trial) 仅用于手动组装的一次性 kexec 诊断镜像（该诊断覆盖带自动重启逻辑，不能作为日常系统使用）。
 
 ### 已安装常驻 Bootweb 的设备
 
@@ -302,19 +303,20 @@ RAM 镜像包含 `zrec`，启动并确认该次 RAM 系统可达后，可打开 
 
 | mode | 输出 |
 | --- | --- |
-| `initramfs`（默认） | RAM 镜像；发 Release `skd840n_73_initramfs_<run_number>_<run_id>`，同时上传 artifact `sk-d840n-73-images-initramfs` |
-| `flash` | 系统升级文件与分区镜像；发 Release `skd840n_73_flash_<run_number>_<run_id>`，同时上传 artifact `sk-d840n-73-images-flash` |
+| `both`（默认） | 同时构建 `initramfs` 与 `flash` 两种模式并各自产出 artifact / Release |
+| `initramfs` | 仅构建 RAM 镜像；发 Release `skd840n_73_initramfs_<run_number>_<run_id>`，同时上传 artifact `sk-d840n-73-images-initramfs` |
+| `flash` | 仅构建系统升级文件与分区镜像；发 Release `skd840n_73_flash_<run_number>_<run_id>`，同时上传 artifact `sk-d840n-73-images-flash` |
 
 - `clean_cache` 默认 `false`；设为 `true` 忽略 `dl/` 下载缓存。
 - `publish_release` 默认 `true`；关闭后不发 Release，仍可从成功 job 下载 Artifacts。RAM 对照测试可关闭发布。
 - `bootweb` 默认 `false`；手动触发时勾选可同时构建 Bootweb 候选包。
-- `ipsec_kat` 默认 `false`；仅用于构建 IPsec 冷启动 RAM 诊断工件（不发布、不刷机）。
+- `ipsec_kat` 默认 `false`；仅用于构建 IPsec 冷启动 RAM 诊断工件（仅 `initramfs`，与常规 `CONFIG_CRYPTO_DEV_ZX279133_IPSEC` 互斥，不发布、不刷机）。
 - Actions artifact 保留 14 天。
 
 注意事项：
 
-- 发布 Release 需要仓库允许工作流写入内容；权限错误请检查 Actions 设置和日志，不要把失败的出包当成固件。
-- 构建成功后，从自己 Fork 的 Releases 或该次 Actions Artifacts 下载；失败时只取日志诊断，不使用不完整产物。工作流对部分路径的 push 也会自动触发构建；README 之类的 `.md` 改动会触发一次完整构建。
+- 发布 Release 需要仓库允许工作流写入内容；工作流默认顶层仅请求 `contents: read`，仅实际发布 Release 的 `build` 作业申请 `contents: write`。权限错误请检查 Actions 设置和日志，不要把失败的出包当成固件。
+- 构建成功后，从自己 Fork 的 Releases 或该次 Actions Artifacts 下载；失败时取对应模式的 `sk-d840n-73-logs-<mode>`（含 `compile.log` 与 `compile-diag.log`）诊断，不使用不完整产物。工作流仅对代码、补丁、配置与测试路径的 push 自动触发构建，纯文档（`docs/**` / `*.md`）修改不会触发全量固件编译。
 - Release 标签前缀统一为 `skd840n_73_…`。
 
 固定源码与依赖、应用覆盖、检查和打包流程以 [Linux 7.3 工作流](.github/workflows/build-sk-d840n-73.yml) 为准。内核版本与补丁清单以 `configs/sk-d840n-73.json` 和 `kernel-patches/7.3-local/MANIFEST.json` 为准。

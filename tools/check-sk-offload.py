@@ -45,10 +45,15 @@ def config_values(source):
     return values
 
 
-def validate_config(source, symbols=None):
+def validate_config(source, symbols=None, ipsec_kat=False):
     values = config_values(source)
+    wanted = list(required_symbols() if symbols is None else symbols)
+    if ipsec_kat:
+        wanted = [name for name in wanted if name != 'CRYPTO_DEV_ZX279133_IPSEC']
+        if 'CRYPTO_DEV_ZX279133_IPSEC_KAT' not in wanted:
+            wanted.append('CRYPTO_DEV_ZX279133_IPSEC_KAT')
     failures = [f'CONFIG_{name}={values.get(name, "<absent>")}'
-                for name in (required_symbols() if symbols is None else symbols)
+                for name in wanted
                 if values.get(name) != 'y']
     if failures:
         raise ValueError('offload prerequisites must be built in:\n  ' + '\n  '.join(failures))
@@ -87,6 +92,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kernel-tree', type=Path)
     parser.add_argument('--kernel-config', help='merged kernel .config, or - for zcat /proc/config.gz on stdin')
+    parser.add_argument('--ipsec-kat', action='store_true',
+                        help='require CONFIG_CRYPTO_DEV_ZX279133_IPSEC_KAT=y instead of mutually exclusive CONFIG_CRYPTO_DEV_ZX279133_IPSEC=y')
     parser.add_argument('--root', type=Path)
     parser.add_argument('--manifest', type=Path)
     args = parser.parse_args()
@@ -99,7 +106,8 @@ def main():
             validate_kernel_tree(args.kernel_tree)
         if args.kernel_config:
             validate_config(sys.stdin.read() if args.kernel_config == '-' else
-                            Path(args.kernel_config).read_text(encoding='utf-8'))
+                            Path(args.kernel_config).read_text(encoding='utf-8'),
+                            ipsec_kat=args.ipsec_kat)
         if args.root:
             validate_image(args.root, args.manifest)
     except (OSError, ValueError) as error:

@@ -1,5 +1,20 @@
 # ZX279133 IPsec port: bring-up notes
 
+> **Status update (7.3.6 release line)**: The 32-slot async Linux Crypto API
+> hardware IPsec driver (`kernel-overlays-73/drivers/crypto/zx279133-ipsec.c` +
+> `kernel-patches/7.3-local/550-sk-zx279133-ipsec-crypto.patch`, enabled via
+> `CONFIG_CRYPTO_DEV_ZX279133_IPSEC=y` in `configs/sk-d840n-offload.config`)
+> has been merged into the 7.3 (`7.3.6`) release line, supporting AES-CBC/CTR/
+> GCM/authenc/HMAC with the verified hardware GCM mode code **`0x14`**. The
+> opt-in RAM-only KAT build (`inputs.ipsec_kat=true`,
+> `CONFIG_CRYPTO_DEV_ZX279133_IPSEC_KAT=y`) remains mutually exclusive with the
+> production driver.
+>
+> **Historical note**: The 6.18 line (`build-sk-d840n.yml`,
+> `diagnose-config.yml`, and the former `docs/112-the-6-18-line-is-retired-20261129.md`)
+> has been removed; `reference/6.18/` was renamed to `reference/vendor-9132-sdt/`.
+> The notes below preserve the original 2026-11-28/29 bring-up log.
+
 Status: `ecb-aes-zx279133` works on the SK-D840N 7.3.4 live kernel through
 the opt-in RAM module. AES-128/192/256, SPI 174 and the controlled reset
 experiment were measured on hardware. The built-in path remains opt-in;
@@ -9,11 +24,11 @@ normal images keep the driver, device and DDR reservation disabled.
 > longer built and no longer published; the 7.3 line is the only line this
 > project maintains and releases. The "6.18 overlay" that the notes below
 > refer to is no longer a build input: that generation is kept as a frozen
-> reference at `reference/6.18/zx279133-np.c`, which nothing compiles and
+> reference at `reference/vendor-9132-sdt/zx279133-np.c`, which nothing compiles and
 > nothing copies into a tree. The console that the notes below plan to port
 > is already on the 7.3 line, carried by
-> `kernel-patches/7.3-local/280-sk-9132-nppt-console.patch`; see
-> [the 6.18 line retirement](112-the-6-18-line-is-retired-20261129.md).
+> `kernel-patches/7.3-local/280-sk-9132-nppt-console.patch` (the retired 6.18
+> workflow `build-sk-d840n.yml` has since been deleted).
 
 ## Source of the wiring
 

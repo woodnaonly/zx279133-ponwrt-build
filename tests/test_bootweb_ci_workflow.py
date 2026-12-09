@@ -58,8 +58,8 @@ class UnwrapFromJSON(ast.NodeTransformer):
         return node
 
 
-def matrix_modes(expression, ipsec_kat):
-    """Resolve the build matrix's mode list for one ipsec_kat setting."""
+def matrix_modes(expression, ipsec_kat, mode=""):
+    """Resolve the build matrix's mode list for one ipsec_kat + mode setting."""
     inner = expression.strip()
     if not (inner.startswith("${{") and inner.endswith("}}")):
         raise ValueError("the build matrix is not an expression")
@@ -69,7 +69,8 @@ def matrix_modes(expression, ipsec_kat):
     ast.fix_missing_locations(tree)
     if any(not isinstance(node, ALLOWED) for node in ast.walk(tree)):
         raise ValueError("unexpected build matrix expression: " + expression)
-    scope = {"inputs": SimpleNamespace(ipsec_kat=ipsec_kat), "true": True, "false": False}
+    scope = {"inputs": SimpleNamespace(ipsec_kat=ipsec_kat, mode=mode),
+             "true": True, "false": False}
     return json.loads(eval(compile(tree, "<build-matrix>", "eval"),
                            {"__builtins__": {}}, scope))
 
@@ -85,11 +86,10 @@ class BootwebWorkflowTests(unittest.TestCase):
 
     def test_the_bootweb_job_runs_on_a_push_and_only_by_hand_when_it_is_asked_for(self):
         inputs = self.doc["on"]["workflow_dispatch"]["inputs"]
-        # The retired line's mode input (all/both/initramfs/flash/bootweb) is
-        # gone.  The 7.3 line builds the two firmware modes, and the bootweb
-        # candidate is an input of its own.
-        self.assertEqual(inputs["mode"]["default"], "initramfs")
-        self.assertEqual(set(inputs["mode"]["options"]), {"initramfs", "flash"})
+        # The 7.3 line builds both firmware modes by default (push or 'both')
+        # and honours single-mode workflow_dispatch choices ('initramfs'/'flash').
+        self.assertEqual(inputs["mode"]["default"], "both")
+        self.assertEqual(set(inputs["mode"]["options"]), {"both", "initramfs", "flash"})
         self.assertEqual(inputs["bootweb"]["default"], "false")
         self.assertEqual(inputs["bootweb"]["type"], "boolean")
         for event, bootweb, runs in (("push", False, True),
@@ -115,10 +115,15 @@ class BootwebWorkflowTests(unittest.TestCase):
         # The 7.3 line is the release line, so both of its modes publish.
         self.assertNotEqual([s for s in steps if "action-gh-release" in s.get("uses", "")], [])
         # The matrix says which modes the build runs.  The IPsec KAT run
-        # takes the flash mode out of it.
+        # takes the flash mode out of it, and workflow_dispatch mode choices
+        # narrow the matrix when initramfs or flash is explicitly selected.
         matrix = self.jobs["build"]["strategy"]["matrix"]["mode"]
         self.assertEqual(matrix_modes(matrix, False), ["initramfs", "flash"])
+        self.assertEqual(matrix_modes(matrix, False, "both"), ["initramfs", "flash"])
+        self.assertEqual(matrix_modes(matrix, False, "initramfs"), ["initramfs"])
+        self.assertEqual(matrix_modes(matrix, False, "flash"), ["flash"])
         self.assertEqual(matrix_modes(matrix, True), ["initramfs"])
+        self.assertEqual(matrix_modes(matrix, True, "both"), ["initramfs"])
 
     def test_the_retired_line_is_removed_and_only_73_carries_bootweb(self):
         # The retired 6.18 workflow is deleted; only the 7.3 line carries bootweb.

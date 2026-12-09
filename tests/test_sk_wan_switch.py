@@ -269,6 +269,25 @@ class SwitchTests(unittest.TestCase):
         state = self.status("192.168.9.99")
         self.assertEqual(state["mgmt_port"], "")
 
+    def test_board_root_paths_and_shell_syntax(self):
+        """sk-wan-switch reads sysfs/module params under board root and passes sh -n."""
+        import subprocess
+        for script in (fx.SWITCH, fx.ADAPT, fx.PORTS):
+            res = subprocess.run([self.board.sh, "-n", fx.posix(script)],
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"{script.name}: {res.stderr}")
+        self.board.wan_ports_attr("lan2\n")
+        self.board.module_param("wan_type", "N")
+        state = self.status()
+        self.assertEqual(state["npu"]["wan_ports"].strip(), "lan2")
+        self.assertEqual(state["npu"]["wan_type"], "N")
+        # Direct mgmt-port subcommand honors the sandbox board root.
+        self.board.neighbour("192.168.9.30", "84:47:09:5b:bd:2c")
+        self.board.showmacs("2 84:47:09:5b:bd:2c\n")
+        mp = self.board.run(fx.SWITCH, ["mgmt-port", "192.168.9.30"])
+        self.assertEqual(mp.returncode, 0, mp.stderr)
+        self.assertEqual(mp.stdout.strip(), "lan2")
+
 
 if __name__ == "__main__":
     sys.exit(0 if fx.run_tests(sys.modules[__name__]) else 1)

@@ -28,8 +28,10 @@ separate hardware verification milestones.
   (`admin/onu/wanport`), internet, IPTV, acceleration, diagnostics, and CPU
   views. Internet/IPTV forms edit existing WAN/bridge sections only.
 - **Argon theme**: pinned to `1917d2f0c02d084bf1311310d0fe55f1803ae121`
-  (v3.2.0) as the sole shipped theme, with a one-time first-boot marker that
-  preserves later user theme/language choices.
+  (v3.2.0) as the sole shipped theme, with a one-time first-boot marker
+  (`95-skd840n-argon`) that auto-creates `luci.main=core` if missing, defaults
+  only empty/`auto` language to `zh_cn`, and preserves later user theme/language
+  choices.
 
 ## Configuration and security boundaries
 
@@ -58,17 +60,19 @@ separate hardware verification milestones.
   fixtures, menu routes, WAN port tri-state UI, read-only RPCs, and credential
   redaction.
 - `tests/test_sk_pon_host.sh`: compiles `tools/zte-pon-tools/src/` (standalone
-  and multicall) with `-std=c11 -Wall -Wextra -Wshadow -Wformat=2 -Werror` and
-  exercises `zte-pond --version`, `zte-ponctl --help`, and atomic `0600`
-  `--migrate`.
+  and multicall including `zte_core_pon.c`) with
+  `-std=c11 -Wall -Wextra -Wshadow -Wformat=2 -Werror`, executes pure-C11 unit
+  tests for UCI/SN derivation, OMCI MIB, and EPON OAM, and exercises
+  `zte-pond --version`, `zte-ponctl --help`, and atomic `0600` `--migrate`.
 - `tests/test_sk_pon_rpc.py`: executes the shipped ucode RPCs with isolated
-  `/proc`, `/sys`, and mock `popen` fixtures.
+  `/proc`, `/sys`, and mock `popen` fixtures (including `pon-hw-owned` and
+  IPv4/IPv6 `wan_status` validation).
 - `tests/test_sk_pon_firstboot.py`: checks one-time Argon defaults and
   conservative legacy NAT rule matching.
 - `tests/test_sk_pon_target.py`: runs the staged AArch64/musl `/usr/sbin/zte-pond`
   and `/usr/sbin/zte-ponctl` binaries under QEMU to validate `--version`,
   `--help`, and atomic `0600` `--migrate` without hardware.
 - `scripts/check-sk-d840n-management.sh`: verifies the staged rootfs and
-  manifest (`zte-pon-tools`, `S96zte-pond`, all LuCI views/assets including
-  `wanport`, `keep.d/zte-pon-tools`, Argon-only theme, and upstream firewall4
-  tests).
+  manifest (`zte-pon-tools`, `S96zte-pond`, `sk-wan-switch`, `sk-wan-adapt`,
+  `94-skd840n-pon`, all LuCI views/assets including `wanport`,
+  `keep.d/zte-pon-tools`, Argon-only theme, and upstream firewall4 tests).

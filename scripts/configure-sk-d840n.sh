@@ -131,8 +131,10 @@ EOF
 # what OpenWrt merges into the kernel build; putting one in the top-level .config is
 # dropped by defconfig in silence. That mistake cost a 7-minute Configure failure here
 # rather than a 70-minute build with a dead port, which is the trade to remember.
-KCFG=$(ls target/linux/zte/zx279133/config-* 2>/dev/null | head -1)
-[ -n "$KCFG" ] || { echo "no target/linux/zte/zx279133/config-* to extend" >&2; exit 1; }
+KVER_SERIES=$(skd840n_target_config_series . "$KERNEL_TREE") || {
+	echo "cannot determine kernel config series from $KERNEL_TREE/Makefile" >&2; exit 1; }
+KCFG="target/linux/zte/zx279133/config-$KVER_SERIES"
+[ -f "$KCFG" ] || { echo "missing target kernel config fragment: $KCFG" >&2; exit 1; }
 
 # The gzip uImage must fit the board's fixed 8 MiB kernel partition. Run 332
 # exceeded it by 48,824 bytes with -O2. Use the kernel's standard -Os choice
@@ -175,6 +177,17 @@ pin_y() {
 	fi
 	grep -qx "$sym=y" "$KCFG" || { echo "could not pin $sym=y in $KCFG" >&2; exit 1; }
 }
+pin_n() {
+	sym=CONFIG_$1
+	for frag in "target/linux/generic/config-$KVER_SERIES" \
+		"target/linux/zte/config-$KVER_SERIES" \
+		"$KCFG"; do
+		[ -f "$frag" ] || continue
+		sed -i -e "/^$sym=/d" -e "/^# $sym is not set\$/d" "$frag"
+		printf '# %s is not set\n' "$sym" >>"$frag"
+	done
+	grep -qx "# $sym is not set" "$KCFG" || { echo "could not disable $sym in $KCFG" >&2; exit 1; }
+}
 pin_y REALTEK_PHY
 
 # Keep the optional mtd-rw module loadable and unloadable in both image modes.
@@ -182,16 +195,18 @@ pin_y REALTEK_PHY
 pin_y MODULES
 pin_y MODULE_UNLOAD
 
-# The on-board LAN switch driver.  On the SK-D840N that is the 9132, whose CPU
-# port sits on the XMAC0 LAN lane - the same place the RTL8372N's CPU port sits
-# on the SR1010 - so it is the same kind of child driver and it is built the
-# same way.  It has to be built in rather than =m: the board device tree names
-# the switch node, and a module would have to be loaded before the node could
-# bind, which nothing in the RAM image does.  It is a separate module because a
-# second module_platform_driver() inside zx279133.ko would be a second
-# module_init in one module, which does not link.
+# Built-in ZX279133 datapath, switch, flow offload and hardware PON drivers.
+# Pin BRIDGE=y (satisfies 570 Kconfig "depends on BRIDGE || BRIDGE=n" without
+# modular demotion) and disable SUSPEND/HIBERNATION (satisfies 550 IPsec
+# Kconfig "depends on !SUSPEND && !HIBERNATION").
+pin_y ZTE_ZX279133_ETH
+pin_y ZTE_ZX279133_LAN_CONDUIT
 pin_y ZTE_ZX279133_SWITCH
+pin_y ZTE_ZX279133_FNOFFLOAD
 pin_y ZTE_ZX279133_PON_HW
+pin_y BRIDGE
+pin_n SUSPEND
+pin_n HIBERNATION
 
 # debugfs and the NPU native hardware debug endpoint (/sys/kernel/debug/zte-npu-*/native).
 # ACL #164, 9132 console, fnoffload, and PON SerDes diagnostics all depend on DEBUG_FS,

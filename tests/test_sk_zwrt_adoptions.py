@@ -25,7 +25,7 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[1]
 LOCAL_DIR = REPO / "kernel-patches/7.3-local"
-OVERLAY_ZTE = REPO / "kernel-overlays-73/drivers/net/ethernet/zte"
+OVERLAY_ROOT = REPO / "kernel-overlays-73"
 
 
 def find_sh() -> str:
@@ -105,10 +105,14 @@ def test_local_manifest_and_patches() -> None:
 
 def test_kernel_overlay_no_deprecated_system_wq() -> None:
     pat = re.compile(r"\b(system_wq|schedule_work|schedule_delayed_work)\b")
-    for src in sorted(OVERLAY_ZTE.glob("*.[ch]")):
+    checked = 0
+    for src in sorted(OVERLAY_ROOT.rglob("*.[ch]")):
+        checked += 1
         text = src.read_text(encoding="utf-8")
         hit = pat.search(text)
-        assert hit is None, f"{src.name} still uses deprecated {hit.group(0)}"
+        rel = src.relative_to(OVERLAY_ROOT).as_posix()
+        assert hit is None, f"{rel} still uses deprecated {hit.group(0)}"
+    assert checked >= 5, f"expected recursive scan of kernel-overlays-73, found only {checked}"
 
 
 def test_shell_scripts_syntax_and_lf() -> None:
@@ -840,7 +844,7 @@ def test_new_zwrt_adoptions_round6() -> None:
         )
         (sys_mtd / "mtd1" / "flags").write_text("0x400\n", encoding="utf-8", newline="\n")
         (sys_mtd / "mtd2" / "flags").write_text("0x0\n", encoding="utf-8", newline="\n")
-        # mtd3 intentionally omits flags file (conservative allow)
+        # mtd3 intentionally omits flags file (must fail closed)
         (sys_mtd / "mtd4" / "flags").write_text("0xzz\n", encoding="utf-8", newline="\n")
 
         patched_pw = pw_fn.replace("/proc/mtd", proc_mtd.as_posix()).replace(
@@ -852,7 +856,7 @@ def test_new_zwrt_adoptions_round6() -> None:
             + patched_pw
             + 'skd840n_part_writeable kernel || exit 11\n'
             + 'skd840n_part_writeable dtb && exit 12\n'
-            + 'skd840n_part_writeable root || exit 13\n'
+            + 'skd840n_part_writeable root && exit 13\n'
             + 'skd840n_part_writeable bad && exit 14\n'
             + 'skd840n_part_writeable missing && exit 15\n'
             + "exit 0\n",

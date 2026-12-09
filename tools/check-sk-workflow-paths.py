@@ -259,6 +259,11 @@ def covers_documents(entries):
     return covered_by(DOCUMENT_DIR + '/', entries)
 
 
+def is_full_firmware_build(text):
+    """Whether the workflow runs a full firmware compile (which doc edits must not trigger)."""
+    return bool(re.search(r"^\s*-\s*name:\s*['\"]?Compile['\"]?\s*$", text, re.M))
+
+
 def check_workflow(path, root, report):
     """The checks for one workflow."""
     text = path.read_text(encoding="utf-8")
@@ -313,10 +318,10 @@ def check_workflow(path, root, report):
                        f"{name}: {entry} exists",
                        "the paths: list names a file that is not in the repository")
 
-    # A gate that reads files the workflow does not name still has to be
-    # reachable: the workflow that runs it has to be started by a change to
-    # those files.
-    if any(item.endswith(READS_EVERY_DOCUMENT) for item in invocations):
+    # A lightweight workflow that runs the text hygiene gate must cover docs/**.
+    # Full firmware build workflows intentionally exclude docs/** so editing
+    # documentation never triggers a multi-hour kernel + rootfs build.
+    if any(item.endswith(READS_EVERY_DOCUMENT) for item in invocations) and not is_full_firmware_build(text):
         entry = covers_documents(entries)
         report.require(entry is not None,
                        f"{name}: the documents are covered by paths",
