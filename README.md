@@ -6,7 +6,7 @@
 
 为创维 Skyworth SK-D840N（ZX279133）构建 ImmortalWrt 固件，并提供 RAM 恢复镜像和独立的 Bootweb 恢复程序。本仓库保存板级适配、驱动覆盖、构建脚本和测试；GitHub Actions 拉取固定版本的上游源码后编译，不是可直接运行 `make` 的完整 OpenWrt 源码树。
 
-仓库里现在只有一条构建线：Linux 7.3.4 线是唯一的维护线，也是唯一的发布线。6.18 线已经退役，不再维护、不再构建、不再发布，它过去发的 Release 仍留在 Releases 页上作为存档。面板口当第二条 WAN 与「WAN 接入口」这些用户态特性现在只随 7.3 线走。
+仓库仅维护 Linux 7.3（`7.3.6`）单条构建与发布线。用户态管理面（`zte-pon-tools`、LuCI ONU 页面、面板口当第二条 WAN 与「WAN 接入口」）随该线统一构建与发布。
 
 [下载固件](https://github.com/woodnaonly/zx279133-ponwrt-build/releases) · [构建记录](https://github.com/woodnaonly/zx279133-ponwrt-build/actions/workflows/build-sk-d840n-73.yml)
 
@@ -30,16 +30,16 @@
 
 适配目标为 ZX279133、双核 Cortex-A53、512 MiB 内存、256 MiB SPI-NAND 的纯有线 SK-D840N（无板载 Wi-Fi/PCIe）。除已实机验收的 `Unim UM19A1HISW`（`0xb0 0x24`）外，内核同时包含主线 `GigaDevice GD5F2GM7UExxG`、`Winbond W25N02KV` 与 `440-sk-mtd-spinand-extra-ids.patch` 扩展的多批次国产二供 SPI-NAND ID（Dosilicon / Foresee / HeYangTek / ESMT / FMSH / XTX）。不要仅凭 SoC 相同，就刷入 SR1010 或其他 ONU。本项目也不能保证同名设备的所有硬件、运营商固件和 U-Boot 版本都兼容。
 
-当前发布线基于 ImmortalWrt 25.12.1，固定基底提交 `31e2ac4`；内核是 vanilla linux-7.3.4，叠加 `kernel-patches/7.3/` 里的 ZX279133 驱动补丁系列。版本与补丁校验和见 [7.3 版本配置](configs/sk-d840n-73.json)，每次发布的具体来源见 `kernel-provenance-73.json`。
+当前发布线基于 ImmortalWrt 25.12.1，固定基底提交 `31e2ac4`；内核是 vanilla `linux-7.3.6`，叠加 `kernel-patches/7.3/` 与 `kernel-patches/7.3-local/` 中的 ZX279133 驱动与板级补丁系列。版本与补丁校验和见 [7.3 版本配置](configs/sk-d840n-73.json) 与 [本地补丁清单](kernel-patches/7.3-local/MANIFEST.json)，每次发布的具体来源见 `kernel-provenance-73.json`。
 
 | 项目 | 当前状态与边界 |
 | --- | --- |
-| 启动、系统安装与管理页面 | 仓库记录了 2026-11-05 在测试设备上安装 #337、正常冷启动、默认 LAN 与 LuCI 访问的验收；2026-11-25 至 26 又把 7.3.4 线的镜像装到同一台设备，kernel、dtb、rootfs 与当次产物逐位核对，并留下 LAN 出向、transport VID 63、TCP 校验和三条板上实测记录（[docs/103](docs/103-the-lan-egress-verified-on-the-board-20261125.md)、[docs/105](docs/105-the-transport-vid-63-and-the-dead-egress-20261125.md)、[docs/106](docs/106-the-tcp-checksum-is-half-there-20261126.md)）；不代表之后每个构建都已实机验证 |
-| 面板口当第二条 WAN | 「WAN 接入口」页面与三条程序现在只随 7.3 线的镜像发布，2026-11-26 在测试设备上与 #94 产物逐位核对一致。自适应选口与主备切换尚未在设备上跑通，自适应守护默认也不自启，见[面板口当第二条 WAN](#wan2) |
+| 启动、系统安装与管理页面 | 仓库记录了 2026-11-05 在测试设备上安装 #337、正常冷启动、默认 LAN 与 LuCI 访问的验收，以及 2026-11-25 至 26 在 7.3 线上对 kernel、dtb、rootfs 逐位核对与 LAN 出向、transport VID 63、TCP 校验和三条板上实测记录（[docs/103](docs/103-the-lan-egress-verified-on-the-board-20261125.md)、[docs/105](docs/105-the-transport-vid-63-and-the-dead-egress-20261125.md)、[docs/106](docs/106-the-tcp-checksum-is-half-there-20261126.md)）；不代表之后每个构建都已实机验证 |
+| 面板口当第二条 WAN | 「WAN 接入口」页面与对应程序随固件发布，2026-11-26 在测试设备上与 #94 产物逐位核对一致。自适应选口与主备切换尚未在设备上跑通，自适应守护默认也不自启，见[面板口当第二条 WAN](#wan2) |
 | 分区布局 | 当前镜像使用 `native241`：241 MiB root，无独立 scratch/recovery 分区；root 为 `mtd5`，kernel 分区为 8 MiB |
 | 以太网 | 代码适配四个面板 LAN 口；LAN1 是物理 2.5G 口。四个面板口都可以被选作第二条 WAN，但协商速率、2.5G 吞吐、冷启动和长期稳定性不能由端口标称或 CI 成功推断 |
-| LuCI 管理 | 包含 Argon、ONU 管理页面和 firewall4；「WAN 接入口」是 ONU 菜单里的独立页面，功能入口存在不等于线路业务已开通 |
-| PON / OMCI | 已有驱动、管理接口及 OMCI 引擎接入，但自动光路激活、RX 分流和 OMCI 完整性密钥生命周期仍有缺项；不能当作已完成运营商认证的光猫固件 |
+| LuCI 管理 | 包含 Argon、ONU 管理页面（只读状态 RPC 经 `luci.skd840n-pon`，读写权限按最小化 ACL 隔离）和 firewall4；「WAN 接入口」是 ONU 菜单里的独立页面，功能入口存在不等于线路业务已开通 |
+| PON / OMCI / OAM | 内核统一为 `zx279133-pon-hw`（`/dev/zte-pon` ABI v2，默认延迟开启激光保眼安全），用户态采用单轨纯 C11 包 `zte-pon-tools`（`/usr/sbin/zte-pond`、`/usr/sbin/zte-ponctl`、`/etc/init.d/zte-pond`），提供 ITU-T G.988 OMCI、IEEE 802.3ah / CTC EPON OAM 与 BOSA DDM 管理；实网运营商认证与光纤上线尚未完成全链路实机验收，不能当作已完成运营商认证的光猫固件 |
 | 硬件加速 | 内核与工具的可用性由构建检查覆盖，真实流量的硬件卸载验收仍未完成；ONU 加速页只读，原生防火墙配置中的卸载选项需自行审慎测试 |
 | Bootweb | 特定测试设备已有常驻版实机安装及实体 Reset 重入记录；公开 CI 包仍是离线候选预发布，不是通用可刷 U-Boot |
 
@@ -49,17 +49,16 @@
 
 ## 构建线
 
-| 线 | 工作流 | 内核 | 发布 | 产物 |
-| --- | --- | --- | --- | --- |
-| 7.3 线（唯一的维护线与发布线） | `ZX279133 SK-D840N Build (Linux 7.3 line)`，`build-sk-d840n-73.yml` | vanilla linux-7.3.6 + `kernel-patches/7.3/` | 发 Release，标签 `skd840n_73_flash_<run_number>_<run_id>` 与 `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifact `sk-d840n-73-images-flash`、`sk-d840n-73-images-initramfs`、失败时的 `sk-d840n-73-logs`，以及 Bootweb 候选包 `sk-d840n-bootweb-native241`（只是候选包，不发布成 Release） |
+| 工作流 | 内核 | 发布 | 产物 |
+| --- | --- | --- | --- |
+| `ZX279133 SK-D840N Build (Linux 7.3 line)`，`build-sk-d840n-73.yml` | vanilla `linux-7.3.6` + `kernel-patches/7.3/` + `kernel-patches/7.3-local/` | 发 Release，标签 `skd840n_73_flash_<run_number>_<run_id>` 与 `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifact `sk-d840n-73-images-flash`、`sk-d840n-73-images-initramfs`、失败时的 `sk-d840n-73-logs`，以及 Bootweb 候选包 `sk-d840n-bootweb-native241`（只是候选包，不发布成 Release） |
 
-几条容易踩的地方：
+要点说明：
 
-- 现在只剩一条线，run 号只有一套，标签前缀也只有 `skd840n_73_…`。旧的 `skd840n_…` 标签是 6.18 线留下的历史发布，它们在 Releases 页上作为存档保留。
-- 用户态现在只随 7.3 线走：`overlays/`（含面板口当第二条 WAN 那套）是共享底座，7.3 线另加 `overlays-73/` 与 `kernel-overlays-73/`。6.18 线专属的驱动覆盖目录 `kernel-overlays/` 已随该线退役删除。
-- 7.3 线的镜像门禁是 `tools/check-sk-image-drivers.py`：它把板子要用的驱动逐条在刚构建出来的镜像里探一遍，缺一条就停。
-- 7.3 线已在测试设备上实装并与产物逐位核对，过程与结论见 [docs/103](docs/103-the-lan-egress-verified-on-the-board-20261125.md)、[docs/105](docs/105-the-transport-vid-63-and-the-dead-egress-20261125.md)、[docs/106](docs/106-the-tcp-checksum-is-half-there-20261126.md)、[docs/107](docs/107-the-adaptive-wan-and-the-second-wan-20261126.md)。
-- 6.18 线不再构建，也不再出 Actions artifact。要 6.18 的固件只能从 Releases 页上那批存档取，并记住那批产物早于 7.3 线；这条线以后的构建不再提供新的 6.18 固件。
+- 仓库仅维护 Linux 7.3 单线，Release 标签统一使用 `skd840n_73_…` 前缀。
+- 目录结构分为 OpenWrt 公共覆盖 `overlays/`（含 `overlays/package/utils/zte-pon-tools`、`luci-app-sk-d840n-pon` 与面板口第二条 WAN）、7.3 目标覆盖 `overlays-73/` 与 7.3 内核板级层 `kernel-overlays-73/`；`zte-pon-tools` 单源编译自 `tools/zte-pon-tools/src/`。
+- 镜像门禁 `tools/check-sk-image-drivers.py` 会在刚构建出的镜像中逐条探测板级驱动（含 NPU、9132 交换机、PON HW、BOSA 与 IPsec 加密引擎），缺一条即中止。
+- 板上实测与逐位核对记录见 [docs/103](docs/103-the-lan-egress-verified-on-the-board-20261125.md)、[docs/105](docs/105-the-transport-vid-63-and-the-dead-egress-20261125.md)、[docs/106](docs/106-the-tcp-checksum-is-half-there-20261126.md)、[docs/107](docs/107-the-adaptive-wan-and-the-second-wan-20261126.md)。
 
 <a id="download"></a>
 
@@ -87,24 +86,22 @@
 | `immortalwrt-zte-zx279133-rootfs.cpio.gz` | 同一份 rootfs 的 cpio 形式，供离线查看 | 不可以 |
 | `sha256sums` | 上面这些文件的 SHA256 | 不可以 |
 
-Actions artifacts（现在只有 7.3 线出产物：`sk-d840n-73-images-flash`、`sk-d840n-73-images-initramfs`、失败时的 `sk-d840n-73-logs`，以及 Bootweb 候选包 `sk-d840n-bootweb-native241`）：
+Actions artifacts（`sk-d840n-73-images-flash`、`sk-d840n-73-images-initramfs`、失败时的 `sk-d840n-73-logs`，以及 Bootweb 候选包 `sk-d840n-bootweb-native241`）：
 
 | 内容 | 说明 |
 | --- | --- |
-| 与 Release 同一批固件文件，另带 `packages/`、`*.manifest`、`profiles.json`、`version.buildinfo` | 7.3 线的 artifact 内容见 [docs/101](docs/101-the-7-3-4-baseline-and-the-migration-surface-20261122.md) 的迁移面说明 |
-| `flash-set.tgz`、`sk-d840n-initramfs.itb`、`trial-set.tgz` | 6.18 线时代的维护包与试运行包；该线已停建，这些产物不再产生 |
-| `sk-d840n-bootweb-native241-candidate.tar`、`sk-d840n-bootweb-native241-tools.tgz`、`sha256sums-bootweb` | Bootweb 离线候选包与工具；由 7.3 线的 `bootweb` 作业产出，只是候选包，不发布成 Release |
+| 与 Release 同一批固件文件，另带 `packages/`、`*.manifest`、`profiles.json`、`version.buildinfo` | 完整构建产物与包清单 |
+| `sk-d840n-bootweb-native241-candidate.tar`、`sk-d840n-bootweb-native241-tools.tgz`、`sha256sums-bootweb` | Bootweb 离线候选包与工具；由 `bootweb` 作业产出，只是候选包，不发布成 Release |
 
 几条规则：
 
 - Release Assets 可直接下载上述文件。Actions 页面的 Artifacts 下载后有 ZIP 外壳，需要先解开 ZIP。
 - `.bin` 内部是 sysupgrade tar 格式，这是固件协议的一部分，无需再次解包。
-- **7.3 线的 Actions artifact 只保留 14 天**，过期就没了；要留就及时下载，并自己核对包里的 `sha256sums`。
-- 6.18 线已经退役，它最后一批 Release 仍在 Releases 页上，作为存档保留；那些不是现在的发布线。
+- **Actions artifact 只保留 14 天**，过期即清理；需要留存请及时下载并核对包内 `sha256sums`。
 
 ### 在 Windows 上校验 SHA256
 
-7.3 线的 Release 带一份 `sha256sums`。把固件文件和它放在同一文件夹，在该文件夹打开 PowerShell：
+Release 附带一份 `sha256sums`。把固件文件和它放在同一文件夹，在该文件夹打开 PowerShell：
 
 ```powershell
 Get-Content .\sha256sums | ForEach-Object {
@@ -115,18 +112,6 @@ Get-Content .\sha256sums | ForEach-Object {
     if ($want -notmatch '^[0-9a-f]{64}$' -or $got -ne $want) { throw "SHA256 mismatch: $name" }
     "ok  $name"
 }
-```
-
-6.18 线时代，`sk-d840n-sysupgrade` artifact 里另带一份 `.sha256`，可以单独校验那个文件。那条线已停建，这个 artifact 不再产生；下面的方法只对还留着旧文件的人有用：
-
-```powershell
-$firmware = 'immortalwrt-sk-d840n-sysupgrade.bin'
-$expectedHash = ((Get-Content -LiteralPath "$firmware.sha256" -Encoding UTF8 -Raw).Trim() -split '\s+')[0]
-$actualHash = (Get-FileHash -LiteralPath $firmware -Algorithm SHA256).Hash
-if ($expectedHash -notmatch '^[0-9a-fA-F]{64}$' -or $actualHash -ne $expectedHash) {
-    throw 'SHA256 mismatch'
-}
-$actualHash
 ```
 
 文件缺失或校验不一致时不要继续。SHA256 用于核对文件完整性，不能证明硬件适配或下载来源可信。
@@ -228,7 +213,7 @@ root 容量 `252706816` 字节为 241 MiB，`251658240` 字节为 240 MiB；容�
 
 ### 使用 LuCI
 
-1. 在"系统 → 备份/升级"上传已校验的 `immortalwrt-sk-d840n-sysupgrade.bin`，不要上传 ZIP、`flash-set.tgz` 或 Bootweb 候选包。
+1. 在"系统 → 备份/升级"上传已校验的 `immortalwrt-sk-d840n-sysupgrade.bin`，不要上传 ZIP、分区散文件或 Bootweb 候选包。
 2. 阅读检查结果；出现型号、容量、布局或格式错误就停止。
 3. 同系列兼容升级且需要沿用网络/密码时，可选择保留配置。需要干净配置时取消保留；新系统将恢复默认地址和未设密码状态。
 4. 确认后等待写入和重启，期间不要拔电、按 Reset 或重复提交。恢复连接后检查版本、LAN/WAN、密码及所需业务。
@@ -291,7 +276,7 @@ sysupgrade -n /tmp/immortalwrt-sk-d840n-sysupgrade.bin
 
 > **U-Boot 安全提醒**：通过 U-Boot TFTP 在 RAM 试跑 `initramfs.itb` 时，**切勿修改持久化环境变量（如 `mtdparts`/`bootcmd`）或执行 `saveenv`**；试跑失败只需直接断电重启即可回到原有闪存系统（详见 [docs/UBOOT-COMPAT.md](docs/UBOOT-COMPAT.md)）。
 
-initramfs 发布里的 `immortalwrt-zte-zx279133-skyworth_sk-d840n-initramfs.itb` 用于经验证的 U-Boot RAM 启动（6.18 线时代它叫 `sk-d840n-initramfs.itb`）；同代的 `trial-set.tgz` 用于有相应 kexec 能力的存活系统，已随那条线停建不再产生。它们不会自动替换已安装固件，但启动路径、内存范围、看门狗及回退方式必须事先核实。kexec 可执行程序及依赖不包含在 release 中，不能仅解开 trial 包就假定可运行。
+initramfs 发布里的 `immortalwrt-zte-zx279133-skyworth_sk-d840n-initramfs.itb` 用于经验证的 U-Boot RAM 启动。它不会自动替换已安装固件，但启动路径、内存范围、看门狗及回退方式必须事先核实。
 
 RAM 镜像包含 `zrec`，启动并确认该次 RAM 系统可达后，可打开 `http://192.168.9.1/` 使用恢复页面。RAM 运行本身不写 flash，页面中的刷写操作会写 flash；必须另行核对匹配的维护包与分区。正常 flash 系统不包含 `zrec`。相关入口见 [试运行脚本](templates/trial-kexec.sh) 和 [RAM 诊断脚本](trial-files/etc/rc.d/S15trial)；诊断镜像带有自动重启逻辑，不能作为日常系统使用。
 
@@ -322,20 +307,17 @@ RAM 镜像包含 `zrec`，启动并确认该次 RAM 系统可达后，可打开 
 
 - `clean_cache` 默认 `false`；设为 `true` 忽略 `dl/` 下载缓存。
 - `publish_release` 默认 `true`；关闭后不发 Release，仍可从成功 job 下载 Artifacts。RAM 对照测试可关闭发布。
-- 7.3 线的 artifact 只保留 14 天。
-
-6.18 线：已彻底移除，仓库仅保留 7.x 构建线。
-
-- 退役的 6.18 工作流（`build-sk-d840n.yml`、`diagnose-config.yml`）以及 6.18 专属内核锁、补丁与驱动覆盖目录均已从仓库删除；仅保留 `reference/6.18/zx279133-np.c` 作为冻结参照件供 7.3 线的开关表集门禁对照，不参与编译。
-- 历史退役记录见 [docs/112](docs/112-the-6-18-line-is-retired-20261129.md)。
+- `bootweb` 默认 `false`；手动触发时勾选可同时构建 Bootweb 候选包。
+- `ipsec_kat` 默认 `false`；仅用于构建 IPsec 冷启动 RAM 诊断工件（不发布、不刷机）。
+- Actions artifact 保留 14 天。
 
 注意事项：
 
 - 发布 Release 需要仓库允许工作流写入内容；权限错误请检查 Actions 设置和日志，不要把失败的出包当成固件。
-- 构建成功后，从自己 Fork 的 Releases 或该次 Actions Artifacts 下载；失败时只取日志诊断，不使用不完整产物。工作流对部分路径的 push 也会自动触发构建；README 之类的 `.md` 改动会触发 7.3 线的一次完整构建。
-- 仓库仅保留 7.3 单线，标签前缀统一为 `skd840n_73_…`；Releases 页上更早的 `skd840n_…` 标签为历史归档发布。
+- 构建成功后，从自己 Fork 的 Releases 或该次 Actions Artifacts 下载；失败时只取日志诊断，不使用不完整产物。工作流对部分路径的 push 也会自动触发构建；README 之类的 `.md` 改动会触发一次完整构建。
+- Release 标签前缀统一为 `skd840n_73_…`。
 
-固定源码与依赖、应用覆盖、检查和打包流程以 [7.3 线工作流](.github/workflows/build-sk-d840n-73.yml) 为准。7.3 线内核版本与补丁清单以 `configs/sk-d840n-73.json` 和 `kernel-patches/7.3-local/MANIFEST.json` 为准。
+固定源码与依赖、应用覆盖、检查和打包流程以 [Linux 7.3 工作流](.github/workflows/build-sk-d840n-73.yml) 为准。内核版本与补丁清单以 `configs/sk-d840n-73.json` 和 `kernel-patches/7.3-local/MANIFEST.json` 为准。
 
 <a id="faq"></a>
 
@@ -362,22 +344,19 @@ RAM 镜像包含 `zrec`，启动并确认该次 RAM 系统可达后，可打开 
 
 | 入口 | 内容 |
 | --- | --- |
-| [ONU 管理说明](docs/100-sk-d840n-onu-management-port.md) | 管理页面、身份迁移、OMCI 和验收边界 |
-| [上游 OMCI 与漂移锁](docs/110-the-upstream-omci-vendor-and-its-drift-lock-20261127.md) | 取自上游的 OMCI 引擎、锁文件与门禁，以及 CTC 私有 OAM 会话为什么进得来却开不了 |
-| [7.3.4 基线与迁移面](docs/101-the-7-3-4-baseline-and-the-migration-surface-20261122.md) | 7.3 线的起点、与已退役的 6.18 线的差异、迁移要动的地方 |
+| [ONU 管理说明](docs/100-sk-d840n-onu-management-port.md) | 管理页面、`zte-pon-tools` 单轨守护进程、身份迁移、OMCI/OAM 和验收边界 |
 | [LAN 出向已验证](docs/103-the-lan-egress-verified-on-the-board-20261125.md) | 板上测到的 LAN 出向结论 |
 | [transport VID 63](docs/105-the-transport-vid-63-and-the-dead-egress-20261125.md) | 2.5G 口的 transport VID 修正 |
 | [TCP 校验和](docs/106-the-tcp-checksum-is-half-there-20261126.md) | 出向 TCP 校验和为什么要在软件里算 |
 | [面板口当第二条 WAN](docs/107-the-adaptive-wan-and-the-second-wan-20261126.md) | 自适应选口、第二条 WAN、端口类型与页面 |
 | [LuCI 模块必须是 class](docs/108-the-luci-module-has-to-be-a-class-20261126.md) | 页面模块的加载约定 |
-| [6.18 线已退役](docs/112-the-6-18-line-is-retired-20261129.md) | 退役决定、处置、迁移映射表、被删文件清单与回滚办法 |
 | [Bootweb](bootweb/README.md) | 恢复程序、依赖、离线测试和设备流程 |
 | [U-Boot 兼容性](docs/UBOOT-COMPAT.md) | FIT 校验、会话绑定及布局限制 |
 | [测试说明](tests/README.md) | 早期本地排演套件及夹具要求；有历史路径和过时统计，不是当前 CI 总清单 |
-| [7.3 线工作流](.github/workflows/build-sk-d840n-73.yml) | 当前发布线的构建步骤、门禁与发布规则 |
+| [Linux 7.3 工作流](.github/workflows/build-sk-d840n-73.yml) | 当前发布线的构建步骤、门禁与发布规则 |
 | [历史交接](docs/HANDOFF.md) | 早期交接快照；其中状态、端口结论与旧命令需结合后续记录核对 |
 
-`overlays/` 保存 OpenWrt 包和板级配置（含面板口当第二条 WAN 那套），`kernel-patches/` 保存内核适配（`kernel-patches/7.3/` 是 7.3 线的补丁系列），`overlays-73/` 与 `kernel-overlays-73/` 是 7.3 线专有的那部分，`scripts/` 用于配置构建树，`tools/` 包含检查和实验工具。工具目录中有会改变设备状态甚至擦写 NAND 的脚本，不要批量执行来"自检"。
+`overlays/` 保存 OpenWrt 包和板级配置（含 `zte-pon-tools`、`luci-app-sk-d840n-pon` 与面板口第二条 WAN），`overlays-73/` 与 `kernel-overlays-73/` 保存 Linux 7.3 目标与板级驱动层，`kernel-patches/7.3/` 与 `kernel-patches/7.3-local/` 保存内核适配补丁，`scripts/` 用于配置与验收构建树，`tools/` 包含 `zte-pon-tools` 权威源码、门禁检查与实验工具。工具目录中有会改变设备状态甚至擦写 NAND 的脚本，不要批量执行来"自检"。
 
 主要上游与参考：
 

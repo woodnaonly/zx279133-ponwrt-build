@@ -85,7 +85,7 @@ PUBLISH_STEPS = [
 PUBLISH_TRIGGERS = [
     "kernel-patches/**",
     "kernel-overlays-73/**",
-    # The frozen 6.18 generation's np.c: the switch table set gate reads it
+    # The frozen vendor 9132 SDT baseline: the switch table set gate reads it
     # as the vendor's own, so a change to it changes what that gate accepts.
     "reference/**",
     # The publish conditions of this line, and the retired line's silence.

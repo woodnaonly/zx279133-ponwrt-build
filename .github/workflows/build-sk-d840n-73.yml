@@ -75,8 +75,9 @@ on:
       - tools/check-sk-9132-api.py
       # The gate that says the switch engine is given the vendor's table set
       # and that no table base is written down as a constant.  It reads the
-      # tree's np.c and the 6.18 generation's, and the controls say whether
-      # it still notices when a table goes missing or a base comes back.
+      # tree's np.c and the frozen vendor SDT baseline in reference/, and the
+      # controls say whether it still notices when a table goes missing or a
+      # base comes back.
       - tools/check-sk-9132-sdt-set.py
       - tests/test_sk_9132_sdt_set.py
       # The PPU microcode gate: it asks the tree's own driver which blob it
@@ -210,10 +211,10 @@ on:
       - tools/mkctlram.py
       - tests/test_ctl_payload.py
       - kernel-overlays-73/**
-      # The 6.18 generation's np.c, kept as the frozen reference the switch
-      # table set gate compares the tree against.  It is not compiled and it
-      # is not copied into any tree, but a change to it changes what that
-      # gate accepts, so it has to start a build.
+      # The frozen vendor 9132 SDT baseline (reference/vendor-9132-sdt/zx279133-np.c)
+      # that the switch table set gate compares the 7.3 tree against.  It is not
+      # compiled and never copied into any tree, but a change to it changes what
+      # that gate accepts, so it has to start a build.
       - reference/**
       - tools/prepush.py
       - overlays-73/**

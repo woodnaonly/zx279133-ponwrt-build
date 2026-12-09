@@ -6,7 +6,7 @@ Developer: [MiniMax-AI](https://github.com/MiniMax-AI)
 
 ImmortalWrt firmware for the Skyworth SK-D840N (ZX279133), with RAM recovery images and a separate Bootweb recovery project. This repository contains board support, driver overlays, build scripts and tests. GitHub Actions fetches pinned upstream sources to compile the images; this is not a complete OpenWrt source tree where you can run `make` directly.
 
-The repository now has one build line: the Linux 7.3.4 line is the only maintained line and the only release line. The 6.18 line is retired: no longer maintained, no longer built, no longer published. The releases it published are still on the Releases page as an archive. The second WAN on a panel jack and the "WAN port" page now ship with the 7.3 line only.
+This repository maintains a single build and release line based on Linux 7.3 (`7.3.6`). Userspace management (`zte-pon-tools`, LuCI ONU views, the second WAN on a panel jack, and the "WAN port" page) builds and ships with this line.
 
 [Download firmware](https://github.com/woodnaonly/zx279133-ponwrt-build/releases) · [Build runs](https://github.com/woodnaonly/zx279133-ponwrt-build/actions/workflows/build-sk-d840n-73.yml)
 
@@ -30,16 +30,16 @@ The repository now has one build line: the Linux 7.3.4 line is the only maintain
 
 The target is the wired-only SK-D840N (no onboard Wi-Fi/PCIe) with a ZX279133 SoC, two Cortex-A53 cores, 512 MiB RAM and 256 MiB SPI-NAND. In addition to the board-verified `Unim UM19A1HISW` (`0xb0 0x24`), the kernel covers mainline `GigaDevice GD5F2GM7UExxG`, `Winbond W25N02KV`, and 16 extra multi-batch SPI-NAND IDs in `440-sk-mtd-spinand-extra-ids.patch` (Dosilicon / Foresee / HeYangTek / ESMT / FMSH / XTX). Sharing the same SoC does not make an SR1010 or another ONU compatible. Compatibility is not guaranteed across all hardware revisions, ISP firmware or U-Boot versions sold under the same model name.
 
-The release line is based on ImmortalWrt 25.12.1, pinned to base commit `31e2ac4`. Its kernel is vanilla linux-7.3.4 with the ZX279133 driver patch series from `kernel-patches/7.3/`. See the [7.3 version configuration](configs/sk-d840n-73.json) for versions and patch checksums, and each release's `kernel-provenance-73.json` for its exact sources.
+The release line is based on ImmortalWrt 25.12.1, pinned to base commit `31e2ac4`. Its kernel is vanilla `linux-7.3.6` with the ZX279133 driver and board patch series in `kernel-patches/7.3/` and `kernel-patches/7.3-local/`. See the [7.3 version configuration](configs/sk-d840n-73.json) and [local patch manifest](kernel-patches/7.3-local/MANIFEST.json) for versions and patch checksums, and each release's `kernel-provenance-73.json` for its exact sources.
 
 | Component | Current status and limits |
 | --- | --- |
-| Boot, system installation and management UI | Records document installation of build #337, normal cold boot, default LAN and LuCI access on the test device on 2026-11-05. On 2026-11-25 and 26 the 7.3.4 image was installed on the same device, its kernel, dtb and rootfs were compared byte for byte with the artifacts of that build, and three board measurements were recorded: LAN egress, transport VID 63 and the TCP checksum ([docs/103](docs/103-the-lan-egress-verified-on-the-board-20261125.md), [docs/105](docs/105-the-transport-vid-63-and-the-dead-egress-20261125.md), [docs/106](docs/106-the-tcp-checksum-is-half-there-20261126.md)). This does not validate every later build on hardware |
-| A panel jack as the second WAN | The "WAN port" page and its three programs now ship with the 7.3 line only, and on 2026-11-26 they matched the #94 artifacts byte for byte on the test device. The adaptive port search and the failover between the two WANs have not been exercised on the device, and the adaptive daemon is not enabled by default; see [A panel jack as the second WAN](#wan2) |
+| Boot, system installation and management UI | Records document installation of build #337, normal cold boot, default LAN and LuCI access on the test device on 2026-11-05, plus byte-for-byte 7.3 image verification and three board measurements (LAN egress, transport VID 63, and TCP checksum) on 2026-11-25..26 ([docs/103](docs/103-the-lan-egress-verified-on-the-board-20261125.md), [docs/105](docs/105-the-transport-vid-63-and-the-dead-egress-20261125.md), [docs/106](docs/106-the-tcp-checksum-is-half-there-20261126.md)). This does not validate every later build on hardware |
+| A panel jack as the second WAN | The "WAN port" page and its helper programs ship with the firmware, and on 2026-11-26 they matched the #94 artifacts byte for byte on the test device. The adaptive port search and the failover between the two WANs have not been exercised on the device, and the adaptive daemon is not enabled by default; see [A panel jack as the second WAN](#wan2) |
 | Partition layout | Current images use `native241`: a 241 MiB root, no separate scratch/recovery partition; root is `mtd5` and the kernel partition is 8 MiB |
 | Ethernet | Code supports the four panel LAN ports; LAN1 is the physical 2.5G port. All four panel ports can be chosen as the second WAN, but rated speed or CI success does not establish negotiated speed, 2.5G throughput, cold-boot behavior or long-term stability |
-| LuCI management | Includes Argon, ONU management pages and firewall4; the "WAN port" page is a separate page in the ONU menu, and having a UI does not establish working line service |
-| PON / OMCI | Driver and management interfaces and an OMCI engine are integrated, but automatic optical activation, RX demultiplexing and the OMCI integrity-key lifecycle remain incomplete; this is not firmware with completed ISP registration support |
+| LuCI management | Includes Argon, ONU management pages (read-only status RPCs via `luci.skd840n-pon` with least-privilege read/write ACL isolation) and firewall4; the "WAN port" page is a separate page in the ONU menu, and having a UI does not establish working line service |
+| PON / OMCI / OAM | The kernel uses the unified `zx279133-pon-hw` driver (`/dev/zte-pon` ABI v2, eye-safe deferred laser TX by default) paired with the single-track pure-C11 userspace package `zte-pon-tools` (`/usr/sbin/zte-pond`, `/usr/sbin/zte-ponctl`, `/etc/init.d/zte-pond`) covering ITU-T G.988 OMCI, IEEE 802.3ah / CTC EPON OAM, and BOSA DDM. End-to-end live-OLT ISP registration has not completed hardware acceptance; do not treat this as certified ISP ONU firmware |
 | Hardware acceleration | Build checks cover kernel/tool availability; hardware offload of real traffic has not completed acceptance testing. The ONU acceleration page is read-only; offload options on the native firewall page require careful operator testing |
 | Bootweb | A specific test device has resident installation and physical Reset re-entry records; public CI packages remain offline candidate prereleases, not universally flashable U-Boot images |
 
@@ -47,19 +47,18 @@ See the [#337 acceptance report](bootweb/reports/2026-11-05-native241-337-accept
 
 <a id="lines"></a>
 
-## Build lines
+## Build line
 
-| Line | Workflow | Kernel | Publication | Outputs |
-| --- | --- | --- | --- | --- |
-| 7.3 line (the only maintained and release line) | `ZX279133 SK-D840N Build (Linux 7.3 line)`, `build-sk-d840n-73.yml` | vanilla linux-7.3.6 + `kernel-patches/7.3/` | Publishes Releases tagged `skd840n_73_flash_<run_number>_<run_id>` and `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifacts `sk-d840n-73-images-flash`, `sk-d840n-73-images-initramfs`, `sk-d840n-73-logs` on failure, and the Bootweb candidate `sk-d840n-bootweb-native241` (a candidate only, never published as a Release) |
+| Workflow | Kernel | Publication | Outputs |
+| --- | --- | --- | --- |
+| `ZX279133 SK-D840N Build (Linux 7.3 line)`, `build-sk-d840n-73.yml` | vanilla `linux-7.3.6` + `kernel-patches/7.3/` + `kernel-patches/7.3-local/` | Publishes Releases tagged `skd840n_73_flash_<run_number>_<run_id>` and `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifacts `sk-d840n-73-images-flash`, `sk-d840n-73-images-initramfs`, `sk-d840n-73-logs` on failure, and the Bootweb candidate `sk-d840n-bootweb-native241` (a candidate only, never published as a Release) |
 
-Things that are easy to get wrong:
+Key points:
 
-- There is only one line left, so there is only one set of run numbers and one tag prefix: `skd840n_73_…`. The old `skd840n_…` tags are the 6.18 line's historical releases, kept on the Releases page as an archive.
-- The userspace now ships with the 7.3 line only: `overlays/` (including the second-WAN feature) is the shared base, and the 7.3 line adds `overlays-73/` and `kernel-overlays-73/`. The 6.18 line's own driver overlay directory `kernel-overlays/` was deleted together with that line.
-- The image gate of the 7.3 line is `tools/check-sk-image-drivers.py`: it probes every driver the board needs inside the image it just built and stops if one is missing.
-- The 7.3 line has been installed on the test device and compared byte for byte with its artifacts; see [docs/103](docs/103-the-lan-egress-verified-on-the-board-20261125.md), [docs/105](docs/105-the-transport-vid-63-and-the-dead-egress-20261125.md), [docs/106](docs/106-the-tcp-checksum-is-half-there-20261126.md) and [docs/107](docs/107-the-adaptive-wan-and-the-second-wan-20261126.md).
-- The 6.18 line no longer builds and no longer produces Actions artifacts. To get 6.18 firmware take it from the archived releases on the Releases page, and remember that those artifacts predate the 7.3 line; no new 6.18 firmware comes out of this repository.
+- This repository maintains a single Linux 7.3 line with release tag prefix `skd840n_73_…`.
+- Layout: `overlays/` holds OpenWrt packages and board config (`overlays/package/utils/zte-pon-tools`, `luci-app-sk-d840n-pon`, and the second-WAN feature); `overlays-73/` and `kernel-overlays-73/` carry the 7.3 target and board driver layer; `zte-pon-tools` compiles single-source from `tools/zte-pon-tools/src/`.
+- `tools/check-sk-image-drivers.py` probes every required board driver inside the built kernel image (NPU, 9132 switch, PON HW, BOSA, and IPsec crypto engine) and fails the build if any probe is missing.
+- Board-verified measurements are recorded in [docs/103](docs/103-the-lan-egress-verified-on-the-board-20261125.md), [docs/105](docs/105-the-transport-vid-63-and-the-dead-egress-20261125.md), [docs/106](docs/106-the-tcp-checksum-is-half-there-20261126.md) and [docs/107](docs/107-the-adaptive-wan-and-the-second-wan-20261126.md).
 
 <a id="download"></a>
 
@@ -87,24 +86,22 @@ Firmware now comes from two places: the Releases page carries what the 7.3 line 
 | `immortalwrt-zte-zx279133-rootfs.cpio.gz` | The same rootfs in cpio form, for offline inspection | No |
 | `sha256sums` | SHA256 for the files above | No |
 
-Actions artifacts (only the 7.3 line produces them now: `sk-d840n-73-images-flash`, `sk-d840n-73-images-initramfs`, `sk-d840n-73-logs` on failure, and the Bootweb candidate `sk-d840n-bootweb-native241`):
+Actions artifacts (`sk-d840n-73-images-flash`, `sk-d840n-73-images-initramfs`, `sk-d840n-73-logs` on failure, and the Bootweb candidate `sk-d840n-bootweb-native241`):
 
 | Contents | Notes |
 | --- | --- |
-| The same firmware files as in the Release, plus `packages/`, `*.manifest`, `profiles.json`, `version.buildinfo` | What the 7.3 line's artifact carries is described in the migration surface of [docs/101](docs/101-the-7-3-4-baseline-and-the-migration-surface-20261122.md) |
-| `flash-set.tgz`, `sk-d840n-initramfs.itb`, `trial-set.tgz` | Maintenance and trial bundles from the 6.18 line era; that line no longer builds, so these are no longer produced |
-| `sk-d840n-bootweb-native241-candidate.tar`, `sk-d840n-bootweb-native241-tools.tgz`, `sha256sums-bootweb` | The offline Bootweb candidate and its tools; produced by the 7.3 line's `bootweb` job, a candidate only and never published as a Release |
+| The same firmware files as in the Release, plus `packages/`, `*.manifest`, `profiles.json`, `version.buildinfo` | Full build outputs and package manifests |
+| `sk-d840n-bootweb-native241-candidate.tar`, `sk-d840n-bootweb-native241-tools.tgz`, `sha256sums-bootweb` | The offline Bootweb candidate and its tools; produced by the `bootweb` job, a candidate only and never published as a Release |
 
 The rules:
 
 - Release Assets are direct file downloads. Actions Artifacts arrive inside a ZIP wrapper that must be extracted first.
 - The `.bin` internally uses the sysupgrade tar format as part of the firmware protocol; do not unpack it again.
-- **The 7.3 line's Actions artifacts are kept for 14 days** and then they are gone. Download them in time and check the `sha256sums` inside the archive yourself.
-- The 6.18 line is retired, but the last set of releases it published is still on the Releases page and kept as an archive; those are not the current release line.
+- **Actions artifacts are kept for 14 days** and then expire. Download them in time and verify the `sha256sums` inside the archive.
 
 ### Verify SHA256 on Windows
 
-The 7.3 line release ships one `sha256sums` file. Save the firmware files and it into one folder, then open PowerShell in that folder:
+Each release ships one `sha256sums` file. Save the firmware files and `sha256sums` into one folder, then open PowerShell in that folder:
 
 ```powershell
 Get-Content .\sha256sums | ForEach-Object {
@@ -115,18 +112,6 @@ Get-Content .\sha256sums | ForEach-Object {
     if ($want -notmatch '^[0-9a-f]{64}$' -or $got -ne $want) { throw "SHA256 mismatch: $name" }
     "ok  $name"
 }
-```
-
-In the 6.18 line era the `sk-d840n-sysupgrade` artifact carried a `.sha256` file, which checks that single file. That line no longer builds and the artifact is no longer produced, so the method below is only useful if you still have the old file:
-
-```powershell
-$firmware = 'immortalwrt-sk-d840n-sysupgrade.bin'
-$expectedHash = ((Get-Content -LiteralPath "$firmware.sha256" -Encoding UTF8 -Raw).Trim() -split '\s+')[0]
-$actualHash = (Get-FileHash -LiteralPath $firmware -Algorithm SHA256).Hash
-if ($expectedHash -notmatch '^[0-9a-fA-F]{64}$' -or $actualHash -ne $expectedHash) {
-    throw 'SHA256 mismatch'
-}
-$actualHash
 ```
 
 Do not continue if a file is missing or verification fails. SHA256 checks file integrity; it does not establish hardware compatibility or the trustworthiness of the download source.
@@ -228,7 +213,7 @@ A root capacity of `252706816` bytes is 241 MiB; `251658240` bytes is 240 MiB. C
 
 ### Using LuCI
 
-1. Upload the verified `immortalwrt-sk-d840n-sysupgrade.bin` under **System → Backup / Flash Firmware**. Do not upload a ZIP, `flash-set.tgz` or a Bootweb candidate.
+1. Upload the verified `immortalwrt-sk-d840n-sysupgrade.bin` under **System → Backup / Flash Firmware**. Do not upload a ZIP, raw partition files, or a Bootweb candidate.
 2. Read the validation results. Stop on model, capacity, layout or format errors.
 3. Keep settings when upgrading within a compatible series if you want to retain network settings and passwords. Uncheck that option for a clean configuration; the system will return to its default address with no password set.
 4. Confirm, then wait for writing and reboot to finish. Do not remove power, press Reset or submit again. After reconnecting, check the version, LAN/WAN, password and required services.
@@ -291,7 +276,7 @@ The [early installation record](docs/05-openwrt-flash-procedure.md) and [flashin
 
 > **U-Boot safety note**: When testing `initramfs.itb` in RAM over U-Boot TFTP, **never alter persistent environment variables (such as `mtdparts`/`bootcmd`) or run `saveenv`**; if a trial fails, a simple power cycle returns cleanly to the installed flash system (see [docs/UBOOT-COMPAT.md](docs/UBOOT-COMPAT.md)).
 
-The initramfs release's `immortalwrt-zte-zx279133-skyworth_sk-d840n-initramfs.itb` is for a verified U-Boot RAM boot path (in the 6.18 line era it was called `sk-d840n-initramfs.itb`); the `trial-set.tgz` of the same era is for a running system with the required kexec support and is no longer produced since that line stopped building. Neither automatically replaces installed firmware, but the boot path, memory ranges, watchdog handling and rollback method must be verified beforehand. The kexec executable and its dependencies are not included in the release; extracting the trial package alone is insufficient.
+The initramfs release's `immortalwrt-zte-zx279133-skyworth_sk-d840n-initramfs.itb` is for a verified U-Boot RAM boot path. It does not automatically replace installed firmware, but the boot path, memory ranges, watchdog handling and rollback method must be verified beforehand.
 
 The RAM image includes `zrec`. Once booted and confirmed reachable as that RAM system, open `http://192.168.9.1/` for its recovery page. Running in RAM does not itself write flash; flashing actions on the page do. Independently verify the matching maintenance bundle and partitions. Normal flash images exclude `zrec`. See the [trial script](templates/trial-kexec.sh) and [RAM diagnostic script](trial-files/etc/rc.d/S15trial); diagnostic images include automatic reboot logic and are not intended for daily use.
 
@@ -322,20 +307,17 @@ System firmware builds on GitHub Actions Ubuntu runners; Bootweb uses an indepen
 
 - `clean_cache` defaults to `false`. Set it to `true` to ignore the `dl/` download cache.
 - `publish_release` defaults to `true`. Disable it to skip Release publication; successful jobs still provide Artifacts. It can be disabled for comparative RAM testing.
-- The 7.3 line's artifacts are kept for 14 days.
-
-6.18 line: removed; only the 7.x build line remains.
-
-- The retired 6.18 workflows (`build-sk-d840n.yml`, `diagnose-config.yml`) and 6.18-only kernel lock, patches, and driver overlay directory have been removed from the repository. Only `reference/6.18/zx279133-np.c` remains as a frozen reference file for the 7.3 switch table set gate; it is not compiled.
-- See [docs/112](docs/112-the-6-18-line-is-retired-20261129.md) for the historical retirement record.
+- `bootweb` defaults to `false`. Enable it on a manual run to also build the Bootweb candidate artifact.
+- `ipsec_kat` defaults to `false`. Builds a RAM-only cold-boot IPsec diagnostic artifact (never publishes or flashes).
+- Actions artifacts are kept for 14 days.
 
 Notes:
 
 - Release publication requires repository permission for the workflow to write contents. Check Actions settings and logs if publication fails; a failed packaging step does not provide usable firmware.
-- Download from your fork's Releases or that run's Actions Artifacts after success. For failures, use logs for diagnosis, not incomplete images. Pushes affecting certain paths also trigger builds; a change to a `.md` file such as this README triggers a full 7.3 line build.
-- Only the 7.3 line remains, with tag prefix `skd840n_73_…`; older `skd840n_…` tags on the Releases page are historical archives.
+- Download from your fork's Releases or that run's Actions Artifacts after success. For failures, use logs for diagnosis, not incomplete images. Pushes affecting certain paths also trigger builds; a change to a `.md` file such as this README triggers a full build.
+- Release tags use the `skd840n_73_…` prefix.
 
-The [7.3 line workflow](.github/workflows/build-sk-d840n-73.yml) defines pinned sources and dependencies, overlays, checks and packaging. Consult `configs/sk-d840n-73.json` and `kernel-patches/7.3-local/MANIFEST.json` for the pinned 7.3 kernel version and patch manifest.
+The [Linux 7.3 workflow](.github/workflows/build-sk-d840n-73.yml) defines pinned sources and dependencies, overlays, checks and packaging. Consult `configs/sk-d840n-73.json` and `kernel-patches/7.3-local/MANIFEST.json` for the pinned kernel version and patch manifest.
 
 <a id="faq"></a>
 
@@ -362,21 +344,19 @@ The included `kmod-mtd-rw` is not auto-loaded. It unlocks read-only partitions i
 
 | Reference | Contents |
 | --- | --- |
-| [ONU management](docs/100-sk-d840n-onu-management-port.md) | UI, identity migration, OMCI and acceptance boundaries |
-| [The 7.3.4 baseline and the migration surface](docs/101-the-7-3-4-baseline-and-the-migration-surface-20261122.md) | Where the 7.3 line starts, how it differs from the retired 6.18 line, and what a migration touches |
+| [ONU management](docs/100-sk-d840n-onu-management-port.md) | UI, single-track `zte-pon-tools` daemon, identity migration, OMCI/OAM and acceptance boundaries |
 | [The LAN egress verified on the board](docs/103-the-lan-egress-verified-on-the-board-20261125.md) | The LAN egress conclusion measured on the board |
 | [Transport VID 63](docs/105-the-transport-vid-63-and-the-dead-egress-20261125.md) | The transport VID fix for the 2.5G port |
 | [The TCP checksum](docs/106-the-tcp-checksum-is-half-there-20261126.md) | Why the outbound TCP checksum has to be computed in software |
 | [The adaptive WAN and the second WAN](docs/107-the-adaptive-wan-and-the-second-wan-20261126.md) | The adaptive port search, the second WAN, the port types and the page |
 | [The LuCI module has to be a class](docs/108-the-luci-module-has-to-be-a-class-20261126.md) | The loading contract of a page module |
-| [The 6.18 line is retired](docs/112-the-6-18-line-is-retired-20261129.md) | The retirement decision, the disposal, the migration mapping, the list of deleted files and the rollback |
 | [Bootweb](bootweb/README.md) | Recovery program, dependencies, offline tests and device procedures |
 | [U-Boot compatibility](docs/UBOOT-COMPAT.md) | FIT validation, session binding and layout restrictions |
 | [Test notes](tests/README.md) | Historical local rehearsal suites and fixture requirements; contains old paths and outdated counts, not a complete current CI inventory |
-| [The 7.3 line workflow](.github/workflows/build-sk-d840n-73.yml) | The steps, gates and publication rules of the current release line |
+| [Linux 7.3 workflow](.github/workflows/build-sk-d840n-73.yml) | The steps, gates and publication rules of the release line |
 | [Historical handoff](docs/HANDOFF.md) | An early snapshot; check its status, port conclusions and old commands against later records |
 
-`overlays/` contains OpenWrt packages and board configuration (including the second-WAN feature), `kernel-patches/` contains the kernel support (`kernel-patches/7.3/` is the 7.3 line's patch series), `overlays-73/` and `kernel-overlays-73/` are what the 7.3 line adds on top, `scripts/` configures the build tree, while `tools/` contains validation and experimental utilities. Some tools change device state or erase/write NAND; do not run them in bulk as a "self-test."
+`overlays/` contains OpenWrt packages and board configuration (`zte-pon-tools`, `luci-app-sk-d840n-pon`, and the second-WAN feature), `overlays-73/` and `kernel-overlays-73/` hold the Linux 7.3 target and board driver layer, `kernel-patches/7.3/` and `kernel-patches/7.3-local/` contain the kernel patch series, `scripts/` configures and validates the build tree, while `tools/` contains the authoritative `zte-pon-tools` sources, CI gates, and experimental utilities. Some tools change device state or erase/write NAND; do not run them in bulk as a "self-test."
 
 Main upstreams and references:
 

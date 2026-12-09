@@ -165,9 +165,7 @@ tests/fixtures/*.bin -text -diff
 # thing so an offline check means what it says.
 kernel-overlays-73/** text eol=lf
 
-# reference/ holds the frozen snapshots the gates compare against - the 6.18
-# generation's np.c, which the switch table set gate reads as the vendor's
-# own.  It is source, not a copy of something the build reads, so the same
-# reasoning as the board layer applies: a CR in it is a CR in the file the
-# gate parsed.
+# reference/ holds frozen hardware comparison baselines (vendor 9132 SDT
+# reference np.c) that the offline gates compare against.  It is never copied
+# into any build tree, and keeping LF line endings ensures identical parsing.
 reference/** text eol=lf

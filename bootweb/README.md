@@ -29,11 +29,11 @@
 
 ### GitHub Actions 出包
 
-主工作流 `ZX279133 SK-D840N Build` 的 `all` 模式并行构建 initramfs、flash 和 native241 Bootweb，手动选择 `bootweb` 可只跑恢复程序。原有 `both` 仍仅构建两种系统固件。
+工作流 `ZX279133 SK-D840N Build (Linux 7.3 line)`（`.github/workflows/build-sk-d840n-73.yml`）的独立 `bootweb` 作业在 push 时自动运行，手动触发时勾选 `bootweb` 输入即可构建 native241 Bootweb 候选包。
 
 Bootweb job 使用 Windows runner、Python 3.13、Zig 0.14.1、Capstone 5.0.7 和 Node.js 22。依赖由 `tools/dependencies.lock.json` 固定，公开 `svn308776` 基底及 lwIP 源码均核对哈希，不依赖本机备份或私人验收报告。
 
-成功后单独发布 Bootweb 预发布 Release，提供 `sk-d840n-bootweb-native241-candidate.tar`、`sk-d840n-bootweb-native241-tools.tgz` 和 `sha256sums-bootweb`；失败只上传诊断报告。候选包仅适配公开原始 stage2，已装其他常驻版本的设备不能直接套用。离线构建入口 `--ci-offline-profile` 不提供安装授权，也不冒充 RAM 探针或实体 Reset 证据。下载文件和安装边界见 [`docs/CI-RELEASE.md`](docs/CI-RELEASE.md)。
+成功后通过 Actions artifact `sk-d840n-bootweb-native241` 上传 `sk-d840n-bootweb-native241-candidate.tar`、`sk-d840n-bootweb-native241-tools.tgz` 和 `sha256sums-bootweb`（不发布成 Release）；失败只上传诊断报告。候选包仅适配公开原始 stage2，已装其他常驻版本的设备不能直接套用。离线构建入口 `--ci-offline-profile` 不提供安装授权，也不冒充 RAM 探针或实体 Reset 证据。下载文件和安装边界见 [`docs/CI-RELEASE.md`](docs/CI-RELEASE.md)。
 
 干净 checkout 可依次运行 `python -X utf8 bootweb/tools/ci.py prepare`、`python -X utf8 bootweb/tools/ci.py build`；前者下载并校验公开依赖，后者离线构建。需预先安装上述 Python、Node.js 和 Capstone。输出放在 `bootweb/.build/ci-native241/dist/`；重复构建应使用新的 `--work-dir`。
 

@@ -8,8 +8,8 @@ not a gate, so this test puts each of the defects back and says the gate
 still notices - and says it notices the right one, because a gate that
 goes red for the wrong reason is as useless as one that stays green.
 
-The tree it works on is built here: the 6.18 generation's np.c, which is
-the driver that boots on this board, is copied into a directory shaped
+The tree it works on is built here: the frozen vendor 9132 SDT baseline
+`reference/vendor-9132-sdt/zx279133-np.c` is copied into a directory shaped
 like a kernel tree and then broken in one place at a time.  No kernel and
 no board are needed, so this runs in the gates job, where a broken gate is
 reported in minutes instead of after an hour of compiling.
@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "tools/check-sk-9132-sdt-set.py"
-REFERENCE = "reference/6.18/zx279133-np.c"
+REFERENCE = "reference/vendor-9132-sdt/zx279133-np.c"
 ZTE = "drivers/net/ethernet/zte"
 NP = "zx279133-np.c"
 

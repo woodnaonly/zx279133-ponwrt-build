@@ -26,11 +26,11 @@ This gate says three things about the tree's np.c:
     looked up by the table's id, out of the allocation the driver told
     the hardware about.
 
-The reference it compares against is this repository's 6.18 generation's
-np.c: the driver that boots on this board, with the vendor's list and the
-same allocator.  Comparing the two generations against each other is the
-point - a gate that carried its own copy of the table set would prove
-nothing but that the copy did not change.
+The reference it compares against is the frozen vendor 9132 SDT baseline in
+reference/vendor-9132-sdt/zx279133-np.c, carrying the board's vendor table list
+and allocator.  Keeping that baseline separate from the gate is the point - a
+gate that carried its own inline copy of the table set would prove nothing but
+that the copy did not change.
 """
 import argparse
 import re
@@ -39,7 +39,7 @@ from pathlib import Path
 
 ZTE = "drivers/net/ethernet/zte"
 NP = "zx279133-np.c"
-REFERENCE = "reference/6.18/zx279133-np.c"
+REFERENCE = "reference/vendor-9132-sdt/zx279133-np.c"
 
 # The tables this driver writes, and what each one is for.  The ids are the
 # names the code uses; the bases are what the vendor's allocation gives

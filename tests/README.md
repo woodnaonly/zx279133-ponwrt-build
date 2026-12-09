@@ -64,9 +64,10 @@ exec 位缺陷。**所以「0 / 40」当时是对的，现在不是了。**
 
 1. **在没有产物的地方它只会红。** 接进 CI 等于加一道必然失败的检查，
    而必然失败的检查教人忽略红色。
-2. **`build-sk-d840n.yml` 有 `paths` 过滤器**——`overlays/**`、`kernel-overlays/**`、
-   `configs/sk-d840n*`、`scripts/configure-sk-d840n.sh`、`templates/**`，
-   以及 workflow 文件自身。`tests/**` 不在其中。想让它跑就得改 workflow，那是另一件事。
+2. **活跃 CI 门禁位于 `.github/workflows/build-sk-d840n-73.yml` 的 `check-gates` 作业**——
+   本目录里新加入的 `test_sk_*.py` / `test_sk_*.js` / `test_sk_pon_host.sh` 已直接接入 CI
+   并由 `pytest tests/` 覆盖；上方统计的早期 42 个本地 shell 排演套件依赖本地 `staging/`
+   产物，因此仍仅作历史本地排演保留，未接入 CI。
 3. 已经定过：**收敛，不再加新门禁**。
 
 ## 它跑起来需要什么
