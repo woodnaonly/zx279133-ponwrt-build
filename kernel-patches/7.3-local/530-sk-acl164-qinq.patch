@@ -746,7 +746,7 @@ index e9f966b..36b0068 100644
  		frame += VLAN_HLEN;
  	frame *= packets;
  
-@@ -1573,8 +1818,79 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -1573,8 +1818,83 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  		flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PPPOE) ||
  		flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_CONTROL);
  	refuse_pppoe = unsupported_encap ||
@@ -768,8 +768,12 @@ index e9f966b..36b0068 100644
 +		} else if (data->vlan_in_cnt == 1 && data->vlan_out_cnt == 0) {
 +			spec.vlan_action = ZX279133_ACL164_VLAN_POP1;
 +		} else if (data->vlan_in_cnt == 1 && data->vlan_out_cnt == 1) {
-+			spec.vlan_action = ZX279133_ACL164_VLAN_MOD_OUTER;
-+			set_outer_mod = true;
++			if (data->vlan_out[0].orig) {
++				spec.vlan_action = ZX279133_ACL164_VLAN_NONE;
++			} else {
++				spec.vlan_action = ZX279133_ACL164_VLAN_MOD_OUTER;
++				set_outer_mod = true;
++			}
 +		} else if (data->vlan_in_cnt == 1 && data->vlan_out_cnt == 2) {
 +			if (data->vlan_out[1].orig) {
 +				spec.vlan_action = ZX279133_ACL164_VLAN_PUSH1;
@@ -826,7 +830,7 @@ index e9f966b..36b0068 100644
  	if (!refuse_pppoe) {
  		if (data->police_set) {
  			if (pppoe_sid) {
-@@ -1584,8 +1900,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -1584,8 +1904,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  						   "ONU ACL164 backend does not offload policers yet");
  				return -EOPNOTSUPP;
  			}
@@ -840,7 +844,7 @@ index e9f966b..36b0068 100644
  			refuse_pppoe = true;
  		} else {
  			ret = zx279133_acl164_out_port(egress, gemport,
-@@ -1615,8 +1934,10 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -1615,8 +1938,10 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  		zx279133_fast_key_build_v6(entry->key, data, ip_proto);
  	else
  		zx279133_fast_key_build(entry->key, &data->tuple, ip_proto);
@@ -853,7 +857,7 @@ index e9f966b..36b0068 100644
  
  	entry->acl164 = true;
  	entry->snat = !ipv6 && xlate->src_addr != data->tuple.src_addr;
-@@ -1652,10 +1973,14 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -1652,10 +1977,14 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  			  egress == ZX279133_FLOW_PORT_WAN;
  	entry->lan_routed = ingress == ZX279133_FLOW_PORT_LAN &&
  			    egress == ZX279133_FLOW_PORT_LAN;
@@ -871,7 +875,7 @@ index e9f966b..36b0068 100644
  
  	mutex_lock(&offload->lock);
  	zx279133_refused_tombstones_gc_locked(offload);
-@@ -1798,8 +2123,10 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -1798,8 +2127,10 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  	spec.use_stat = true;
  	spec.sport = data->tuple.src_port;
  	spec.dport = data->tuple.dst_port;
@@ -884,7 +888,7 @@ index e9f966b..36b0068 100644
  	if (ipv6) {
  		spec.sip6 = data->src_v6;
  		spec.dip6 = data->dst_v6;
-@@ -1836,26 +2163,14 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -1836,26 +2167,14 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  	spec.rewrite_dmac = true;
  	ether_addr_copy(spec.new_dmac, data->eth.h_dest);
  

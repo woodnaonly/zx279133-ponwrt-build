@@ -943,8 +943,10 @@ static int sk_run_all(struct reset_control *rst, void __iomem *btll,
 	pr_info("sk-ipsec-gcm-kat: isolated 2 MiB DMA arena at %pad\n", &dma);
 
 	ret = zx_init(&pdev->dev, btll, sec, qc, c.dma_base);
-	if (ret)
+	if (ret) {
+		(void)sk_gcm_reset_pulse(rst);
 		goto out_dma;
+	}
 
 	test_cbc_ctr(&c);
 	test_ccm_control(&c);

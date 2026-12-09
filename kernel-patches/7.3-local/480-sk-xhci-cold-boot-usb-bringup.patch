@@ -67,7 +67,7 @@ index 1fbe3d1..9de5318 100644
  #include <linux/pci.h>
  #include <linux/of.h>
  #include <linux/of_device.h>
-@@ -174,6 +180,146 @@ static void xhci_plat_disable_extra_clk(struct xhci_hcd *xhci)
+@@ -174,6 +180,159 @@ static void xhci_plat_disable_extra_clk(struct xhci_hcd *xhci)
  	clk_disable_unprepare(priv->extra_clk);
  }
  
@@ -96,7 +96,8 @@ index 1fbe3d1..9de5318 100644
 +static DEFINE_MUTEX(zx279133_usb_init_lock);
 +
 +static int xhci_zx279133_pre_hcd_init(struct platform_device *pdev,
-+				      struct usb_hcd *hcd)
++				      struct usb_hcd *hcd,
++				      bool *reset_asserted)
 +{
 +	struct device *dev = &pdev->dev;
 +	struct device_node *np = dev->of_node;
@@ -120,10 +121,18 @@ index 1fbe3d1..9de5318 100644
 +	}
 +
 +	usb_phy = syscon_regmap_lookup_by_phandle(np, "zte,usb3-phy");
-+	if (IS_ERR(usb_phy))
++	if (IS_ERR(usb_phy)) {
++		ret = PTR_ERR(usb_phy);
++		if (ret == -EPROBE_DEFER)
++			return ret;
 +		usb_phy = syscon_regmap_lookup_by_phandle(np, "zte,usb-phy");
-+	if (IS_ERR(usb_phy))
-+		usb_phy = NULL;
++		if (IS_ERR(usb_phy)) {
++			ret = PTR_ERR(usb_phy);
++			if (ret == -EPROBE_DEFER)
++				return ret;
++			usb_phy = NULL;
++		}
++	}
 +
 +	mutex_lock(&zx279133_usb_init_lock);
 +
@@ -155,10 +164,14 @@ index 1fbe3d1..9de5318 100644
 +		ret = reset_control_assert(xhci->reset);
 +		if (ret)
 +			goto out_unlock;
++		if (reset_asserted)
++			*reset_asserted = true;
 +		usleep_range(1600, 2000);
 +		ret = reset_control_deassert(xhci->reset);
 +		if (ret)
 +			goto out_unlock;
++		if (reset_asserted)
++			*reset_asserted = false;
 +		usleep_range(100, 200);
 +	}
 +
@@ -214,13 +227,24 @@ index 1fbe3d1..9de5318 100644
  int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const struct xhci_plat_priv *priv_match)
  {
  	const struct hc_driver	*driver;
-@@ -279,6 +425,10 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
+@@ -279,6 +438,21 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
  	if (ret)
  		goto disable_reg_clk;
  
-+	ret = xhci_zx279133_pre_hcd_init(pdev, hcd);
-+	if (ret)
-+		goto disable_clk;
++	{
++		bool reset_asserted = false;
++
++		ret = xhci_zx279133_pre_hcd_init(pdev, hcd, &reset_asserted);
++		if (ret) {
++			if (reset_asserted) {
++				clk_disable_unprepare(xhci->clk);
++				clk_disable_unprepare(xhci->reg_clk);
++				xhci_plat_disable_extra_clk(xhci);
++				goto put_hcd;
++			}
++			goto disable_clk;
++		}
++	}
 +
  	device_set_wakeup_capable(&pdev->dev, true);
  

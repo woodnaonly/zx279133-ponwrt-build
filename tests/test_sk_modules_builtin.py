@@ -37,13 +37,26 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "tools" / "check-sk-modules-builtin.py"
 
-OBJECTS = ("npu", "zx279133-lan-conduit", "zx279133-switch", "fnoffload")
+OBJECTS = (
+    "npu",
+    "zx279133-lan-conduit",
+    "zx279133-switch",
+    "fnoffload",
+    "zx279133-pon-hw",
+    "zx279133-ipsec",
+)
 
 # The shape the kernel's build writes: every object by its path.  This is
 # the one the CI build actually has, and the one the first version of the
 # check could not read.
-KERNEL_SHAPE = tuple(
-    "kernel/drivers/net/ethernet/zte/%s.ko" % o for o in OBJECTS)
+KERNEL_SHAPE = (
+    "kernel/drivers/net/ethernet/zte/npu.ko",
+    "kernel/drivers/net/ethernet/zte/zx279133-lan-conduit.ko",
+    "kernel/drivers/net/ethernet/zte/zx279133-switch.ko",
+    "kernel/drivers/net/ethernet/zte/fnoffload.ko",
+    "kernel/drivers/net/ethernet/zte/zx279133-pon-hw.ko",
+    "kernel/drivers/crypto/zx279133-ipsec.ko",
+)
 
 # The shape OpenWrt installs into the image: bare names.  This is the one
 # the product's rootfs carries.
@@ -108,15 +121,28 @@ def main(argv=None):
             failures.append("a list without one object exited %d, expected 1"
                             % rc3)
         checks += 1
-        if "fnoffload" not in out3:
+        if "zx279133-ipsec" not in out3:
             failures.append("the gate did not name the missing object:\n%s"
                             % out3)
         checks += 1
-        if "npu" in out3.split("fnoffload")[0]:
+        if "npu" in out3.split("zx279133-ipsec")[0]:
             failures.append("the gate named an object that is there:\n%s"
                             % out3)
         if args.verbose:
             print("one missing: rc=%d %s" % (rc3, out3.strip()))
+
+        # ---- KAT diagnostic image replaces zx279133-ipsec with zx279133-ipsec-kat
+        kat_list = tmp / "kat-modules.builtin"
+        kat_entries = list(KERNEL_SHAPE[:-1]) + [
+            "kernel/drivers/crypto/zx279133-ipsec-kat.ko",
+        ]
+        kat_list.write_text("\n".join(kat_entries) + "\n",
+                            encoding="utf-8", newline="\n")
+        rc_kat, out_kat = run(kat_list)
+        checks += 1
+        if rc_kat != 0:
+            failures.append("KAT diagnostic list failed (rc=%d):\n%s"
+                            % (rc_kat, out_kat))
 
         # ---- and an empty list ----------------------------------------
         empty_list = tmp / "empty-modules.builtin"

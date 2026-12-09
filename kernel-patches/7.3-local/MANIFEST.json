@@ -239,8 +239,8 @@
     {
       "file": "480-sk-xhci-cold-boot-usb-bringup.patch",
       "what": "Add ZX279133-only cold-boot USB3 (usb3@15010000) wrapper and PHY bringup: export ZX279133_TOP_RESET_USB (7), declare usb_top@15000000 and usb3_phy@1500c000 syscons with resets/zte,usb-top/zte,usb3-phy on usb3@15010000, and check USB-TOP warm state before usb_add_hcd() in xhci-plat.c (zero writes when warm, OEM cold-boot reset/PHY/wrapper/trim/AXI bringup when gated; ported from fxfall/ZWRT #104 1c5bb77f).",
-      "sha256": "59ec59f366383e4ac508c08ed7e75ea4a5b8a3566489b99b0a349892dbb00690",
-      "bytes": 8121
+      "sha256": "b80b416706f04ac3e0c31afa26289f90cf50443c585a4f918fbf6c4b131cae7e",
+      "bytes": 8661
     },
     {
       "file": "490-sk-acl164-snat-fix-and-nat66.patch",
@@ -268,38 +268,38 @@
     },
     {
       "file": "530-sk-acl164-qinq.patch",
-      "sha256": "95968af83b1eec0e07f5a5a1bac66d76e74ae1dc89a6b102028fe1fcbc648d4c",
-      "bytes": 37654,
+      "sha256": "675c01a0952c6164783c82146feddb2920dc0dad5c7c9389c9a78dfd613631e4",
+      "bytes": 37760,
       "what": "Enable double-tag VLAN (QinQ) hardware offload on ONU ACL #164: expand SE multi-hash slot 0 from 4 to 6 sub-tables (0x8804/0x8805, 0x8604/0x8605) matching vlan_tag_cnt=3, outer VID, and inner VID (config[4]=0x004f0fffU/0x002f0fffU) with k_pppoe_flag isolation; wire FLOW_DISSECTOR_KEY_CVLAN (nf_flow_table_offload and tc flower, 802.1Q/802.1ad), 2-tag stack editing covering all 11 ERAM #111 microcode VLAN actions (0..10), microcode PPPoE encap guards for PUSH2/PUSH1_MOD_INNER/POP1_MOD_INNER and dual-PPPoE tombstones, 2-VID key/reply_key encoding, and exact ingress VLAN tag count STAT #49 byte deduction."
     },
     {
       "file": "540-sk-acl164-policer.patch",
-      "sha256": "b2f06c947c42a38ff24bd561aa61e32c67b5797fe2dbf51ae51e585786ecd842",
-      "bytes": 18152,
+      "sha256": "b4e63ae26e4ffd6c7e784d2c5773675f396c7d363f833d7aa7d33e5bf2b0d131",
+      "bytes": 18080,
       "what": "Enable ONU ACL #164 hardware byte-rate policing (FLOW_ACTION_POLICE via 64 managed PLCR SDT 252 SRAM flow IDs 64..127, r[0] BIT(24) + r[4][19:14], calibrated PLCR clock 344000/1000/24/16000) and per-flow QoS egress queue override (FLOW_ACTION_PRIORITY 0..7 via dedicated qos_que_en/qos_que -> r[0] BIT(21) + r[3][5:1] keeping r[5][31:23] TM/PON out_qid clean and C-12b ONU ssch_*_set guards intact), fixing latent words[0..2] readback in zx279133_plcr_binding_io(id < 128) and meter_binding_restore() with full meter lease cleanup on error/remove/retire paths."
     },
     {
       "file": "550-sk-zx279133-ipsec-crypto.patch",
-      "sha256": "95fccf2030397b440ce5c0e34bdd6e7246f92ee5dd29be01654111a74d843733",
-      "bytes": 1876,
+      "sha256": "4a5854924d8434d82c4d2c16ec3039b568fd4edd918b2b35009aa0d1a9e9bfc0",
+      "bytes": 1914,
       "what": "Wire CONFIG_CRYPTO_DEV_ZX279133_IPSEC (32-slot async hardware Crypto API driver for ecb/cbc/ctr/rfc3686(ctr)/gcm/rfc4106(gcm)(aes), authenc(hmac(sha256|sha1),cbc(aes)), and hmac(sha256) with !CRYPTO_DEV_ZX279133_IPSEC_KAT guard) into drivers/crypto/{Kconfig,Makefile} and enable ipsec: crypto@12000000 in zx279133.dtsi while keeping 270 KAT and ipsec_reserved untouched."
     },
     {
       "file": "560-sk-pon-pinctrl-dts-bosa-serdes.patch",
-      "sha256": "d74ea7084a4fcea7ee9cff01bbeee9f38c0905ac23b635260c118c6f2a792471",
-      "bytes": 29641,
+      "sha256": "c65fdd41f460edf050723fd6e9865a6ebd5493d921534a97a13ecaec182bb6ed",
+      "bytes": 30447,
       "what": "Add pon_ben pinmux on p2-2 (0x10e20008 BIT(4)=0), extend TOPCRM clk-zx279133.c and reset bindings with the 5 missing 0x48 PON gate clocks (IDs 32..36), 4 writable PON muxes (IDs 37..40), 2 parent clocks (IDs 41..42), and top_reset PON MAC reset (ID 9), declare pon_ben_pins and enabled pon_hw: pon-hw@17000000 (reg-names pon/serdes-pll/serdes, 18 clocks, 3 resets, pinctrl-0, GIC_SPI 6, zte,defer-tx-until-configured; board-specific txp-gpios lives in board DTS) in zx279133.dtsi, update phy-zx279133-pon-serdes.c to use exclusive_released resets + acquire/release alongside the four ZX279133 PON SerDes fixes and -EBUSY hw_owned guard while preserving C-05a/C-05b, and add eye-safe zx279133_bosa_set_tx_enable() keeping SOFT_TX_DIS=1 by default."
     },
     {
       "file": "570-sk-pon-hw-mac.patch",
-      "sha256": "87da87a1ee047d4ddfdeb9dac09c71fc58b6df5c754a3059b40d178bf2f481d4",
-      "bytes": 2115,
+      "sha256": "0b64df065ef15cee8688beb9a703d11fc848f28ae2b8cfe19264ebc064a56f41",
+      "bytes": 2147,
       "what": "Wire CONFIG_ZTE_ZX279133_PON_HW (default ZTE_ZX279133_ETH, select CRC32, built-in zx279133-pon-hw.o) into drivers/net/ethernet/zte/{Kconfig,Makefile} and remove retired legacy software PON stub objects (zx279133-pon.o, zx279133-omci.o, zxpon.o) so only the unified 0x17000000 6-mode hardware PON MAC driver and /dev/zte-pon ABI v2 char device are compiled."
     },
     {
       "file": "580-sk-pon-datapath-offload.patch",
-      "sha256": "41c4e723ab4d55c196a5505e2ed609abd4cd6514399621e60fcce37c9c65a09a",
-      "bytes": 53433,
+      "sha256": "9e86b287ef2b7f2ae0d60662b508d9a356235e47b5b87a9ad5a9b5afb79a4c00",
+      "bytes": 55514,
       "what": "Unify ZX279133 NPU/IDM/TM/ACL164 PON datapath on zx279133-pon-hw and retire legacy stub hooks: remove zx279133_pon_attach/stop/carrier_kick/note_rxsd, register zx279133-pon LED trigger in zx279133-main.c and drive eth0 carrier + green LED exclusively from zx279133_pon_hw_cb_set_o5_state() (keeping carrier OFF until O5 and skipping fixed-link phylink when pon-hw is present), serialize zx279133_pon_hw_cb_read_npu_diag() under eth->datapath_lock, serialize zx279133_pon_hw_cb_flush_offload() and PON HW reinit/soft-reset transactions under np->access -> eth->datapath_lock, linearize TX SKBs before zx279133_pon_hw_tx_vlan_fixup(), keep read-only pon_serdes and pon_bosa sysfs attrs on eth0, move Queue 0 zx279133_omci_prepare()/reclaim() into zx279133-idm.c, and wire OMCI/OAM RX/TX, UOPC/USCH WAN sync, and ACL #164 PON GEM/T-CONT offload."
     }
   ]

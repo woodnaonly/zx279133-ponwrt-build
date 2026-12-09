@@ -642,7 +642,8 @@ index 453e4bc..eb9b088 100644
  	ret = devm_add_action_or_reset(dev, zx279133_pon_led_cancel, eth);
  	if (ret)
  		return ret;
-@@ -820,7 +1056,29 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+@@ -820,7 +1056,30 @@ static int zx279133_eth_probe(struct platform_device *pdev)
++	eth->pon_mode = ZX279133_PON_MODE_INVALID;
  	ret = devm_register_netdev(dev, ndev);
  	if (ret)
  		return dev_err_probe(dev, ret, "failed to register netdev\n");
@@ -785,7 +786,46 @@ index d96941c..11a8c07 100644
  	slot->skb = skb;
  	slot->ndev = ndev;
  	slot->dma = dma;
-@@ -1979,7 +2017,7 @@ static int zx279133_set_eee(struct net_device *ndev, struct ethtool_keee *eee)
+@@ -1025,8 +1063,12 @@ static void zx279133_datapath_suspend(struct zx279133_eth *eth)
+ 		netif_device_detach(eth->lan_ndev);
+ 	zx279133_shared_rx_stop(eth);
+ 	tx_quiesced = zx279133_shared_tx_pause(eth);
+-	if (eth->datapath_users & ZX279133_DATAPATH_USER_WAN)
+-		phylink_stop(eth->phylink);
++	if (eth->datapath_users & ZX279133_DATAPATH_USER_WAN) {
++		if (eth->wan_phylink_started)
++			phylink_stop(eth->phylink);
++		else
++			netif_carrier_off(eth->ndev);
++	}
+ 	zx279133_shared_idm_release(eth, eth->ndev, tx_quiesced);
+ 	WRITE_ONCE(eth->datapath_failed, true);
+ }
+@@ -1050,8 +1092,21 @@ static int zx279133_datapath_resume(struct zx279133_eth *eth, bool require_hash)
+ 		return ret;
+ 	}
+ 	WRITE_ONCE(eth->datapath_failed, false);
+-	if (eth->datapath_users & ZX279133_DATAPATH_USER_WAN)
+-		phylink_start(eth->phylink);
++	if (eth->datapath_users & ZX279133_DATAPATH_USER_WAN) {
++		if (eth->wan_phylink_started) {
++			phylink_start(eth->phylink);
++		} else {
++			mutex_lock(&eth->xmac_lock);
++			if (eth->hardware_prepared &&
++			    zx279133_wan_port_bringup(eth))
++				dev_err(eth->dev, "WAN port bring-up failed\n");
++			mutex_unlock(&eth->xmac_lock);
++			if (READ_ONCE(eth->pon_o5_ready))
++				netif_carrier_on(eth->ndev);
++			else
++				netif_carrier_off(eth->ndev);
++		}
++	}
+ 	zx279133_shared_rx_start(eth);
+ 	zx279133_shared_tx_resume(eth);
+ 	zx279133_datapath_attach(eth);
+@@ -1979,7 +2034,7 @@ static int zx279133_set_eee(struct net_device *ndev, struct ethtool_keee *eee)
  	if (ret)
  		return ret;
  
@@ -1239,7 +1279,7 @@ index 52740f3..cbb9801 100644
  	writel(value | ZX279133_UOPC_TCONT_CMD_BIT,
  	       eth->base + ZX279133_UOPC_TCONT_CMD);
  
-@@ -660,43 +922,142 @@ static int zx279133_uopc_command(struct zx279133_eth *eth, bool set_mode)
+@@ -660,43 +922,158 @@ static int zx279133_uopc_command(struct zx279133_eth *eth, bool set_mode)
  	return 0;
  }
  
@@ -1258,12 +1298,15 @@ index 52740f3..cbb9801 100644
 -	unsigned int i;
 +	u8 pon_mode = READ_ONCE(eth->pon_mode);
 +	bool is_epon = pon_wan &&
-+		       (pon_mode == ZTE_PON_MODE_EPON ||
-+			pon_mode == ZTE_PON_MODE_10GEPON_ASYM ||
-+			pon_mode == ZTE_PON_MODE_10GEPON_SYM);
++		       (pon_mode == ZX279133_PON_MODE_INVALID ?
++			zx279133_pon_hw_is_epon() :
++			(pon_mode == ZTE_PON_MODE_EPON ||
++			 pon_mode == ZTE_PON_MODE_10GEPON_ASYM ||
++			 pon_mode == ZTE_PON_MODE_10GEPON_SYM));
 +	bool is_10g_us = pon_wan &&
 +			 (pon_mode == ZTE_PON_MODE_10GEPON_SYM ||
-+			  pon_mode == ZTE_PON_MODE_XGSPON);
++			  pon_mode == ZTE_PON_MODE_XGSPON ||
++			  (is_epon && READ_ONCE(eth->pon_epon_10g_us)));
 +	u32 pre_gap = is_10g_us ? 0x00100010U : 0x00110011U;
  	int ret;
  
@@ -1360,20 +1403,15 @@ index 52740f3..cbb9801 100644
 +	return 0;
 +}
 +
-+int zx279133_pon_sync_wan_mode(struct zx279133_eth *eth, u8 pon_mode,
-+			       bool epon_10g_us)
++static int zx279133_pon_apply_wan_regs(struct zx279133_eth *eth, u8 pon_mode,
++				       bool epon_10g_us)
 +{
-+	bool is_epon = (pon_mode == ZTE_PON_MODE_EPON ||
++	bool is_epon = (pon_mode == ZX279133_PON_MODE_INVALID) ?
++		       zx279133_pon_hw_is_epon() :
++		       (pon_mode == ZTE_PON_MODE_EPON ||
 +			pon_mode == ZTE_PON_MODE_10GEPON_ASYM ||
 +			pon_mode == ZTE_PON_MODE_10GEPON_SYM);
 +	u32 jlen, jen;
-+
-+	if (!eth)
-+		return -EINVAL;
-+	lockdep_assert_held(&eth->datapath_lock);
-+	WRITE_ONCE(eth->pon_mode, pon_mode);
-+	if (!eth->hardware_prepared)
-+		return 0;
 +
 +	if (is_epon) {
 +		/* SPA static LLID 0..3 + RED PON jumbo + 10G US FEC (never touches SPA 0x40). */
@@ -1395,6 +1433,20 @@ index 52740f3..cbb9801 100644
 +	return zx279133_uopc_apply_wan_mode(eth, true);
 +}
 +
++int zx279133_pon_sync_wan_mode(struct zx279133_eth *eth, u8 pon_mode,
++			       bool epon_10g_us)
++{
++	if (!eth)
++		return -EINVAL;
++	lockdep_assert_held(&eth->datapath_lock);
++	WRITE_ONCE(eth->pon_mode, pon_mode);
++	WRITE_ONCE(eth->pon_epon_10g_us, epon_10g_us);
++	if (!eth->hardware_prepared)
++		return 0;
++
++	return zx279133_pon_apply_wan_regs(eth, pon_mode, epon_10g_us);
++}
++
 +static int zx279133_uopc_prepare(struct zx279133_eth *eth)
 +{
 +	unsigned int i;
@@ -1404,7 +1456,11 @@ index 52740f3..cbb9801 100644
 +	eth->uopc_prepared = true;
  
 -	return zx279133_uopc_command(eth, false);
-+	return zx279133_uopc_apply_wan_mode(eth, zx279133_pon_hw_is_active());
++	if (zx279133_pon_hw_is_active())
++		return zx279133_pon_apply_wan_regs(eth,
++						   READ_ONCE(eth->pon_mode),
++						   READ_ONCE(eth->pon_epon_10g_us));
++	return zx279133_uopc_apply_wan_mode(eth, false);
  }
  
  static void zx279133_uopc_restore(struct zx279133_eth *eth)
@@ -1461,13 +1517,14 @@ index 50de98d..88bb01e 100644
  #define ZX279133_UOPC_FIFO_DEPTH		0x30200
  #define ZX279133_UOPC_FIFO_ENABLE0	0x30204
  #define ZX279133_UOPC_FIFO_ENABLE1	0x30208
-@@ -817,7 +848,15 @@ struct zx279133_eth {
+@@ -817,7 +848,16 @@ struct zx279133_eth {
  	u32 wsch_saved[2];
  	u32 woe_sch_saved[2];
  	u32 usch_saved[2];
 -	u32 uopc_saved[14];
 +	u32 uopc_saved[15];
 +	u8 pon_mode;
++	bool pon_epon_10g_us;
 +	bool usch_epon_layout;
 +	bool epon_usch_quiesced;
 +	u8 epon_usch_quiesced_llid;
@@ -1478,7 +1535,7 @@ index 50de98d..88bb01e 100644
  	u32 se_parser_debug_saved;
  	u32 se_hash_smmu1_saved[8];
  	u32 se_hash_alg_crc_saved;
-@@ -855,15 +894,20 @@ struct zx279133_eth {
+@@ -855,15 +895,20 @@ struct zx279133_eth {
  	spinlock_t rx_buffer_lock;
  	atomic_t rx_poll_active;
  	struct zx279133_tx_ring tx[ZX279133_CPU_TX_QUEUES];
@@ -1505,7 +1562,7 @@ index 50de98d..88bb01e 100644
  	u32 idm_tx_base_saved;
  	u64 tx_doorbell_writes;
  	u64 tx_doorbell_descs;
-@@ -933,6 +977,7 @@ struct zx279133_eth {
+@@ -933,6 +978,7 @@ struct zx279133_eth {
  	struct delayed_work pon_led_work;
  	struct gpio_desc *opsd_gpio;
  	struct led_trigger *los_trigger;
@@ -1513,7 +1570,7 @@ index 50de98d..88bb01e 100644
  	struct ptp_clock_info ptp_info;
  	struct ptp_clock *ptp_clock;
  	u32 ptp_agc_saved;
-@@ -1162,22 +1207,27 @@ extern const struct net_device_ops zx279133_netdev_ops;
+@@ -1162,22 +1208,28 @@ extern const struct net_device_ops zx279133_netdev_ops;
  extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;
  
  /*
@@ -1540,6 +1597,7 @@ index 50de98d..88bb01e 100644
 +#define ZX279133_OMCI_TX_SLOTS		16U
 +#define ZX279133_OMCI_TX_BUF_SIZE	2048U
 +#define ZX279133_PON_REINIT_LOCK_LLID	0xffU
++#define ZX279133_PON_MODE_INVALID	0xffU
 +
 +void zx279133_flow_offload_lock(struct zx279133_eth *eth);
 +void zx279133_flow_offload_unlock(struct zx279133_eth *eth);

@@ -541,22 +541,34 @@ index 728c46e..3456f00 100644
  
  		if (got != expected)
  			diffs++;
-@@ -799,6 +898,14 @@ static int zx279133_pon_serdes_power_on(struct phy *phy)
- 		goto out_unlock;
- 	}
+@@ -720,6 +819,12 @@ int zx279133_pon_serdes_get_status(struct phy *phy,
  
+ 	memset(out, 0, sizeof(*out));
+ 	mutex_lock(&priv->lock);
++	if (READ_ONCE(zx279133_pon_serdes_hw_owned)) {
++		out->profile_name = "pon-hw-owned";
++		out->rx_los = true;
++		mutex_unlock(&priv->lock);
++		return 0;
++	}
+ 	out->mode = priv->pon_mode;
+ 	if (priv->pon_mode != ZX279133_PON_SERDES_NONE)
+ 		out->profile_name = zx279133_pon_serdes_pon_name(priv->pon_mode);
+@@ -790,6 +895,13 @@ static int zx279133_pon_serdes_power_on(struct phy *phy)
+ 	int ret;
+ 
+ 	mutex_lock(&priv->lock);
 +	if (READ_ONCE(zx279133_pon_serdes_hw_owned)) {
 +		dev_dbg(priv->dev,
-+			"skipping Ethernet %s overwrite while optical PON HW owns SerDes\n",
-+			zx279133_pon_serdes_mode_name(priv->interface));
++			"skipping SerDes power-on while optical PON HW owns SerDes\n");
 +		ret = 0;
 +		goto out_unlock;
 +	}
 +
- 	if (priv->powered) {
- 		ret = 0;
- 		goto out_unlock;
-@@ -816,10 +923,12 @@ static int zx279133_pon_serdes_power_off(struct phy *phy)
+ 	if (priv->pon_mode != ZX279133_PON_SERDES_NONE) {
+ 		if (priv->powered) {
+ 			ret = 0;
+@@ -816,10 +928,12 @@ static int zx279133_pon_serdes_power_off(struct phy *phy)
  	int ret = 0;
  
  	mutex_lock(&priv->lock);
@@ -570,16 +582,27 @@ index 728c46e..3456f00 100644
  	if (ret)
  		goto out_unlock;
  
-@@ -840,7 +949,7 @@ static void zx279133_pon_serdes_cleanup(void *data)
+@@ -840,13 +954,16 @@ static void zx279133_pon_serdes_cleanup(void *data)
  	debugfs_remove_recursive(priv->debugfs_dir);
  	mutex_lock(&priv->lock);
  	if (priv->powered) {
 -		reset_control_bulk_assert(ARRAY_SIZE(priv->resets), priv->resets);
-+		zx279133_pon_serdes_resets_assert(priv);
- 		zx279133_pon_serdes_restore_pll(priv);
+-		zx279133_pon_serdes_restore_pll(priv);
++		if (!READ_ONCE(zx279133_pon_serdes_hw_owned)) {
++			zx279133_pon_serdes_resets_assert(priv);
++			zx279133_pon_serdes_restore_pll(priv);
++		}
  		zx279133_pon_serdes_drop_pclk(priv);
  		priv->powered = false;
-@@ -898,11 +1007,17 @@ static int zx279133_pon_serdes_probe(struct platform_device *pdev)
+ 	} else if (priv->pclk_enabled) {
+-		zx279133_pon_serdes_restore_pll(priv);
++		if (!READ_ONCE(zx279133_pon_serdes_hw_owned))
++			zx279133_pon_serdes_restore_pll(priv);
+ 		zx279133_pon_serdes_drop_pclk(priv);
+ 	}
+ 	priv->active_profile = NULL;
+ 	mutex_unlock(&priv->lock);
+@@ -898,11 +1015,17 @@ static int zx279133_pon_serdes_probe(struct platform_device *pdev)
  				     "failed to get PCLK\n");
  
  	priv->resets[0].id = "serdes";

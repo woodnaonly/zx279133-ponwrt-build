@@ -140,10 +140,12 @@ static int test_gcm_pair(const char *hw_name, const char *sw_name,
 	DECLARE_CRYPTO_WAIT(sw_wait);
 	struct crypto_aead *hw = NULL, *sw = NULL;
 	struct aead_request *hreq = NULL, *sreq = NULL;
-	struct scatterlist sg_hw, sg_sw;
+	struct scatterlist sg_hw, sg_sw, sg_src[2], sg_dst[2];
 	u8 key[36], iv[16];
-	u8 *buf_hw = NULL, *buf_sw = NULL, *orig = NULL;
+	u8 *buf_hw = NULL, *buf_sw = NULL, *dst_hw = NULL, *orig = NULL;
 	unsigned int total = assoclen + ptlen + authsize;
+	unsigned int split_s = (total > 19) ? 13 : (total / 2);
+	unsigned int split_d = (total > 23) ? 17 : (total / 2);
 	unsigned int i;
 	int ret;
 
@@ -160,8 +162,9 @@ static int test_gcm_pair(const char *hw_name, const char *sw_name,
 	sreq = aead_request_alloc(sw, GFP_KERNEL);
 	buf_hw = kmalloc(total, GFP_KERNEL);
 	buf_sw = kmalloc(total, GFP_KERNEL);
+	dst_hw = kmalloc(total, GFP_KERNEL);
 	orig = kmalloc(total, GFP_KERNEL);
-	if (!hreq || !sreq || !buf_hw || !buf_sw || !orig) {
+	if (!hreq || !sreq || !buf_hw || !buf_sw || !dst_hw || !orig) {
 		ret = -ENOMEM;
 		goto out;
 	}
@@ -218,21 +221,55 @@ static int test_gcm_pair(const char *hw_name, const char *sw_name,
 		goto out;
 	}
 
-	/* Valid decrypt */
+	/* Valid decrypt (in-place) */
 	memcpy(buf_hw, buf_sw, total);
 	aead_request_set_crypt(hreq, &sg_hw, &sg_hw, ptlen + authsize, iv);
 	aead_request_set_ad(hreq, assoclen);
 	ret = crypto_wait_req(crypto_aead_decrypt(hreq), &hw_wait);
-	if (ret || memcmp(buf_hw + assoclen, orig + assoclen, ptlen)) {
+	if (ret || (ptlen && memcmp(buf_hw + assoclen, orig + assoclen, ptlen))) {
 		pr_err("sk-crypto-bench: %s dec mismatch (ret=%d)\n", hw_name, ret);
 		ret = ret ?: -EBADMSG;
 		goto out;
 	}
+
+	/* Out-of-place multi-segment scatterlist encrypt & decrypt */
+	if (split_s > 0 && split_s < total && split_d > 0 && split_d < total) {
+		memset(dst_hw, 0xa5, total);
+		sg_init_table(sg_src, 2);
+		sg_set_buf(&sg_src[0], orig, split_s);
+		sg_set_buf(&sg_src[1], orig + split_s, total - split_s);
+		sg_init_table(sg_dst, 2);
+		sg_set_buf(&sg_dst[0], dst_hw, split_d);
+		sg_set_buf(&sg_dst[1], dst_hw + split_d, total - split_d);
+
+		aead_request_set_crypt(hreq, sg_src, sg_dst, ptlen, iv);
+		aead_request_set_ad(hreq, assoclen);
+		ret = crypto_wait_req(crypto_aead_encrypt(hreq), &hw_wait);
+		if (ret || memcmp(dst_hw + assoclen, buf_sw + assoclen, ptlen + authsize)) {
+			pr_err("sk-crypto-bench: %s oop/sg enc mismatch (ret=%d)\n", hw_name, ret);
+			ret = ret ?: -EBADMSG;
+			goto out;
+		}
+
+		memset(dst_hw, 0x5a, total);
+		sg_set_buf(&sg_src[0], buf_sw, split_s);
+		sg_set_buf(&sg_src[1], buf_sw + split_s, total - split_s);
+		aead_request_set_crypt(hreq, sg_src, sg_dst, ptlen + authsize, iv);
+		aead_request_set_ad(hreq, assoclen);
+		ret = crypto_wait_req(crypto_aead_decrypt(hreq), &hw_wait);
+		if (ret || (ptlen && memcmp(dst_hw + assoclen, orig + assoclen, ptlen))) {
+			pr_err("sk-crypto-bench: %s oop/sg dec mismatch (ret=%d)\n", hw_name, ret);
+			ret = ret ?: -EBADMSG;
+			goto out;
+		}
+	}
+
 	pr_info("sk-crypto-bench: PASS %s (key=%uB assoc=%uB pt=%uB tag=%uB)\n",
 		hw_name, keylen, assoclen, ptlen, authsize);
 
 out:
 	kfree(orig);
+	kfree(dst_hw);
 	kfree(buf_sw);
 	kfree(buf_hw);
 	aead_request_free(sreq);
@@ -252,8 +289,8 @@ static int test_authenc_pair(const char *hw_name, const char *sw_name, unsigned 
 	DECLARE_CRYPTO_WAIT(sw_wait);
 	struct crypto_aead *hw = NULL, *sw = NULL;
 	struct aead_request *hreq = NULL, *sreq = NULL;
-	struct scatterlist sg_hw, sg_sw;
-	u8 iv_hw[16], iv_sw[16], *buf_hw = NULL, *buf_sw = NULL, *orig = NULL;
+	struct scatterlist sg_hw, sg_sw, sg_src[2], sg_dst[2];
+	u8 iv_hw[16], iv_sw[16], *buf_hw = NULL, *buf_sw = NULL, *dst_hw = NULL, *orig = NULL;
 	unsigned int assoc = 16, pt = 144, total = 16 + 144 + tag, i;
 	int ret;
 
@@ -279,8 +316,9 @@ static int test_authenc_pair(const char *hw_name, const char *sw_name, unsigned 
 	sreq = aead_request_alloc(sw, GFP_KERNEL);
 	buf_hw = kmalloc(total, GFP_KERNEL);
 	buf_sw = kmalloc(total, GFP_KERNEL);
+	dst_hw = kmalloc(total, GFP_KERNEL);
 	orig = kmalloc(total, GFP_KERNEL);
-	if (!hreq || !sreq || !buf_hw || !buf_sw || !orig) {
+	if (!hreq || !sreq || !buf_hw || !buf_sw || !dst_hw || !orig) {
 		ret = -ENOMEM;
 		goto out;
 	}
@@ -341,10 +379,44 @@ static int test_authenc_pair(const char *hw_name, const char *sw_name, unsigned 
 		ret = ret ?: -EBADMSG;
 		goto out;
 	}
+
+	/* Out-of-place multi-segment scatterlist encrypt & decrypt */
+	for (i = 0; i < 16; i++)
+		iv_hw[i] = 0x90 + i;
+	memset(dst_hw, 0xa5, total);
+	sg_init_table(sg_src, 2);
+	sg_set_buf(&sg_src[0], orig, 19);
+	sg_set_buf(&sg_src[1], orig + 19, total - 19);
+	sg_init_table(sg_dst, 2);
+	sg_set_buf(&sg_dst[0], dst_hw, 23);
+	sg_set_buf(&sg_dst[1], dst_hw + 23, total - 23);
+	aead_request_set_crypt(hreq, sg_src, sg_dst, pt, iv_hw);
+	aead_request_set_ad(hreq, assoc);
+	ret = crypto_wait_req(crypto_aead_encrypt(hreq), &hw_wait);
+	if (ret || memcmp(dst_hw + assoc, buf_sw + assoc, pt + tag)) {
+		pr_err("sk-crypto-bench: %s oop/sg enc mismatch (%d)\n", hw_name, ret);
+		ret = ret ?: -EBADMSG;
+		goto out;
+	}
+	for (i = 0; i < 16; i++)
+		iv_hw[i] = 0x90 + i;
+	memset(dst_hw, 0x5a, total);
+	sg_set_buf(&sg_src[0], buf_sw, 19);
+	sg_set_buf(&sg_src[1], buf_sw + 19, total - 19);
+	aead_request_set_crypt(hreq, sg_src, sg_dst, pt + tag, iv_hw);
+	aead_request_set_ad(hreq, assoc);
+	ret = crypto_wait_req(crypto_aead_decrypt(hreq), &hw_wait);
+	if (ret || memcmp(dst_hw + assoc, orig + assoc, pt)) {
+		pr_err("sk-crypto-bench: %s oop/sg dec mismatch (%d)\n", hw_name, ret);
+		ret = ret ?: -EBADMSG;
+		goto out;
+	}
+
 	pr_info("sk-crypto-bench: PASS %s (tag=%uB)\n", hw_name, tag);
 
 out:
 	kfree(orig);
+	kfree(dst_hw);
 	kfree(buf_sw);
 	kfree(buf_hw);
 	aead_request_free(sreq);
@@ -516,11 +588,56 @@ out:
 	return ret;
 }
 
+static int verify_aead_default(const char *alg_name, const char *expected_drv)
+{
+	struct crypto_aead *tfm;
+	const char *actual;
+
+	tfm = crypto_alloc_aead(alg_name, 0, 0);
+	if (IS_ERR(tfm))
+		return PTR_ERR(tfm);
+	actual = crypto_tfm_alg_driver_name(crypto_aead_tfm(tfm));
+	if (strcmp(actual, expected_drv)) {
+		pr_err("sk-crypto-bench: %s resolved to %s (expected %s)\n",
+		       alg_name, actual, expected_drv);
+		crypto_free_aead(tfm);
+		return -ENODEV;
+	}
+	crypto_free_aead(tfm);
+	return 0;
+}
+
+static int verify_ahash_default(const char *alg_name, const char *expected_drv)
+{
+	struct crypto_ahash *tfm;
+	const char *actual;
+
+	tfm = crypto_alloc_ahash(alg_name, 0, 0);
+	if (IS_ERR(tfm))
+		return PTR_ERR(tfm);
+	actual = crypto_tfm_alg_driver_name(crypto_ahash_tfm(tfm));
+	if (strcmp(actual, expected_drv)) {
+		pr_err("sk-crypto-bench: %s resolved to %s (expected %s)\n",
+		       alg_name, actual, expected_drv);
+		crypto_free_ahash(tfm);
+		return -ENODEV;
+	}
+	crypto_free_ahash(tfm);
+	return 0;
+}
+
 static int __init sk_crypto_bench_init(void)
 {
 	int ret;
 
-	ret = test_sk_pair("ecb-aes-zx279133", "ecb(aes)", 16, 0, 144) ?:
+	ret = verify_aead_default("gcm(aes)", "gcm-aes-zx279133") ?:
+	      verify_aead_default("rfc4106(gcm(aes))", "rfc4106-gcm-aes-zx279133") ?:
+	      verify_aead_default("authenc(hmac(sha256),cbc(aes))",
+				  "authenc-hmac-sha256-cbc-aes-zx279133") ?:
+	      verify_aead_default("authenc(hmac(sha1),cbc(aes))",
+				  "authenc-hmac-sha1-cbc-aes-zx279133") ?:
+	      verify_ahash_default("hmac(sha256)", "hmac-sha256-zx279133") ?:
+	      test_sk_pair("ecb-aes-zx279133", "ecb(aes)", 16, 0, 144) ?:
 	      test_sk_pair("ecb-aes-zx279133", "ecb(aes)", 24, 0, 144) ?:
 	      test_sk_pair("ecb-aes-zx279133", "ecb(aes)", 32, 0, 144) ?:
 	      test_sk_pair("cbc-aes-zx279133", "cbc(aes)", 16, 16, 1408) ?:
@@ -530,6 +647,7 @@ static int __init sk_crypto_bench_init(void)
 	      test_gcm_pair("gcm-aes-zx279133", "gcm(aes)", 16, 16, 1408, 16) ?:
 	      test_gcm_pair("gcm-aes-zx279133", "gcm(aes)", 32, 20, 1397, 16) ?:
 	      test_gcm_pair("gcm-aes-zx279133", "gcm(aes)", 16, 0, 64, 16) ?:
+	      test_gcm_pair("gcm-aes-zx279133", "gcm(aes)", 16, 16, 0, 16) ?: /* SW fallback ptlen=0 */
 	      test_gcm_pair("gcm-aes-zx279133", "gcm(aes)", 16, 16, 12000, 16) ?: /* SW fallback >10K */
 	      test_gcm_pair("rfc4106-gcm-aes-zx279133", "rfc4106(gcm(aes))", 20, 16, 1408, 16) ?:
 	      test_gcm_pair("rfc4106-gcm-aes-zx279133", "rfc4106(gcm(aes))", 36, 20, 1408, 16) ?:
@@ -539,9 +657,10 @@ static int __init sk_crypto_bench_init(void)
 	if (ret)
 		return ret;
 
-	(void)bench_gcm("gcm-aes-zx279133", 0, true);
-	(void)bench_gcm("gcm(aes)", CRYPTO_ALG_ASYNC, false);
-	return 0;
+	ret = bench_gcm("gcm-aes-zx279133", 0, true);
+	if (ret)
+		return ret;
+	return bench_gcm("gcm(aes)", CRYPTO_ALG_ASYNC, false);
 }
 
 static void __exit sk_crypto_bench_exit(void)

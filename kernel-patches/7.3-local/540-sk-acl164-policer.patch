@@ -309,7 +309,7 @@ index 36b0068..4a4c2d5 100644
  	       !memcmp(&a->xlate, &b->xlate, sizeof(a->xlate)) &&
  	       a->ingress == b->ingress && a->egress == b->egress &&
  	       a->gemport == b->gemport && a->pppoe_sid == b->pppoe_sid &&
-@@ -1892,19 +1911,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -1896,19 +1915,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  	}
  
  	if (!refuse_pppoe) {
@@ -334,7 +334,7 @@ index 36b0068..4a4c2d5 100644
  			refuse_pppoe = true;
  		} else {
  			ret = zx279133_acl164_out_port(egress, gemport,
-@@ -2167,6 +2178,43 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -2171,6 +2182,43 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  		spec.dscp_en = true;
  		spec.dscp = data->traffic_class;
  	}
@@ -378,7 +378,7 @@ index 36b0068..4a4c2d5 100644
  
  	/* STAT #49 counts wire bytes at PC 752 before egress VLAN editing. */
  	entry->wan_vlan = data->vlan.tagged;
-@@ -2176,6 +2224,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -2180,6 +2228,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  
  	ret = zx279133_acl164_mac50_add_np(offload->np, spec.new_dmac, out_port);
  	if (ret) {
@@ -390,7 +390,7 @@ index 36b0068..4a4c2d5 100644
  		mutex_unlock(&offload->lock);
  		kfree(entry);
  		NL_SET_ERR_MSG_MOD(f->common.extack,
-@@ -2188,6 +2241,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -2192,6 +2245,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  	ret = zx279133_acl164_rule_add(offload->np, &spec, &rule_id);
  	if (ret) {
  		zx279133_acl164_mac50_del_np(offload->np, entry->acl164_dmac);
@@ -402,7 +402,7 @@ index 36b0068..4a4c2d5 100644
  		mutex_unlock(&offload->lock);
  		kfree(entry);
  		NL_SET_ERR_MSG_MOD(f->common.extack,
-@@ -2200,6 +2258,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
+@@ -2204,6 +2262,11 @@ static int zx279133_acl164_flow_replace(struct zx279133_flow_offload *offload,
  	if (ret) {
  		zx279133_acl164_rule_del(offload->np, rule_id);
  		zx279133_acl164_mac50_del_np(offload->np, entry->acl164_dmac);
@@ -414,10 +414,10 @@ index 36b0068..4a4c2d5 100644
  		mutex_unlock(&offload->lock);
  		kfree(entry);
  		NL_SET_ERR_MSG_MOD(f->common.extack,
-@@ -2739,6 +2802,19 @@ static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
- 		if (!ret && want_stats)
- 			zx279133_acl164_counter_apply(entry, &entry->final_stats,
- 						      raw_packets, raw_bytes);
+@@ -2756,6 +2819,19 @@ static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
+ 						     mac_ret);
+ 			entry->acl164_mac50 = false;
+ 		}
 +		if (entry->meter) {
 +			ret = zte_nppt_meter_put(offload->np, entry->meter);
 +			if (ret) {
@@ -431,9 +431,9 @@ index 36b0068..4a4c2d5 100644
 +			}
 +			entry->meter = NULL;
 +		}
- 		zx279133_flow_entry_unindex(offload, entry);
- 		if (entry->acl164_mac50) {
- 			int mac_ret = zx279133_acl164_mac50_del_np(offload->np,
+ 		if (stats) {
+ 			zx279133_stat_merge(stats, &entry->final_stats);
+ 			memset(&entry->final_stats, 0, sizeof(entry->final_stats));
 diff --git a/include/linux/zte_nppt_native.h b/include/linux/zte_nppt_native.h
 index e8e121d..cebe365 100644
 --- a/include/linux/zte_nppt_native.h

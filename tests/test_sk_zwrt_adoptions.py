@@ -423,8 +423,8 @@ def test_new_zwrt_adoptions_round2() -> None:
     ):
         assert tok in dts, f"missing {tok} in zx279133-sk-d840n.dts"
 
-    zxpond = (REPO / "overlays/package/utils/zxpond/src/zxpond.c").read_text(encoding="utf-8")
-    assert 'openlog("zxpond"' in zxpond and "syslog(LOG_NOTICE" in zxpond and "closelog();" in zxpond
+    zte_pond = (REPO / "tools/zte-pon-tools/src/main.c").read_text(encoding="utf-8")
+    assert 'openlog("zte-pond"' in zte_pond and "syslog(" in zte_pond and "closelog();" in zte_pond
 
     prepush = (REPO / "tools/prepush.py").read_text(encoding="utf-8")
     assert '"/lib/netifd/"' in prepush
@@ -621,12 +621,12 @@ def test_new_zwrt_adoptions_round5() -> None:
         "zx279133-pon-hw.c must not leak raw ndev via zx279133_pon_ops_ndev()"
     )
 
-    # 2. zxpond.init syntax, network reload trigger, and sandboxed legacy MAC migration
-    init_path = REPO / "overlays/package/utils/zxpond/files/zxpond.init"
+    # 2. zte-pond.init syntax, network reload trigger, and sandboxed legacy MAC migration
+    init_path = REPO / "overlays/package/utils/zte-pon-tools/files/zte-pond.init"
     init_raw = init_path.read_bytes()
-    assert b"\r\n" not in init_raw, "zxpond.init must use LF line endings"
+    assert b"\r\n" not in init_raw, "zte-pond.init must use LF line endings"
     res = subprocess.run([sh, "-n", str(init_path)], capture_output=True, text=True)
-    assert res.returncode == 0, f"sh -n failed for zxpond.init: {res.stderr}"
+    assert res.returncode == 0, f"sh -n failed for zte-pond.init: {res.stderr}"
     init_txt = init_raw.decode("utf-8")
     assert "procd_add_reload_trigger pon network" in init_txt
     assert "procd_set_param file /etc/config/pon /etc/config/network" in init_txt
@@ -926,37 +926,37 @@ def test_new_zwrt_adoptions_round7() -> None:
     assert pon_write["ubus"]["uci"] == ["commit"], f"unexpected write.ubus.uci: {pon_write}"
     assert pon_write["uci"] == ["pon", "network", "sk_wan"]
 
-    # 2. zxpond.keep uses LF and preserves both /etc/config/pon and /etc/pon/identity
-    keep_path = REPO / "overlays/package/utils/zxpond/files/zxpond.keep"
+    # 2. zte-pon-tools.keep uses LF and preserves both /etc/config/pon and /etc/pon/identity
+    keep_path = REPO / "overlays/package/utils/zte-pon-tools/files/zte-pon-tools.keep"
     keep_raw = keep_path.read_bytes()
-    assert not keep_raw.startswith(b"\xef\xbb\xbf"), "zxpond.keep must not have UTF-8 BOM"
-    assert b"\r" not in keep_raw, "zxpond.keep must use LF line endings"
+    assert not keep_raw.startswith(b"\xef\xbb\xbf"), "zte-pon-tools.keep must not have UTF-8 BOM"
+    assert b"\r" not in keep_raw, "zte-pon-tools.keep must use LF line endings"
     keep_lines = [ln.strip() for ln in keep_raw.decode("utf-8").splitlines() if ln.strip()]
     assert "/etc/config/pon" in keep_lines, f"missing /etc/config/pon in {keep_lines}"
     assert "/etc/pon/identity" in keep_lines, f"missing /etc/pon/identity in {keep_lines}"
 
-    # 3. zxpond/Makefile declares Package/zxpond/conffiles and installs /lib/upgrade/keep.d/zxpond
-    mk_path = REPO / "overlays/package/utils/zxpond/Makefile"
+    # 3. zte-pon-tools/Makefile declares Package/zte-pon-tools/conffiles and installs /lib/upgrade/keep.d/zte-pon-tools
+    mk_path = REPO / "overlays/package/utils/zte-pon-tools/Makefile"
     mk_txt = mk_path.read_text(encoding="utf-8")
-    assert "define Package/zxpond/conffiles" in mk_txt
+    assert "define Package/zte-pon-tools/conffiles" in mk_txt
     assert "/etc/pon/identity" in mk_txt
     assert "$(1)/lib/upgrade/keep.d" in mk_txt
-    assert "$(1)/lib/upgrade/keep.d/zxpond" in mk_txt
+    assert "$(1)/lib/upgrade/keep.d/zte-pon-tools" in mk_txt
 
-    # 4. check-sk-d840n-management.sh checks lib/upgrade/keep.d/zxpond and passes sh -n
+    # 4. check-sk-d840n-management.sh checks lib/upgrade/keep.d/zte-pon-tools and passes sh -n
     mgmt_path = REPO / "scripts/check-sk-d840n-management.sh"
     mgmt_raw = mgmt_path.read_bytes()
     assert b"\r" not in mgmt_raw, "check-sk-d840n-management.sh must use LF line endings"
     res = subprocess.run([sh, "-n", str(mgmt_path)], capture_output=True, text=True)
     assert res.returncode == 0, f"sh -n failed for check-sk-d840n-management.sh: {res.stderr}"
-    assert "lib/upgrade/keep.d/zxpond" in mgmt_raw.decode("utf-8")
+    assert "lib/upgrade/keep.d/zte-pon-tools" in mgmt_raw.decode("utf-8")
 
-    # 5. zxpond.init syntax and sandboxed migration failure rollback
-    init_path = REPO / "overlays/package/utils/zxpond/files/zxpond.init"
+    # 5. zte-pond.init syntax and sandboxed migration failure rollback
+    init_path = REPO / "overlays/package/utils/zte-pon-tools/files/zte-pond.init"
     init_raw = init_path.read_bytes()
-    assert b"\r" not in init_raw, "zxpond.init must use LF line endings"
+    assert b"\r" not in init_raw, "zte-pond.init must use LF line endings"
     res = subprocess.run([sh, "-n", str(init_path)], capture_output=True, text=True)
-    assert res.returncode == 0, f"sh -n failed for zxpond.init: {res.stderr}"
+    assert res.returncode == 0, f"sh -n failed for zte-pond.init: {res.stderr}"
     init_txt = init_raw.decode("utf-8")
 
     helper_start = init_txt.index("is_valid_unicast_mac() {")

@@ -51,7 +51,6 @@ ZTE = "drivers/net/ethernet/zte"
 # The files the unified hardware PON stack brings into the kernel tree.
 STACK_FILES = [
     f"{ZTE}/zx279133-pon-hw.c",
-    f"{ZTE}/zx279133-omci-wire.h",
     "include/linux/zx279133-pon-hw.h",
     "include/uapi/linux/zte_pon.h",
 ]
@@ -523,11 +522,15 @@ def main():
     netdev_c_path = zte / "zx279133-netdev.c"
     if netdev_c_path.is_file():
         netdev_c = strip_comments(read(netdev_c_path))
-        lin_pos = netdev_c.find("skb_linearize(skb)")
-        fix_pos = netdev_c.find("zx279133_pon_hw_tx_vlan_fixup(&skb)")
+        xmit_m = re.search(
+            r"zx279133_start_xmit_common\s*\([^)]*\)\s*\{.*?\n\}",
+            netdev_c, re.S)
+        xmit_body = xmit_m.group(0) if xmit_m else ""
+        lin_pos = xmit_body.find("skb_linearize(skb)")
+        fix_pos = xmit_body.find("zx279133_pon_hw_tx_vlan_fixup(&skb)")
         report.require(
             lin_pos != -1 and fix_pos != -1 and lin_pos < fix_pos,
-            "r11-4: zx279133-netdev.c calls skb_linearize() before zx279133_pon_hw_tx_vlan_fixup()")
+            "r11-4: zx279133_start_xmit_common() calls skb_linearize() before zx279133_pon_hw_tx_vlan_fixup()")
     tx_fix_m = re.search(
         r"zx279133_pon_hw_tx_vlan_fixup\s*\([^)]*\)\s*\{.*?\n\}",
         pon_hw_c, re.S)

@@ -7,13 +7,14 @@ the static ipsec_reserved region disabled).
 
 --- a/drivers/crypto/Kconfig
 +++ b/drivers/crypto/Kconfig
-@@ -843,4 +843,26 @@
+@@ -843,4 +843,27 @@
  	  zx279133_ipsec_kat.enable=1 on the kernel command line. This does
  	  not register algorithms unless zx279133_ipsec_kat.provider=1 is set.
  
 +config CRYPTO_DEV_ZX279133_IPSEC
 +	tristate "ZX279133 hardware IPsec cryptographic accelerator"
 +	depends on ARM64 && OF && !CRYPTO_DEV_ZX279133_IPSEC_KAT
++	depends on !SUSPEND && !HIBERNATION
 +	select CRYPTO_SKCIPHER
 +	select CRYPTO_AEAD
 +	select CRYPTO_HASH

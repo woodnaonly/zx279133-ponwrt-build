@@ -114,7 +114,6 @@ for kept in \
 	drivers/net/ethernet/zte/zx279133-switch.c \
 	drivers/net/ethernet/zte/zx279133-lan1-led.h \
 	drivers/net/ethernet/zte/zx279133-9132.h \
-	drivers/net/ethernet/zte/zx279133-omci-wire.h \
 	drivers/net/ethernet/zte/zx279133-pon-hw.c \
 	include/linux/zx279133-pon-hw.h \
 	include/uapi/linux/zte_pon.h \

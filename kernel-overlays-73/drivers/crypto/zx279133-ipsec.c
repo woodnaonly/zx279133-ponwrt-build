@@ -41,6 +41,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/rcupdate.h>
 #include <linux/reset.h>
 #include <linux/scatterlist.h>
 #include <linux/seq_file.h>
@@ -95,6 +96,7 @@
 #define ZX_HMAC_SHA256_STATESIZE	128
 #define ZX_QUEUE_BACKLOG	256
 #define ZX_DONE_CAP		(ZX_NUM_SLOTS * 3)
+#define ZX_ENQUEUE_DONE_CAP	16
 #define ZX_WD_TIMEOUT_MS	500
 
 /* Hardware algorithm opcodes (verified against np_133.ko and live silicon) */
@@ -235,6 +237,7 @@ struct zx_ipsec_dev {
 	spinlock_t lock;
 	spinlock_t irq_lock;
 	bool irq_masked;
+	bool stopping;
 	bool failed;
 	bool registered_sk;
 	bool registered_aead;
@@ -245,6 +248,10 @@ struct zx_ipsec_dev {
 	unsigned int max_inflight;
 	struct zx_slot slots[ZX_NUM_SLOTS];
 	struct crypto_queue queue;
+
+	/* Owned exclusively by non-reentrant done_work (or quiesce after cancel). */
+	struct crypto_async_request *wdone_reqs[ZX_DONE_CAP];
+	int wdone_errs[ZX_DONE_CAP];
 
 	struct work_struct done_work;
 	struct delayed_work wd_work;
@@ -260,7 +267,18 @@ struct zx_ipsec_dev {
 	atomic64_t stat_irqs;
 };
 
-static struct zx_ipsec_dev *zx_gdev;
+static struct zx_ipsec_dev __rcu *zx_gdev;
+
+static inline void zx_stat_inc_fallback(void)
+{
+	struct zx_ipsec_dev *zdev;
+
+	rcu_read_lock();
+	zdev = rcu_dereference(zx_gdev);
+	if (zdev)
+		atomic64_inc(&zdev->stat_fallback);
+	rcu_read_unlock();
+}
 
 /* ---- Slot offset helpers ---- */
 
@@ -777,15 +795,16 @@ static int zx_prepare_slot_locked(struct zx_ipsec_dev *zdev, unsigned int idx,
 
 static void zx_kick_locked(struct zx_ipsec_dev *zdev,
 			   struct crypto_async_request **done_reqs,
-			   int *done_errs, unsigned int *done_cnt)
+			   int *done_errs, unsigned int *done_cnt,
+			   unsigned int done_cap)
 {
-	while (!zdev->failed && zdev->in_flight < ZX_NUM_SLOTS) {
+	while (!zdev->failed && !zdev->stopping && zdev->in_flight < ZX_NUM_SLOTS) {
 		struct crypto_async_request *backlog, *areq;
 		const struct zx_queue_regs *q;
 		unsigned int idx;
 		int err;
 
-		if (*done_cnt + 2 > ZX_DONE_CAP) {
+		if (*done_cnt + 2 > done_cap) {
 			queue_work(system_bh_wq, &zdev->done_work);
 			break;
 		}
@@ -828,14 +847,15 @@ static void zx_kick_locked(struct zx_ipsec_dev *zdev,
 		writel(zdev->dma_base + zx_slot_pd_off(idx), zdev->qc + q->submit);
 	}
 
-	if (zdev->in_flight && !zdev->failed)
+	if (zdev->in_flight && !zdev->failed && !zdev->stopping)
 		schedule_delayed_work(&zdev->wd_work, msecs_to_jiffies(200));
 }
 
 static void zx_complete_one_locked(struct zx_ipsec_dev *zdev, unsigned int idx,
 				   u16 pd_err,
 				   struct crypto_async_request **done_reqs,
-				   int *done_errs, unsigned int *done_cnt)
+				   int *done_errs, unsigned int *done_cnt,
+				   unsigned int done_cap)
 {
 	struct zx_slot *slot = &zdev->slots[idx];
 	u8 *dst_buf = zdev->arena + zx_slot_dst_off(idx);
@@ -891,7 +911,7 @@ static void zx_complete_one_locked(struct zx_ipsec_dev *zdev, unsigned int idx,
 	if (zdev->in_flight)
 		zdev->in_flight--;
 
-	if (*done_cnt < ZX_DONE_CAP) {
+	if (*done_cnt < done_cap) {
 		done_reqs[*done_cnt] = slot->areq;
 		done_errs[*done_cnt] = ret;
 		(*done_cnt)++;
@@ -901,11 +921,13 @@ static void zx_complete_one_locked(struct zx_ipsec_dev *zdev, unsigned int idx,
 static void zx_drain_dir_locked(struct zx_ipsec_dev *zdev, bool decrypt,
 				struct crypto_async_request **done_reqs,
 				int *done_errs, unsigned int *done_cnt,
+				unsigned int done_cap,
 				struct list_head *fail_list)
 {
 	const struct zx_queue_regs *q = decrypt ? &zx_q_dec : &zx_q_enc;
 
-	while (!zdev->failed && readl(zdev->qc + q->output_count)) {
+	while (!zdev->failed && *done_cnt < done_cap &&
+	       readl(zdev->qc + q->output_count)) {
 		u32 phys = readl(zdev->qc + q->complete);
 		u32 off, idx;
 		u16 pd_err;
@@ -924,7 +946,8 @@ static void zx_drain_dir_locked(struct zx_ipsec_dev *zdev, bool decrypt,
 		}
 		dma_rmb();
 		pd_err = get_unaligned_be16(zdev->arena + zx_slot_pd_off(idx) + ZX_PD_STATUS_OFF);
-		zx_complete_one_locked(zdev, idx, pd_err, done_reqs, done_errs, done_cnt);
+		zx_complete_one_locked(zdev, idx, pd_err, done_reqs, done_errs,
+				       done_cnt, done_cap);
 	}
 }
 
@@ -952,20 +975,21 @@ static void zx_fire_completions(struct crypto_async_request **done_reqs,
 static void zx_done_worker(struct work_struct *work)
 {
 	struct zx_ipsec_dev *zdev = container_of(work, struct zx_ipsec_dev, done_work);
-	struct crypto_async_request *done_reqs[ZX_DONE_CAP];
-	int done_errs[ZX_DONE_CAP];
 	unsigned int done_cnt = 0;
 	LIST_HEAD(fail_list);
 	unsigned long flags;
 	bool requeue = false;
 
 	spin_lock_bh(&zdev->lock);
-	zx_drain_dir_locked(zdev, false, done_reqs, done_errs, &done_cnt, &fail_list);
-	zx_drain_dir_locked(zdev, true, done_reqs, done_errs, &done_cnt, &fail_list);
-	zx_kick_locked(zdev, done_reqs, done_errs, &done_cnt);
+	zx_drain_dir_locked(zdev, false, zdev->wdone_reqs, zdev->wdone_errs,
+			    &done_cnt, ZX_DONE_CAP, &fail_list);
+	zx_drain_dir_locked(zdev, true, zdev->wdone_reqs, zdev->wdone_errs,
+			    &done_cnt, ZX_DONE_CAP, &fail_list);
+	zx_kick_locked(zdev, zdev->wdone_reqs, zdev->wdone_errs,
+		       &done_cnt, ZX_DONE_CAP);
 
 	spin_lock_irqsave(&zdev->irq_lock, flags);
-	if (!zdev->failed) {
+	if (!zdev->failed && !zdev->stopping) {
 		zdev->irq_masked = false;
 		writel(0xf, zdev->qc + ZX_QC_PD_IRQ_EN);
 		if (readl(zdev->qc + zx_q_enc.output_count) ||
@@ -977,7 +1001,7 @@ static void zx_done_worker(struct work_struct *work)
 
 	if (requeue)
 		queue_work(system_bh_wq, &zdev->done_work);
-	zx_fire_completions(done_reqs, done_errs, done_cnt, &fail_list);
+	zx_fire_completions(zdev->wdone_reqs, zdev->wdone_errs, done_cnt, &fail_list);
 }
 
 static void zx_wd_worker(struct work_struct *work)
@@ -988,7 +1012,7 @@ static void zx_wd_worker(struct work_struct *work)
 	bool timed_out = false;
 
 	spin_lock_bh(&zdev->lock);
-	if (!zdev->failed && zdev->in_flight) {
+	if (!zdev->failed && !zdev->stopping && zdev->in_flight) {
 		for (i = 0; i < ZX_NUM_SLOTS; i++) {
 			if (!zdev->slots[i].in_use)
 				continue;
@@ -1021,25 +1045,35 @@ static irqreturn_t zx_irq_handler(int irq, void *data)
 	spin_unlock(&zdev->irq_lock);
 
 	atomic64_inc(&zdev->stat_irqs);
-	queue_work(system_bh_wq, &zdev->done_work);
+	if (!READ_ONCE(zdev->stopping))
+		queue_work(system_bh_wq, &zdev->done_work);
 	return IRQ_HANDLED;
 }
 
-static int zx_enqueue_hw(struct zx_ipsec_dev *zdev, struct crypto_async_request *areq)
+static int zx_enqueue_hw_rcu(struct crypto_async_request *areq)
 {
-	struct crypto_async_request *done_reqs[ZX_DONE_CAP];
-	int done_errs[ZX_DONE_CAP];
+	struct crypto_async_request *done_reqs[ZX_ENQUEUE_DONE_CAP];
+	int done_errs[ZX_ENQUEUE_DONE_CAP];
 	unsigned int done_cnt = 0;
+	struct zx_ipsec_dev *zdev;
 	int ret;
 
+	rcu_read_lock();
+	zdev = rcu_dereference(zx_gdev);
+	if (!zdev || READ_ONCE(zdev->failed) || READ_ONCE(zdev->stopping)) {
+		rcu_read_unlock();
+		return -ENODEV;
+	}
 	spin_lock_bh(&zdev->lock);
-	if (zdev->failed) {
+	if (zdev->failed || zdev->stopping) {
 		spin_unlock_bh(&zdev->lock);
-		return -EIO;
+		rcu_read_unlock();
+		return -ENODEV;
 	}
 	ret = crypto_enqueue_request(&zdev->queue, areq);
-	zx_kick_locked(zdev, done_reqs, done_errs, &done_cnt);
+	zx_kick_locked(zdev, done_reqs, done_errs, &done_cnt, ZX_ENQUEUE_DONE_CAP);
 	spin_unlock_bh(&zdev->lock);
+	rcu_read_unlock();
 
 	zx_fire_completions(done_reqs, done_errs, done_cnt, NULL);
 	return ret;
@@ -1053,8 +1087,7 @@ static int zx_sk_fallback(struct skcipher_request *req, bool decrypt)
 	SYNC_SKCIPHER_REQUEST_ON_STACK(subreq, ctx->fallback);
 	int ret;
 
-	if (zx_gdev)
-		atomic64_inc(&zx_gdev->stat_fallback);
+	zx_stat_inc_fallback();
 	skcipher_request_set_sync_tfm(subreq, ctx->fallback);
 	skcipher_request_set_callback(subreq, req->base.flags, NULL, NULL);
 	skcipher_request_set_crypt(subreq, req->src, req->dst, req->cryptlen, req->iv);
@@ -1066,6 +1099,7 @@ static int zx_sk_fallback(struct skcipher_request *req, bool decrypt)
 static int zx_sk_setkey(struct crypto_skcipher *tfm, const u8 *key, unsigned int len)
 {
 	struct zx_sk_ctx *ctx = crypto_skcipher_ctx(tfm);
+	u8 dec_key[AES_MAX_KEY_SIZE];
 	unsigned int aes_len = len;
 	int ret;
 
@@ -1073,36 +1107,47 @@ static int zx_sk_setkey(struct crypto_skcipher *tfm, const u8 *key, unsigned int
 		if (len < ZX_RFC3686_NONCE_SIZE)
 			return -EINVAL;
 		aes_len = len - ZX_RFC3686_NONCE_SIZE;
-		memcpy(ctx->nonce, key + aes_len, ZX_RFC3686_NONCE_SIZE);
 	}
-	ret = zx_aes_dec_seed(ctx->dec_key, key, aes_len);
+	ret = zx_aes_dec_seed(dec_key, key, aes_len);
 	if (ret)
 		return ret;
-	memcpy(ctx->enc_key, key, aes_len);
-	ctx->keylen = aes_len;
 	crypto_sync_skcipher_clear_flags(ctx->fallback, CRYPTO_TFM_REQ_MASK);
 	crypto_sync_skcipher_set_flags(ctx->fallback,
 				       crypto_skcipher_get_flags(tfm) & CRYPTO_TFM_REQ_MASK);
-	return crypto_sync_skcipher_setkey(ctx->fallback, key, len);
+	ret = crypto_sync_skcipher_setkey(ctx->fallback, key, len);
+	if (ret) {
+		memzero_explicit(dec_key, sizeof(dec_key));
+		return ret;
+	}
+	if (ctx->is_rfc3686)
+		memcpy(ctx->nonce, key + aes_len, ZX_RFC3686_NONCE_SIZE);
+	memcpy(ctx->enc_key, key, aes_len);
+	memcpy(ctx->dec_key, dec_key, aes_len);
+	ctx->keylen = aes_len;
+	memzero_explicit(dec_key, sizeof(dec_key));
+	return 0;
 }
 
 static int zx_sk_crypt(struct skcipher_request *req, bool decrypt)
 {
 	struct zx_sk_ctx *ctx = crypto_skcipher_ctx(crypto_skcipher_reqtfm(req));
 	struct zx_sk_reqctx *rctx = skcipher_request_ctx(req);
-	struct zx_ipsec_dev *zdev = zx_gdev;
+	unsigned int thresh = READ_ONCE(small_thresh);
+	int ret;
 
 	if (!req->cryptlen)
 		return 0;
 	if (ctx->alg != ZX_ALG_AES_CTR && !IS_ALIGNED(req->cryptlen, AES_BLOCK_SIZE))
 		return -EINVAL;
-	if (!zdev || READ_ONCE(zdev->failed) ||
-	    req->cryptlen > ZX_MAX_DATA || req->cryptlen < small_thresh)
+	if (req->cryptlen > ZX_MAX_DATA || req->cryptlen < thresh)
 		return zx_sk_fallback(req, decrypt);
 
 	rctx->kind = ZX_KIND_SKCIPHER;
 	rctx->decrypt = decrypt;
-	return zx_enqueue_hw(zdev, &req->base);
+	ret = zx_enqueue_hw_rcu(&req->base);
+	if (ret == -ENODEV)
+		return zx_sk_fallback(req, decrypt);
+	return ret;
 }
 
 static int zx_sk_encrypt(struct skcipher_request *req)
@@ -1229,8 +1274,7 @@ static int zx_aead_fallback(struct aead_request *req, bool decrypt)
 	struct zx_aead_ctx *ctx = crypto_aead_ctx(crypto_aead_reqtfm(req));
 	struct zx_aead_reqctx *rctx = aead_request_ctx(req);
 
-	if (zx_gdev)
-		atomic64_inc(&zx_gdev->stat_fallback);
+	zx_stat_inc_fallback();
 	aead_request_set_tfm(&rctx->fb_req, ctx->fallback);
 	aead_request_set_callback(&rctx->fb_req, req->base.flags,
 				  req->base.complete, req->base.data);
@@ -1243,20 +1287,25 @@ static int zx_gcm_setkey(struct crypto_aead *tfm, const u8 *key, unsigned int le
 {
 	struct zx_aead_ctx *ctx = crypto_aead_ctx(tfm);
 	unsigned int aes_len = len;
+	int ret;
 
 	if (ctx->kind == ZX_KIND_RFC4106) {
 		if (len < ZX_RFC4106_SALT_SIZE)
 			return -EINVAL;
 		aes_len = len - ZX_RFC4106_SALT_SIZE;
-		memcpy(ctx->salt, key + aes_len, ZX_RFC4106_SALT_SIZE);
 	}
 	if (aes_len != AES_KEYSIZE_128 && aes_len != AES_KEYSIZE_192 && aes_len != AES_KEYSIZE_256)
 		return -EINVAL;
-	memcpy(ctx->enc_key, key, aes_len);
-	ctx->keylen = aes_len;
 	crypto_aead_clear_flags(ctx->fallback, CRYPTO_TFM_REQ_MASK);
 	crypto_aead_set_flags(ctx->fallback, crypto_aead_get_flags(tfm) & CRYPTO_TFM_REQ_MASK);
-	return crypto_aead_setkey(ctx->fallback, key, len);
+	ret = crypto_aead_setkey(ctx->fallback, key, len);
+	if (ret)
+		return ret;
+	if (ctx->kind == ZX_KIND_RFC4106)
+		memcpy(ctx->salt, key + aes_len, ZX_RFC4106_SALT_SIZE);
+	memcpy(ctx->enc_key, key, aes_len);
+	ctx->keylen = aes_len;
+	return 0;
 }
 
 static int zx_gcm_setauthsize(struct crypto_aead *tfm, unsigned int authsize)
@@ -1281,17 +1330,27 @@ static int zx_authenc_setkey(struct crypto_aead *tfm, const u8 *key, unsigned in
 {
 	struct zx_aead_ctx *ctx = crypto_aead_ctx(tfm);
 	struct crypto_authenc_keys keys;
+	u8 dec_key[AES_MAX_KEY_SIZE];
 	int ret;
 
 	ret = crypto_authenc_extractkeys(&keys, key, len);
 	if (ret)
 		return ret;
-	ret = zx_aes_dec_seed(ctx->dec_key, keys.enckey, keys.enckeylen);
+	ret = zx_aes_dec_seed(dec_key, keys.enckey, keys.enckeylen);
 	if (ret) {
 		memzero_explicit(&keys, sizeof(keys));
 		return ret;
 	}
+	crypto_aead_clear_flags(ctx->fallback, CRYPTO_TFM_REQ_MASK);
+	crypto_aead_set_flags(ctx->fallback, crypto_aead_get_flags(tfm) & CRYPTO_TFM_REQ_MASK);
+	ret = crypto_aead_setkey(ctx->fallback, key, len);
+	if (ret) {
+		memzero_explicit(dec_key, sizeof(dec_key));
+		memzero_explicit(&keys, sizeof(keys));
+		return ret;
+	}
 	memcpy(ctx->enc_key, keys.enckey, keys.enckeylen);
+	memcpy(ctx->dec_key, dec_key, keys.enckeylen);
 	ctx->keylen = keys.enckeylen;
 	if (keys.authkeylen <= ZX_MAX_HMAC_KEY) {
 		memcpy(ctx->auth_key, keys.authkey, keys.authkeylen);
@@ -1299,11 +1358,9 @@ static int zx_authenc_setkey(struct crypto_aead *tfm, const u8 *key, unsigned in
 	} else {
 		ctx->auth_keylen = 0; /* force software fallback */
 	}
+	memzero_explicit(dec_key, sizeof(dec_key));
 	memzero_explicit(&keys, sizeof(keys));
-
-	crypto_aead_clear_flags(ctx->fallback, CRYPTO_TFM_REQ_MASK);
-	crypto_aead_set_flags(ctx->fallback, crypto_aead_get_flags(tfm) & CRYPTO_TFM_REQ_MASK);
-	return crypto_aead_setkey(ctx->fallback, key, len);
+	return 0;
 }
 
 static int zx_authenc_setauthsize(struct crypto_aead *tfm, unsigned int authsize)
@@ -1320,9 +1377,11 @@ static int zx_aead_crypt(struct aead_request *req, bool decrypt)
 	struct crypto_aead *tfm = crypto_aead_reqtfm(req);
 	struct zx_aead_ctx *ctx = crypto_aead_ctx(tfm);
 	struct zx_aead_reqctx *rctx = aead_request_ctx(req);
-	struct zx_ipsec_dev *zdev = zx_gdev;
 	unsigned int authsize = crypto_aead_authsize(tfm);
+	unsigned int thresh = READ_ONCE(small_thresh);
+	bool trunc_ok = READ_ONCE(hw_trunc_auth);
 	unsigned int cryptlen;
+	int ret;
 
 	if (decrypt && req->cryptlen < authsize)
 		return -EINVAL;
@@ -1331,7 +1390,7 @@ static int zx_aead_crypt(struct aead_request *req, bool decrypt)
 	if (ctx->kind == ZX_KIND_RFC4106 && req->assoclen != 16 && req->assoclen != 20)
 		return -EINVAL;
 
-	if (!zdev || READ_ONCE(zdev->failed) || cryptlen == 0 || cryptlen < small_thresh)
+	if (cryptlen == 0 || cryptlen < thresh)
 		return zx_aead_fallback(req, decrypt);
 
 	if (ctx->kind == ZX_KIND_GCM || ctx->kind == ZX_KIND_RFC4106) {
@@ -1344,16 +1403,19 @@ static int zx_aead_crypt(struct aead_request *req, bool decrypt)
 	} else {
 		if (!IS_ALIGNED(cryptlen, AES_BLOCK_SIZE))
 			return -EINVAL;
-		if (!ctx->auth_keylen || req->assoclen == 0 ||
+		if (!ctx->auth_keylen || req->assoclen == 0 || authsize == 0 ||
 		    req->assoclen > ZX_MAX_DATA || req->cryptlen > ZX_MAX_DATA ||
-		    (!hw_trunc_auth && authsize != ctx->digest_size) ||
+		    (!trunc_ok && authsize != ctx->digest_size) ||
 		    req->assoclen + req->cryptlen + authsize > ZX_MAX_DATA)
 			return zx_aead_fallback(req, decrypt);
 	}
 
 	rctx->kind = ctx->kind;
 	rctx->decrypt = decrypt;
-	return zx_enqueue_hw(zdev, &req->base);
+	ret = zx_enqueue_hw_rcu(&req->base);
+	if (ret == -ENODEV)
+		return zx_aead_fallback(req, decrypt);
+	return ret;
 }
 
 static int zx_aead_encrypt(struct aead_request *req) { return zx_aead_crypt(req, false); }
@@ -1450,7 +1512,7 @@ static struct aead_alg zx_aead_algs[] = {
 		.base = {
 			.cra_name = "authenc(hmac(sha256),cbc(aes))",
 			.cra_driver_name = "authenc-hmac-sha256-cbc-aes-zx279133",
-			.cra_priority = 3000,
+			.cra_priority = 4000,
 			.cra_flags = CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK,
 			.cra_blocksize = AES_BLOCK_SIZE,
 			.cra_ctxsize = sizeof(struct zx_aead_ctx),
@@ -1469,7 +1531,7 @@ static struct aead_alg zx_aead_algs[] = {
 		.base = {
 			.cra_name = "authenc(hmac(sha1),cbc(aes))",
 			.cra_driver_name = "authenc-hmac-sha1-cbc-aes-zx279133",
-			.cra_priority = 3000,
+			.cra_priority = 4000,
 			.cra_flags = CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK,
 			.cra_blocksize = AES_BLOCK_SIZE,
 			.cra_ctxsize = sizeof(struct zx_aead_ctx),
@@ -1558,15 +1620,18 @@ static int zx_hmac_digest(struct ahash_request *req)
 {
 	struct zx_hmac_ctx *ctx = crypto_ahash_ctx(crypto_ahash_reqtfm(req));
 	struct zx_hmac_reqctx *rctx = ahash_request_ctx(req);
-	struct zx_ipsec_dev *zdev = zx_gdev;
+	unsigned int thresh = READ_ONCE(small_thresh);
 
-	if (zdev && !READ_ONCE(zdev->failed) && ctx->key_hw_ok &&
-	    req->nbytes > 0 && req->nbytes <= ZX_MAX_DATA && req->nbytes >= small_thresh) {
+	if (ctx->key_hw_ok &&
+	    req->nbytes > 0 && req->nbytes <= ZX_MAX_DATA && req->nbytes >= thresh) {
+		int ret;
+
 		rctx->kind = ZX_KIND_HMAC;
-		return zx_enqueue_hw(zdev, &req->base);
+		ret = zx_enqueue_hw_rcu(&req->base);
+		if (ret != -ENODEV)
+			return ret;
 	}
-	if (zdev)
-		atomic64_inc(&zdev->stat_fallback);
+	zx_stat_inc_fallback();
 	return zx_hmac_init(req) ?: zx_hmac_finup(req);
 }
 
@@ -1659,7 +1724,86 @@ static int zx_stats_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(zx_stats);
 
-/* ---- Platform driver probe / remove ---- */
+/* ---- Platform driver probe / remove / shutdown ---- */
+
+static void zx_ipsec_quiesce(struct zx_ipsec_dev *zdev, const char *reason,
+			     bool free_irq_line)
+{
+	LIST_HEAD(fail_list);
+	unsigned long flags;
+
+	/* Stop new lookups via zx_gdev and wait for active RCU readers to exit. */
+	RCU_INIT_POINTER(zx_gdev, NULL);
+	synchronize_rcu();
+
+	/* Block new HW submissions, IRQ re-enables, and work re-arming. */
+	spin_lock_bh(&zdev->lock);
+	WRITE_ONCE(zdev->stopping, true);
+	spin_lock_irqsave(&zdev->irq_lock, flags);
+	zdev->irq_masked = true;
+	writel(0, zdev->qc + ZX_QC_PD_IRQ_EN);
+	(void)readl(zdev->qc + ZX_QC_PD_IRQ_EN);
+	spin_unlock_irqrestore(&zdev->irq_lock, flags);
+	spin_unlock_bh(&zdev->lock);
+
+	if (free_irq_line)
+		free_irq(zdev->irq, zdev);
+	else
+		disable_irq(zdev->irq);
+
+	cancel_work_sync(&zdev->done_work);
+	cancel_delayed_work_sync(&zdev->wd_work);
+
+	/*
+	 * Give genuinely in-flight HW jobs a brief window to finish cleanly so
+	 * the engine can reset cleanly, then fail any remaining in-flight or
+	 * queued requests so no caller hangs forever.
+	 */
+	spin_lock_bh(&zdev->lock);
+	if (!zdev->failed && zdev->in_flight) {
+		unsigned long deadline = jiffies + msecs_to_jiffies(50);
+
+		while (zdev->in_flight && time_before(jiffies, deadline)) {
+			unsigned int cnt = 0;
+
+			zx_drain_dir_locked(zdev, false, zdev->wdone_reqs,
+					    zdev->wdone_errs, &cnt, ZX_DONE_CAP,
+					    &fail_list);
+			zx_drain_dir_locked(zdev, true, zdev->wdone_reqs,
+					    zdev->wdone_errs, &cnt, ZX_DONE_CAP,
+					    &fail_list);
+			if (cnt) {
+				spin_unlock_bh(&zdev->lock);
+				zx_fire_completions(zdev->wdone_reqs,
+						    zdev->wdone_errs, cnt, NULL);
+				spin_lock_bh(&zdev->lock);
+			} else if (zdev->in_flight && !zdev->failed) {
+				spin_unlock_bh(&zdev->lock);
+				usleep_range(50, 100);
+				spin_lock_bh(&zdev->lock);
+			}
+		}
+	}
+	if (zdev->in_flight) {
+		zx_fail_engine_locked(zdev, reason, &fail_list);
+	} else {
+		struct crypto_async_request *areq;
+
+		while ((areq = crypto_dequeue_request(&zdev->queue)) != NULL)
+			list_add_tail(&areq->list, &fail_list);
+	}
+	spin_unlock_bh(&zdev->lock);
+
+	zx_fire_completions(NULL, NULL, 0, &fail_list);
+}
+
+static bool zx_ipsec_clean_reset(struct zx_ipsec_dev *zdev)
+{
+	return !READ_ONCE(zdev->failed) && !zx_hw_queues_busy(zdev->qc) &&
+	       !zx_reset_pulse(zdev->rst) && !readl(zdev->qc) &&
+	       !readl(zdev->btll + ZX_BTLL_TOP_CTRL) &&
+	       !readl(zdev->sec + ZX_SEC_CTRL);
+}
 
 static int zx_ipsec_probe(struct platform_device *pdev)
 {
@@ -1668,7 +1812,7 @@ static int zx_ipsec_probe(struct platform_device *pdev)
 	struct resource *res;
 	int ret;
 
-	if (zx_gdev)
+	if (rcu_access_pointer(zx_gdev))
 		return -EBUSY;
 
 	zdev = devm_kzalloc(dev, sizeof(*zdev), GFP_KERNEL);
@@ -1744,7 +1888,7 @@ static int zx_ipsec_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_reset;
 
-	zx_gdev = zdev;
+	rcu_assign_pointer(zx_gdev, zdev);
 	platform_set_drvdata(pdev, zdev);
 	writel(0xf, zdev->qc + ZX_QC_PD_IRQ_EN);
 
@@ -1775,11 +1919,11 @@ err_unreg_aead:
 err_unreg_sk:
 	crypto_unregister_skciphers(zx_sk_algs, ARRAY_SIZE(zx_sk_algs));
 err_irq:
-	writel(0, zdev->qc + ZX_QC_PD_IRQ_EN);
-	free_irq(zdev->irq, zdev);
-	zx_gdev = NULL;
+	zx_ipsec_quiesce(zdev, "probe rollback", true);
 err_reset:
-	zx_reset_pulse(zdev->rst);
+	if (!zx_ipsec_clean_reset(zdev))
+		goto err_quarantine;
+	memzero_explicit(zdev->arena, SZ_2M);
 err_dma:
 	dma_free_coherent(dev, SZ_2M, zdev->arena, zdev->dma);
 err_clk:
@@ -1787,8 +1931,8 @@ err_clk:
 	return ret;
 
 err_quarantine:
-	/* Selftest submitted DMA and failed: quarantine arena & clocks until power cycle. */
-	dev_err(dev, "quarantining 2 MiB DMA arena after failed self-test\n");
+	/* Selftest or rollback could not verify clean reset: quarantine arena & clocks. */
+	dev_err(dev, "quarantining 2 MiB DMA arena after unverified engine reset\n");
 	return ret;
 }
 
@@ -1806,22 +1950,28 @@ static void zx_ipsec_remove(struct platform_device *pdev)
 	if (zdev->registered_sk)
 		crypto_unregister_skciphers(zx_sk_algs, ARRAY_SIZE(zx_sk_algs));
 
-	zx_gdev = NULL;
-	writel(0, zdev->qc + ZX_QC_PD_IRQ_EN);
-	readl(zdev->qc + ZX_QC_PD_IRQ_EN);
-	free_irq(zdev->irq, zdev);
-	cancel_work_sync(&zdev->done_work);
-	cancel_delayed_work_sync(&zdev->wd_work);
+	zx_ipsec_quiesce(zdev, "driver remove", true);
 
-	if (!READ_ONCE(zdev->failed) && !zx_hw_queues_busy(zdev->qc) &&
-	    !zx_reset_pulse(zdev->rst) && !readl(zdev->qc) &&
-	    !readl(zdev->btll + ZX_BTLL_TOP_CTRL) && !readl(zdev->sec + ZX_SEC_CTRL)) {
+	if (zx_ipsec_clean_reset(zdev)) {
 		memzero_explicit(zdev->arena, SZ_2M);
 		dma_free_coherent(zdev->dev, SZ_2M, zdev->arena, zdev->dma);
 		clk_bulk_disable_unprepare(ARRAY_SIZE(zdev->clocks), zdev->clocks);
 	} else {
 		dev_err(zdev->dev, "cannot verify clean reset on remove; retaining DMA arena\n");
 	}
+}
+
+static void zx_ipsec_shutdown(struct platform_device *pdev)
+{
+	struct zx_ipsec_dev *zdev = platform_get_drvdata(pdev);
+
+	if (!zdev)
+		return;
+	zx_ipsec_quiesce(zdev, "system shutdown", false);
+	if (!zx_hw_queues_busy(zdev->qc))
+		(void)zx_reset_pulse(zdev->rst);
+	else
+		(void)reset_control_assert(zdev->rst);
 }
 
 static const struct of_device_id zx_ipsec_of_match[] = {
@@ -1833,9 +1983,11 @@ MODULE_DEVICE_TABLE(of, zx_ipsec_of_match);
 static struct platform_driver zx_ipsec_driver = {
 	.probe = zx_ipsec_probe,
 	.remove = zx_ipsec_remove,
+	.shutdown = zx_ipsec_shutdown,
 	.driver = {
 		.name = "zx279133-ipsec",
 		.of_match_table = zx_ipsec_of_match,
+		.suppress_bind_attrs = true,
 	},
 };
 module_platform_driver(zx_ipsec_driver);

@@ -123,6 +123,16 @@
         { "root": "tree", "path": "drivers/net/ethernet/zte/zx279133-np.c" },
         { "root": "repo", "path": "kernel-patches/7.3-local/310-sk-9132-onu-rx-hash.patch" }
       ]
+    },
+    {
+      "label": "slice 15: the ZX279133 hardware IPsec crypto engine",
+      "needle": "authenc-hmac-sha256-cbc-aes-zx279133",
+      "why": "the 32-slot async ZX279133 hardware IPsec Crypto API driver introduced by patch 550 and zx279133-ipsec.c",
+      "sources": [
+        { "root": "tree", "path": "drivers/crypto/zx279133-ipsec.c" },
+        { "root": "board", "path": "drivers/crypto/zx279133-ipsec.c" },
+        { "root": "repo", "path": "kernel-overlays-73/drivers/crypto/zx279133-ipsec.c" }
+      ]
     }
   ]
 }

@@ -27,12 +27,14 @@ import argparse
 import sys
 from pathlib import Path
 
-# The four driver objects this line pins to =y, one per CONFIG symbol:
+# The required built-in ZTE driver objects pinned to =y, one per CONFIG symbol:
 #
 #   CONFIG_ZTE_ZX279133_ETH           -> npu.o
-#   CONFIG_ZTE_ZX279133_LAN_CONDUIT  -> zx279133-lan-conduit.o
+#   CONFIG_ZTE_ZX279133_LAN_CONDUIT   -> zx279133-lan-conduit.o
 #   CONFIG_ZTE_ZX279133_SWITCH        -> zx279133-switch.o
 #   CONFIG_ZTE_ZX279133_FNOFFLOAD     -> fnoffload.o
+#   CONFIG_ZTE_ZX279133_PON_HW        -> zx279133-pon-hw.o
+#   CONFIG_CRYPTO_DEV_ZX279133_IPSEC  -> zx279133-ipsec.o (or zx279133-ipsec-kat.o in KAT builds)
 #
 # The names are the ones the kernel's Makefile gives them, without the
 # .o suffix.
@@ -41,7 +43,10 @@ DRIVER_OBJECTS = (
     "zx279133-lan-conduit",
     "zx279133-switch",
     "fnoffload",
+    "zx279133-pon-hw",
 )
+IPSEC_OBJECT = "zx279133-ipsec"
+IPSEC_KAT_OBJECT = "zx279133-ipsec-kat"
 
 
 def objects_in(path):
@@ -71,6 +76,8 @@ def main(argv=None):
 
     found = objects_in(args.list)
     missing = [o for o in DRIVER_OBJECTS if o not in found]
+    if IPSEC_OBJECT not in found and IPSEC_KAT_OBJECT not in found:
+        missing.append(IPSEC_OBJECT)
     if missing:
         print("FAIL  these driver objects are not in %s: %s"
               % (args.list, ", ".join(missing)))
@@ -82,7 +89,7 @@ def main(argv=None):
                 print("        %s" % name)
         return 1
 
-    print("PASS  %s names all four driver objects" % args.list)
+    print("PASS  %s names all required built-in driver objects" % args.list)
     return 0
 
 
