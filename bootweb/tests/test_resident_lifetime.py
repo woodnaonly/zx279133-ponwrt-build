@@ -100,7 +100,7 @@ int main(void) {
         self.assertIn("#else\n#define BW_RESIDENT_SERVICE_MAX_MS 180000u", source)
         self.assertIn("duration=BW_RESIDENT_SERVICE_MAX_MS", source)
         self.assertIn("duration>BW_RESIDENT_SERVICE_MAX_MS", source)
-        self.assertIn("duration_text[8]", source)  # seven digits plus NUL
+        self.assertIn("duration_text[16]", source)  # bounded decimal buffer plus NUL
         adapter = (ROOT / "adapter/vendor_resident.c").read_text(encoding="utf-8")
         self.assertIn("(BW_NATIVE_CONTINUOUS_POWER?1800000u:180000u)", adapter)
         self.assertIn("duration>BW_RESIDENT_SERVICE_MAX_MS", adapter)

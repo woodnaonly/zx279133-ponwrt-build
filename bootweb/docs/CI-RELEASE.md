@@ -12,7 +12,7 @@
 
 ## 校验和安装边界
 
-先核对下载文件的 `sha256sums-bootweb`。配套工具包带有 `toolkit-sha256sums`，可核对解包后的每个文件。Actions artifact 下载有 ZIP 外壳；Release Assets 可直接下载候选 tar 和配套 tgz。
+先核对下载文件的 `sha256sums-bootweb`。配套工具包带有 `toolkit-sha256sums`，可核对解包后的每个文件。候选包由 `.github/workflows/build-sk-d840n-73.yml` 的 `bootweb` 作业（push 自动触发，或手动触发时勾选布尔输入 `bootweb`）产出，并通过 Actions artifact `sk-d840n-bootweb-native241` 提供下载（下载自带 ZIP 外壳，不发布到 GitHub Releases）。
 
 CI 使用公开基底、固定依赖及静态 Reset 配置，完成离线测试、指令审计和同一份生产 C 校验器检查。CI 不接触设备，不读取私人备份，不生成安装器或安装授权；清单中的 `flashable_release`、`hardware_acceptance_complete`、`installation_authorized` 均为 `false`。静态 Reset 配置不是实体按键验收报告。
 

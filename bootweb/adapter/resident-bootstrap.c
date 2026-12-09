@@ -205,12 +205,17 @@ int bw_resident_dispatch(void *command,int flags,int argc,char *const argv[]) {
         inner[1]=trial?argv[2]:0;
 #endif
         {
-            static char duration_text[8];unsigned n=0,j;uint64_t value=duration;
-            do {duration_text[n++]=(char)('0'+value%10);value/=10;}while(value);
-            for(j=0;j<n/2;j++){char t=duration_text[j];duration_text[j]=duration_text[n-j-1];duration_text[n-j-1]=t;}
-            duration_text[n]=0;inner[2]=duration_text;
+            static char duration_text[16];unsigned n=0,j;uint64_t value=duration;
+            do {
+                if(n>=sizeof(duration_text)-1){rc=1;break;}
+                duration_text[n++]=(char)('0'+value%10);value/=10;
+            }while(value);
+            if(!value) {
+                for(j=0;j<n/2;j++){char t=duration_text[j];duration_text[j]=duration_text[n-j-1];duration_text[n-j-1]=t;}
+                duration_text[n]=0;inner[2]=duration_text;
+                rc=((int (*)(void *,int,int,char *const []))0x89000000u)(record,0,3,inner);
+            }
         }
-        rc=((int (*)(void *,int,int,char *const []))0x89000000u)(record,0,3,inner);
 #ifdef BW_RESIDENT_NATIVE241_SERVICE
         if(rc==BW_ENTRY_REQUEST_REBOOT){reboot=1;rc=0;}
 #endif

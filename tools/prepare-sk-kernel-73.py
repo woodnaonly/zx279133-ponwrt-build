@@ -377,13 +377,15 @@ def apply_one_patch(tree, origin, name, payload, env):
     check = subprocess.run(
         ["git", "-c", "core.autocrlf=false", "-C", str(tree), "apply",
          "--check", "--whitespace=nowarn", patch_rel],
-        capture_output=True, text=True, cwd=str(tree), env=env)
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        cwd=str(tree), env=env)
     if check.returncode != 0:
         raise ValueError(f"{origin}/{name} does not apply cleanly:\n{check.stderr.strip()}")
     run = subprocess.run(
         ["git", "-c", "core.autocrlf=false", "-C", str(tree), "apply",
          "--verbose", "--whitespace=nowarn", patch_rel],
-        capture_output=True, text=True, cwd=str(tree), env=env)
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        cwd=str(tree), env=env)
     if run.returncode != 0:
         raise ValueError(f"{origin}/{name} failed to apply:\n{run.stderr.strip()}")
     # git says it out loud when it drops a patch file.  It says nothing

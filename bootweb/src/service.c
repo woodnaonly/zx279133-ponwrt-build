@@ -24,6 +24,21 @@ static int service_stopped(struct server *s) {return s->p->stop_requested&&s->p-
 static void append(struct output *o,const char *s) {
     while(*s) {if(o->n+1>=sizeof(o->data)){o->overflow=1;return;}o->data[o->n++]=*s++;}o->data[o->n]=0;
 }
+static void json_str(struct output *o,const char *s) {
+    static const char hex[]="0123456789abcdef";
+    if(!s)return;
+    while(*s) {
+        unsigned char c=(unsigned char)*s++;
+        if(c=='"'||c=='\\') {char esc[3]={'\\',(char)c,0};append(o,esc);}
+        else if(c=='\b') append(o,"\\b");
+        else if(c=='\f') append(o,"\\f");
+        else if(c=='\n') append(o,"\\n");
+        else if(c=='\r') append(o,"\\r");
+        else if(c=='\t') append(o,"\\t");
+        else if(c<0x20u) {char esc[7]={'\\','u','0','0',hex[c>>4],hex[c&15u],0};append(o,esc);}
+        else {char one[2]={(char)c,0};append(o,one);}
+    }
+}
 static void number(struct output *o,uint64_t n) {
     char tmp[21],one[2]={0,0};unsigned i=0;
     do {tmp[i++]=(char)('0'+n%10);n/=10;}while(n);
@@ -78,17 +93,18 @@ static void state(struct server *s,int fd,int code) {
         append(&o,"{\"board\":\"" BW_BOARD "\",\"mode\":\"native-resident\",\"notice\":\"ECC-verified resident image; updates require current backup and bounded power budget\",\"base\":\"");
     else append(&o,"{\"board\":\"" BW_BOARD "\",\"mode\":\"native-development\",\"notice\":\"DEVELOPMENT: hardware acceptance incomplete; not a flashable release\",\"base\":\"");
 #endif
-    append(&o,s->task.base);append(&o,"\",\"version\":\"");
-    append(&o,s->p->resident_version?s->p->resident_version:BW_VERSION);
+    json_str(&o,s->task.base);append(&o,"\",\"version\":\"");
+    json_str(&o,s->p->resident_version?s->p->resident_version:BW_VERSION);
     append(&o,"\",\"resident\":");append(&o,s->p->resident_version?"true":"false");
     append(&o,",\"vendor_abi_sha256\":\"");
-    append(&o,s->task.vendor_abi_sha256);append(&o,"\",\"installed_sha256\":\"");append(&o,s->task.base);
-    append(&o,"\",\"lock_reason\":\"");append(&o,lock_reason(s));append(&o,"\",\"layout\":\"");append(&o,layouts[s->task.layout]);
+    json_str(&o,s->task.vendor_abi_sha256);append(&o,"\",\"installed_sha256\":\"");json_str(&o,s->task.base);
+    append(&o,"\",\"lock_reason\":\"");json_str(&o,lock_reason(s));append(&o,"\",\"layout\":\"");json_str(&o,layouts[s->task.layout]);
     append(&o,"\",\"power_mode\":\"");append(&o,s->p->require_continuous_power?"continuous_required":"unchanged");
     append(&o,"\",\"update_bound_ms\":");number(&o,s->p->update_bound_ms);
-    append(&o,",\"token\":\"");append(&o,s->task.token);append(&o,"\",\"state\":\"");append(&o,states[s->task.state]);
-    append(&o,"\",\"id\":\"");number(&o,s->task.id);append(&o,"\",\"error\":\"");append(&o,s->task.error);
-    append(&o,"\",\"phase\":\"");append(&o,s->phase);append(&o,"\",\"done\":");number(&o,s->done);append(&o,",\"total\":");number(&o,s->total);
+    append(&o,",\"upload_capacity\":");number(&o,(uint64_t)s->task.capacity);
+    append(&o,",\"token\":\"");json_str(&o,s->task.token);append(&o,"\",\"state\":\"");json_str(&o,states[s->task.state]);
+    append(&o,"\",\"id\":\"");number(&o,s->task.id);append(&o,"\",\"error\":\"");json_str(&o,s->task.error);
+    append(&o,"\",\"phase\":\"");json_str(&o,s->phase);append(&o,"\",\"done\":");number(&o,s->done);append(&o,",\"total\":");number(&o,s->total);
     append(&o,",\"can_confirm\":");append(&o,enabled(s)?"true":"false");
 #ifdef BW_RAM_BACKUP
     append(&o,",\"can_backup\":true,\"can_finish_backup\":true,\"backup_format\":\"physical-ecc-v1\"");
@@ -102,11 +118,11 @@ static void state(struct server *s,int fd,int code) {
 #endif
     if(s->task.result.count) {
         append(&o,",\"result\":{\"kind\":\"");append(&o,s->task.result.kind==BW_SYSTEM?"system":"uboot");
-        append(&o,"\",\"sha256\":\"");append(&o,s->task.result.package_sha256);append(&o,"\",\"writes\":[");
+        append(&o,"\",\"sha256\":\"");json_str(&o,s->task.result.package_sha256);append(&o,"\",\"writes\":[");
         for(i=0;i<s->task.result.count;i++) {
             const struct bw_span *w=&s->task.result.writes[i];if(i)append(&o,",");
-            append(&o,"{\"name\":\"");append(&o,w->name);append(&o,"\",\"length\":");number(&o,w->length);
-            append(&o,",\"capacity\":");number(&o,w->capacity);append(&o,",\"sha256\":\"");append(&o,w->sha256);append(&o,"\"}");
+            append(&o,"{\"name\":\"");json_str(&o,w->name);append(&o,"\",\"length\":");number(&o,w->length);
+            append(&o,",\"capacity\":");number(&o,w->capacity);append(&o,",\"sha256\":\"");json_str(&o,w->sha256);append(&o,"\"}");
         }
         append(&o,"]}");
     }
@@ -115,7 +131,9 @@ static void state(struct server *s,int fd,int code) {
     else reply(s,fd,code,"application/json; charset=utf-8",o.data,o.n);
 }
 static void reject(struct server *s,int fd,const char *msg) {
-    struct output o;bw_zero(&o,sizeof(o));append(&o,"{\"error\":\"");append(&o,msg);append(&o,"\"}");reply(s,fd,409,"application/json",o.data,o.n);
+    struct output o;bw_zero(&o,sizeof(o));append(&o,"{\"error\":\"");json_str(&o,msg);append(&o,"\"}");
+    if(o.overflow) {const char fallback[]="{\"error\":\"error buffer limit\"}";reply(s,fd,409,"application/json",fallback,sizeof(fallback)-1);}
+    else reply(s,fd,409,"application/json",o.data,o.n);
 }
 static void serve_one(struct server *s,int fast) {
     char header[4096],error[BW_ERROR_SIZE],body[192];struct bw_request r;size_t n=0;int fd=s->p->accept(s->p->context);
@@ -137,8 +155,11 @@ static void serve_one(struct server *s,int fast) {
         else reject(s,fd,"GET route not allowed");
         goto close;
     }
-    if(fast||s->task.state==BW_QUEUED||s->task.state==BW_WRITING) {reject(s,fd,"task busy");goto close;}
     if(!bw_equal(r.token,s->task.token,65)) {reject(s,fd,"invalid request token");goto close;}
+    if((fast||s->task.state==BW_QUEUED||s->task.state==BW_WRITING)&&
+       !((s->task.state==BW_QUEUED||s->task.state==BW_WRITING)&&bw_string(r.path,"/api/confirm"))) {
+        reject(s,fd,"task busy");goto close;
+    }
 #ifdef BW_RAM_BACKUP
     if(bw_string(r.path,"/api/backup-finish")) {
         static const char result[]="{\"finished\":true,\"reboot\":false}";
@@ -183,11 +204,13 @@ static void serve_one(struct server *s,int fast) {
         if(service_stopped(s))goto close;
         bw_task_finish(&s->task);state(s,fd,s->task.state==BW_READY?200:409);
     } else if(bw_string(r.path,"/api/confirm")) {
-        size_t at=0,split=0,base_length;uint64_t id=0;int continuous;
-        if(!enabled(s)) {reject(s,fd,lock_reason(s));goto close;}
+        size_t at=0,split=0,base_length;uint64_t id=0;int continuous,accepted,rc;
+        char saved_error[BW_ERROR_SIZE];
+        accepted=s->task.state==BW_QUEUED||s->task.state==BW_WRITING||s->task.state==BW_SUCCESS;
+        if(!accepted&&!enabled(s)) {reject(s,fd,lock_reason(s));goto close;}
         if(r.length>=sizeof(body)||r.length<132) {reject(s,fd,"confirmation requires task / package / installed-image digests");goto close;}
-        while(at<r.length) {int z;if(s->p->milliseconds(s->p->context)>=deadline)goto close;
-            z=s->p->recv(s->p->context,fd,body+at,(size_t)r.length-at,5000);if(z<=0||(size_t)z>r.length-at)goto close;at+=(size_t)z;}
+        while(at<r.length) {int z;if(service_stopped(s)||s->p->milliseconds(s->p->context)>=deadline)goto close;
+            z=s->p->recv(s->p->context,fd,body+at,(size_t)r.length-at,fast?50:5000);if(z<=0||(size_t)z>r.length-at)goto close;at+=(size_t)z;}
         while(split<at&&body[split]!='\n')split++;
         continuous=s->p->require_continuous_power&&s->task.result.kind==BW_SYSTEM;
         base_length=split+131;
@@ -197,7 +220,18 @@ static void serve_one(struct server *s,int fast) {
             reject(s,fd,continuous?"确认必须绑定任务、包、当前镜像并明确持续供电":"invalid confirmation body");goto close;
         }
         body[split+65]=0;body[base_length-1]=0;
-        if(bw_task_confirm_identity(&s->task,id,body+split+1,body+split+66,r.token))reject(s,fd,s->task.error);
+        if(accepted)bw_copy(saved_error,s->task.error,sizeof(saved_error));
+        rc=bw_task_confirm_identity(&s->task,id,body+split+1,body+split+66,r.token);
+        if(accepted) {
+            if(rc) {
+                bw_copy(error,s->task.error,sizeof(error));
+                bw_copy(s->task.error,saved_error,sizeof(s->task.error));
+                reject(s,fd,error);
+            } else {
+                bw_copy(s->task.error,saved_error,sizeof(s->task.error));
+                state(s,fd,202);
+            }
+        } else if(rc) reject(s,fd,s->task.error);
         else {s->task.continuous_power_confirmed=(uint32_t)continuous;state(s,fd,202);} /* execution is after close, even if reply disconnects */
     } else if(bw_string(r.path,"/api/cancel")&&r.length==0) {
         if(bw_task_cancel(&s->task,r.token))reject(s,fd,s->task.error);else state(s,fd,200);

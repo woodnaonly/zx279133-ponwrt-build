@@ -117,8 +117,10 @@ def alias_pins(nodes):
 
 def _reg(val):
     """A (base, size) pair from a reg property, 1+1 or 2+2 cells."""
+    if len(val) % 4 != 0:
+        return None
     c = list(struct.unpack(">%dI" % (len(val) // 4), val))
-    if len(c) >= 4:
+    if len(c) == 4:
         return ((c[0] << 32) | c[1], (c[2] << 32) | c[3])
     if len(c) == 2:
         return (c[0], c[1])
@@ -138,23 +140,33 @@ def reserved_map(nodes, seq):
     `no-map` is one the kernel will not use, and this has already bitten the project once
     (fe466ce: the ramoops address sat inside where the loader had just placed the kernel).
     """
+    CARVE.clear()
+    RAM.clear()
     problems = 0
     for n in nodes:
         if n["name"].split("@")[0] == "memory" and "device_type" in n["props"]:
-            r = _reg(n["props"].get("reg", b""))
+            reg = n["props"].get("reg")
+            r = _reg(reg) if reg is not None else None
             if r:
                 RAM.append(r)
+            else:
+                print("ERROR: malformed or missing reg on memory node %s" % n["name"])
+                problems += 1
     rm = [n for n in nodes if n["name"].split("@")[0] == "reserved-memory"]
     if not rm:
-        print("no reserved-memory node: the whole of DRAM is usable")
-        return 0
+        print("ERROR: missing reserved-memory node - cannot verify DRAM carveouts")
+        return problems + 1
     parent = rm[0]["path"] + "/"
     for n in nodes:
         p = n["path"]
         if not p.startswith(parent) or p.count("/") != parent.count("/"):
             continue
-        r = _reg(n["props"].get("reg", b""))
+        if "reg" not in n["props"]:
+            continue
+        r = _reg(n["props"]["reg"])
         if not r:
+            print("ERROR: malformed reg on reserved-memory child %s" % n["name"])
+            problems += 1
             continue
         nomap = "no-map" in n["props"]
         CARVE.append((r[0], r[1], nomap, n["name"]))
@@ -174,26 +186,43 @@ def reserved_map(nodes, seq):
 
 def check_uimage(path):
     """ih_load..ih_load+Image size against the carveouts - the placement bootm honours."""
-    u = open(path, "rb").read()
+    with open(path, "rb") as fh:
+        u = fh.read()
+    if len(u) < 64:
+        print("  ERROR uimage %s is truncated (%d B)" % (path, len(u)))
+        return 1
     magic, _h, _t, dsize, load, ep, _d = struct.unpack(">7I", u[:28])
     if magic != 0x27051956:
-        print("  uimage    %s is not a legacy uImage (%08x) - not checked" % (path, magic))
-        return 0
-    body = u[64:64 + dsize] if dsize else u[64:]
+        print("  ERROR uimage %s is not a legacy uImage (magic %08x)" % (path, magic))
+        return 1
+    if dsize == 0 or 64 + dsize > len(u):
+        print("  ERROR uimage %s has invalid payload size (%d B in %d B file)" % (path, dsize, len(u)))
+        return 1
+    body = u[64:64 + dsize]
     try:
         img = gzip.decompress(body)
-        span = struct.unpack("<2Q", img[0x08:0x18])   # text_offset, image_size
-        need = span[0] + span[1]
-    except Exception:
-        need = dsize
+    except Exception as exc:
+        print("  ERROR uimage %s gzip decompress failed: %s" % (path, exc))
+        return 1
+    if len(img) < 0x40 or img[0x38:0x3c] != b"ARM\x64":
+        print("  ERROR uimage %s does not decompress to a valid ARM64 Image" % path)
+        return 1
+    span = struct.unpack("<2Q", img[0x08:0x18])   # text_offset, image_size
+    if span[1] == 0:
+        print("  ERROR uimage %s ARM64 Image header has zero image_size" % path)
+        return 1
+    need = span[0] + span[1]
     print("  uimage    ih_load=0x%x ih_ep=0x%x, arm64 Image needs %d B there" % (load, ep, need))
     hit = [c for c in CARVE if c[2] and not (load + need <= c[0] or load >= c[0] + c[1])]
-    inram = any(load >= b and load + need <= b + s for b, s in RAM) if RAM else None
+    if not RAM:
+        print("  ERROR kernel placement cannot be verified: no memory node in DTB")
+        return len(hit) + 1
+    inram = any(load >= b and load + need <= b + s for b, s in RAM)
     print("  kernel placement 0x%09x..0x%09x: %s%s" % (
         load, load + need,
         "CLASH with " + ",".join(h[3] for h in hit) if hit else "clear of the no-map ranges",
-        "" if inram is None else ("; inside the memory node" if inram else "; OUTSIDE the memory node")))
-    return len(hit) + (0 if inram is not False else 1)
+        "; inside the memory node" if inram else "; OUTSIDE the memory node"))
+    return len(hit) + (0 if inram else 1)
 
 
 def main():
@@ -222,13 +251,19 @@ def main():
         label = n["props"].get("label", b"?\0").split(b"\0")[0].decode()
         # #address-cells/#size-cells are 2/2 in this tree, so each value is two BE 32-bit
         # cells; the high cell is zero for every offset and size on this 256 MiB part.
+        if len(reg) % 4 != 0:
+            print("ERROR: malformed reg length (%d B) on %s" % (len(reg), n["name"]))
+            bad += 1
+            continue
         cells = list(struct.unpack(">%dI" % (len(reg) // 4), reg))
         if len(cells) == 4:
             off, size = (cells[0] << 32) | cells[1], (cells[2] << 32) | cells[3]
         elif len(cells) == 2:
             off, size = cells
         else:
-            off, size = -1, -1
+            print("ERROR: malformed reg (%d cells) on %s" % (len(cells), n["name"]))
+            bad += 1
+            continue
         idx = pins.get(parts[i], i)
         if parts[i] not in pins:
             unpinned += 1
@@ -248,7 +283,10 @@ def main():
     # Unconditional, because this is the constraint a reordered node list breaks in silence:
     # the installed U-Boot always boots with root=/dev/mtdblock5.
     roots = [r for r in seq if r[0] == "root"]
-    if roots:
+    if not roots:
+        print("ERROR: missing 'root' partition - U-Boot hard-codes root=/dev/mtdblock5")
+        bad += 1
+    else:
         i = roots[0][3]
         print("root is /dev/mtdblock%d - U-Boot's bootargs hard-code 5, so %s" %
               (i, "OK" if i == 5 else "THIS IMAGE PANICS ON THE ROOT MOUNT"))

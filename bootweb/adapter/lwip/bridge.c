@@ -144,14 +144,16 @@ static void close_stream(void *unused,int fd) {
     if(c->pcb&&!stopped()&&!net.fault) {
         /* tcp_close with unread RX bytes sends RST, which can erase a valid
          * 409 response at the client. Half-close TX first, credit/discard RX,
-         * then allow at most 200 ms / 256 KiB for the peer's remaining body.
-         * Both bounds and the absolute service deadline apply to this drain. */
+         * then allow at most 200 ms (or 25 ms during progress_io) / 256 KiB
+         * for the peer's remaining body. Both bounds and the absolute service
+         * deadline apply to this drain. */
+        u32_t drain_ms=net.platform&&net.platform->progress_io?25u:CLOSE_DRAIN_MS;
         c->state=4;c->discarded=c->count;
         if(c->count)tcp_recved(c->pcb,(u16_t)c->count);
         c->head=c->count=0;
         if(tcp_shutdown(c->pcb,0,1)==ERR_OK) {
             while(c->pcb&&!c->eof&&!net.fault&&!stopped()&&
-                  c->discarded<CLOSE_DRAIN_BYTES&&(u32_t)(sys_now()-start)<CLOSE_DRAIN_MS)pump(unused);
+                  c->discarded<CLOSE_DRAIN_BYTES&&(u32_t)(sys_now()-start)<drain_ms)pump(unused);
         }
     }
     pcb=c->pcb;

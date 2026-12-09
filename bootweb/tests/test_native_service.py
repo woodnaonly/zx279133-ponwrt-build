@@ -270,6 +270,8 @@ class NativeServiceTests(unittest.TestCase):
         transport.add("GET", "/api/state")
         transport.add("POST", "/api/reboot")
         transport.add("POST", "/api/confirm", confirm)
+        transport.add("POST", "/api/confirm", "1\n" + ("0" * 64) + "\n" + self.lib.bw_base_hash().decode() + "\n")
+        transport.add("POST", "/api/cancel")
 
         def progress(phase, done, total):
             if phase == "complete":
@@ -290,7 +292,9 @@ class NativeServiceTests(unittest.TestCase):
         replies = transport.responses
         self.assertEqual(replies[2]["body"]["state"], "writing")
         self.assertFalse(replies[2]["body"]["can_reboot"])
-        self.assertEqual([item["status"] for item in replies[3:5]], [409, 409])
+        self.assertEqual([item["status"] for item in replies[3:7]], [409, 202, 409, 409])
+        self.assertEqual(replies[4]["body"]["state"], "writing")
+        self.assertEqual(replies[4]["body"]["upload_capacity"], len(transport.upload))
         self.assertEqual(replies[-3]["body"]["state"], "success")
         self.assertEqual(replies[-2]["status"], 202)  # idempotent confirm, no replay
         self.assertEqual(replies[-1]["status"], 409)
@@ -404,6 +408,19 @@ class NativeServiceTests(unittest.TestCase):
         self.assertEqual(prepared,[True]);self.assertEqual(finished,[1])
         erases=[off for kind,off in io.nand.events if kind=="erase"]
         self.assertEqual(len(erases),len(set(erases)))
+
+    def test_state_exposes_upload_capacity_and_escapes_json_strings(self):
+        io = MemoryHTTP(self.lib, capabilities=0x7f)
+        reason = C.create_string_buffer(b'bad "quote" \\slash\nctrl\x07end')
+        callback = UPDATE_LOCK(lambda ctx, result: C.addressof(reason))
+        io.platform.update_lock = callback
+        io.add("GET", "/api/state")
+        io.add("POST", "/api/confirm", "1\n" + ("0" * 64) + "\n" + self.lib.bw_base_hash().decode() + "\n")
+        self.assertEqual(io.run(), 0)
+        self.assertEqual(io.responses[0]["body"]["upload_capacity"], len(io.upload))
+        self.assertEqual(io.responses[0]["body"]["lock_reason"], 'bad "quote" \\slash\nctrl\x07end')
+        self.assertEqual(io.responses[1]["status"], 409)
+        self.assertEqual(io.responses[1]["body"]["error"], 'bad "quote" \\slash\nctrl\x07end')
 
 
 if __name__ == "__main__":

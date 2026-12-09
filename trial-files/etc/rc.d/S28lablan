@@ -81,9 +81,10 @@
 #
 # /etc/labont names the ONT.  Everything in it is optional:
 #
-#	ont=192.168.1.1	the ONT's address
-#	ontport=lan4		the jack the ONT is in
-#	ontmac=			leave empty to learn it
+#	ONT=192.168.1.1		the ONT's address
+#	ONTPORT=lan4		the jack the ONT is in
+#	ONTNET=192.168.1	the subnet the ONT is in
+#	ONTMAC=			leave empty to learn it
 #
 # The work is done by a script of its own, in the background: the init
 # system waits for this one, and a script that never returns is a script
@@ -99,9 +100,14 @@ ONTMAC=""
 ONTNET=""
 BRIDGE=br-lan
 
+unset ont ontport ontmac ontnet
 if [ -f /etc/labont ]; then
 	. /etc/labont
 fi
+[ -n "${ont+x}" ] && ONT="$ont"
+[ -n "${ontport+x}" ] && ONTPORT="$ontport"
+[ -n "${ontmac+x}" ] && ONTMAC="$ontmac"
+[ -n "${ontnet+x}" ] && ONTNET="$ontnet"
 [ -n "$ONT" ] || exit 0
 
 # The subnet the ONT is in.  The clients get their addresses from it, and

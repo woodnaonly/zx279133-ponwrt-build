@@ -135,7 +135,7 @@ static int system_bound(const struct bw_result *r,uint64_t *out) {
 }
 static const char *update_lock(void *unused,const struct bw_result *r) {
     uint64_t bound;(void)unused;
-    if(resident.failed||resident.native.failed||bw_native_spi_failed())return "原生 ECC 或控制器错误，本次会话禁止重试";
+    if(resident.failed||resident.native.failed||resident.native.write_locked||bw_native_spi_failed())return "原生 ECC 或控制器错误，本次会话禁止重试";
     if(!resident.backup_valid)return "缺少当前 boot 和原厂参数的 ECC 备份";
     if(resident.prepared)return "本次会话已有执行任务，禁止再次写入";
     if(r->kind==BW_UBOOT)return "本版本仅开放系统更新，网页自刷 U-Boot 未解锁";

@@ -107,7 +107,8 @@ def repo_tests():
         t = os.path.join(REPO, name)
         if not os.path.exists(t):
             continue
-        r = subprocess.run([sys.executable, t], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, t], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
         if r.returncode != 0:
             print("prepush: %s failed" % name)
             print(r.stdout)
@@ -304,14 +305,18 @@ def overlay_modes_check():
     """
     try:
         r = subprocess.run(["git", "-C", REPO, "ls-files", "-s",
-                            "overlays", "trial-files"],
-                           capture_output=True, text=True)
-    except Exception:
-        return 0
+                            "overlays", "overlays-73", "trial-files"],
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+    except Exception as exc:
+        print("prepush: the image's file modes could not be read - git failed: %s"
+              % exc)
+        return 1
     if r.returncode != 0:
-        print("prepush: the image's file modes were not read - git said "
-              "nothing about them")
-        return 0
+        detail = (r.stderr or "").strip()
+        print("prepush: the image's file modes were not read - git exited %d%s"
+              % (r.returncode, (": " + detail) if detail else ""))
+        return 1
     bad = 0
     for line in r.stdout.splitlines():
         parts = line.split(None, 3)
@@ -359,7 +364,8 @@ def use_before_decl_check():
     t = os.path.join(REPO, "tools", "check-c-use-before-decl.py")
     if not os.path.exists(t):
         return 0
-    r = subprocess.run([sys.executable, t, REPO], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, t, REPO], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
     sys.stdout.write(r.stdout)
     if r.returncode != 0:
         print("prepush: the overlay uses a name before it is declared")
@@ -383,7 +389,8 @@ def name_collision_check():
     t = os.path.join(REPO, "tools", "check-c-name-collision.py")
     if not os.path.exists(t):
         return 0
-    r = subprocess.run([sys.executable, t, REPO], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, t, REPO], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
     sys.stdout.write(r.stdout)
     if r.returncode != 0:
         print("prepush: the overlay defines a static function under a name "
@@ -398,7 +405,8 @@ def name_gates_selftest():
     t = os.path.join(REPO, "tools", "test-check-c-gates.py")
     if not os.path.exists(t):
         return 0
-    r = subprocess.run([sys.executable, t], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, t], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
     if r.returncode != 0:
         print("prepush: the name gates' own test failed")
         print(r.stdout)

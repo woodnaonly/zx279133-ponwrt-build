@@ -8,14 +8,12 @@ shipping different compression streams again.
 import argparse
 import gzip
 import hashlib
-import io
 import json
 from pathlib import Path
 import re
 import shutil
 import struct
 import subprocess
-import tarfile
 import zlib
 
 from sk_layout import inspect_layout
@@ -35,7 +33,78 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def fwtool_metadata(data):
+def crc32_linux(data):
+    """Linux/JFFS2 crc32(0, data): initial zero, no final complement."""
+    return (zlib.crc32(data, 0xFFFFFFFF) ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+
+def _octal(field, label):
+    digits = False
+    ended = False
+    value = 0
+    for byte in field:
+        if byte in (0, 32):
+            if digits:
+                ended = True
+            continue
+        require(not ended and 48 <= byte <= 55, f"invalid tar {label}")
+        value = value * 8 + (byte - 48)
+        digits = True
+    require(digits, f"invalid tar {label}")
+    return value
+
+
+def _parse_tar(data, end):
+    """Parse an uncompressed ustar sysupgrade tar strictly matching package.c."""
+    blobs = {}
+    dir_seen = 0
+    pos = 0
+    view = memoryview(data)
+    while pos <= end and end - pos >= 512:
+        header = data[pos:pos + 512]
+        if header == bytes(512):
+            require(end - pos >= 1024 and view[pos:end].tobytes() == bytes(end - pos),
+                    "truncated/concatenated tar end")
+            require(set(blobs) == {"CONTROL", *LIMITS}, "missing sysupgrade members")
+            return blobs
+        saved = _octal(header[148:156], "checksum")
+        actual = sum(header[:148]) + 8 * 32 + sum(header[156:512])
+        require(saved == actual, "tar header checksum mismatch")
+        require(header[257:262] == b"ustar" and header[262] in (0, 32) and
+                header[345:500] == bytes(155) and header[157:257] == bytes(100),
+                "unsupported tar format/prefix/link (no PAX/GNU extensions)")
+        nul = header.find(0, 0, 100)
+        require(0 < nul < 100 and header[nul:100] == bytes(100 - nul),
+                "invalid tar name/size")
+        member_name = header[:nul].decode("ascii", "strict")
+        size = _octal(header[124:136], "size")
+        typeflag = header[156]
+        pos += 512
+        require(size <= end - pos, "truncated archive payload")
+        if member_name in (PREFIX, PREFIX + "/"):
+            require(dir_seen == 0 and typeflag == ord("5") and size == 0,
+                    "duplicate/invalid archive directory")
+            dir_seen += 1
+        else:
+            name = member_name.removeprefix(PREFIX + "/")
+            require(member_name == PREFIX + "/" + name and
+                    name in {"CONTROL", *LIMITS},
+                    "unexpected archive member: " + member_name)
+            require(typeflag in (0, ord("0")), "not a regular file: " + name)
+            require(name not in blobs, "duplicate member: " + name)
+            capacity = LIMITS.get(name, 4096)
+            require(0 < size <= capacity,
+                    f"{name}: size={size} capacity={capacity}: empty or oversized")
+            blobs[name] = data[pos:pos + size]
+        padded = (size + 511) & ~511
+        require(padded <= end - pos and
+                data[pos + size:pos + padded] == bytes(padded - size),
+                "truncated/nonzero tar padding")
+        pos += padded
+    raise ValueError("tar has no complete end marker")
+
+
+def _fwtool_metadata(data):
     """Read fwtool's trailer chain, including any native signature chunk.
 
     fwtool's CRC starts at ~0 and has no final xor, unlike zlib's API. It
@@ -44,16 +113,19 @@ def fwtool_metadata(data):
     """
     end = len(data)
     signed = False
-    while end >= 16:
-        magic, crc, kind, size = struct.unpack(">IIB3xI", data[end - 16:end])
-        require(magic == 0x46577830, "missing fwtool metadata trailer")
+    chunks = 0
+    while end >= 16 and chunks < 4:
+        chunks += 1
+        magic, crc, kind, reserved, size = struct.unpack(">IIB3sI", data[end - 16:end])
+        require(magic == 0x46577830 and reserved == bytes(3),
+                "missing fwtool metadata trailer")
         require(16 <= size <= end, "invalid fwtool chunk size")
         actual = zlib.crc32(memoryview(data)[:end - 16]) ^ 0xFFFFFFFF
         require(actual == crc, "fwtool CRC mismatch")
         start = end - size
         if kind == 1:
             chunk = data[start:end - 16]
-            require(len(chunk) >= 8 and chunk[:4] == bytes(4),
+            require(len(chunk) >= 8 and chunk[:8] == bytes(8),
                     "invalid fwtool metadata header")
             metadata = json.loads(chunk[8:])
             require(metadata.get("metadata_version") == "1.1",
@@ -67,11 +139,16 @@ def fwtool_metadata(data):
             require(version.get("board") == BOARD and
                     version.get("target") == "zte/zx279133",
                     "wrong board/target in fwtool metadata")
-            return metadata, signed
-        require(kind == 0, "unknown fwtool chunk type")
+            return metadata, signed, start
+        require(kind == 0 and size <= 65536, "unknown fwtool chunk type")
         signed = True
         end = start
     raise ValueError("missing fwtool metadata")
+
+
+def fwtool_metadata(data):
+    metadata, signed, _ = _fwtool_metadata(data)
+    return metadata, signed
 
 
 def inspect_kernel(data, raw_kernel=None):
@@ -115,31 +192,20 @@ def inspect_kernel(data, raw_kernel=None):
 
 def inspect_image(image, raw_kernel=None):
     data = Path(image).read_bytes()
-    metadata, signed = fwtool_metadata(data)
-    blobs = {}
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
-        for member in archive:
-            if member.name.rstrip("/") == PREFIX and member.isdir():
-                continue
-            name = member.name.removeprefix(PREFIX + "/")
-            require(member.name == PREFIX + "/" + name and
-                    name in {"CONTROL", *LIMITS},
-                    "unexpected archive member: " + member.name)
-            require(name not in blobs, "duplicate member: " + name)
-            require(member.isfile(), "not a regular file: " + name)
-            capacity = LIMITS.get(name, 4096)
-            require(0 < member.size <= capacity,
-                    f"{name}: size={member.size} capacity={capacity}: empty or oversized")
-            blobs[name] = archive.extractfile(member).read()
-    require(set(blobs) == {"CONTROL", *LIMITS}, "missing sysupgrade members")
-    require(blobs["CONTROL"].strip() == ("BOARD=" + BOARD).encode(),
+    metadata, signed, tar_end = _fwtool_metadata(data)
+    blobs = _parse_tar(data, tar_end)
+    require(blobs["CONTROL"] == ("BOARD=" + BOARD + "\n").encode(),
             "wrong CONTROL board")
     kernel = inspect_kernel(blobs["kernel"], raw_kernel)
     dtb = blobs["dtb"]
     layout = inspect_layout(dtb)
-    require(len(blobs["root"]) <= layout["root_bytes"], "root image exceeds DTB capacity")
-    require(blobs["root"][:2] == bytes.fromhex("8519"),
+    root = blobs["root"]
+    require(len(root) <= layout["root_bytes"], "root image exceeds DTB capacity")
+    require(len(root) >= 12 and root[:2] == bytes.fromhex("8519"),
             "root is not a little-endian JFFS2 image")
+    totlen, hdr_crc = struct.unpack_from("<II", root, 4)
+    require(12 <= totlen <= len(root) and crc32_linux(root[:8]) == hdr_crc,
+            "invalid JFFS2 first-node header/CRC")
     report = {"image": str(image), "sizes": {k: len(blobs[k]) for k in LIMITS},
               "kernel": kernel, "metadata": metadata,
               "native_signature_present": signed, "layout": layout}
@@ -189,7 +255,7 @@ def main():
             export_image(image, args.export_dir, blobs)
         print(json.dumps(report, indent=2))
         return 0
-    except (ValueError, OSError, EOFError, tarfile.TarError,
+    except (ValueError, UnicodeError, OSError, EOFError,
             subprocess.CalledProcessError) as error:
         parser.exit(1, f"sysupgrade: {error}\n")
 

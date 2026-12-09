@@ -79,7 +79,7 @@ class Demo(socketserver.ThreadingTCPServer):
                     "notice": "仅本机演示：不会连接设备，不会读写真实 Flash；未完成实机验收。",
                     "token": self.token, "state": state, "id": str(self.task.id),
                     "error": self.task.error.decode(), "phase": self.phase,
-                    "done": self.done, "total": self.total,
+                    "done": self.done, "total": self.total, "upload_capacity": MAX_UPLOAD,
                     "can_confirm": self.nand is not None, "can_reboot": False,
                     "result": self.task.result.report() if self.task.result.count else None}
 

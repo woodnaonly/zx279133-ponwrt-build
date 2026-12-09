@@ -26,3 +26,5 @@ render(continuous);agree();assert.equal(element('confirm').disabled,true);
 element('powerAck').checked=true;vm.runInContext('buttons()',context);assert.equal(element('confirm').disabled,false);
 render({...continuous,done:1});assert.equal(element('powerAck').checked,true);
 render({...continuous,id:'3'});assert.equal(element('powerAck').checked,false);assert.equal(element('confirm').disabled,true);
+const ubootContinuous={...base,mode:'native-resident',power_mode:'continuous_required',result:{...base.result,kind:'uboot'}};
+render(ubootContinuous);agree();assert.equal(element('confirm').disabled,false);

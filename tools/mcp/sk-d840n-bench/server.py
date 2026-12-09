@@ -10,6 +10,7 @@ anything unless they are called with confirm=True.
 """
 
 import os
+import re
 import sys
 from typing import Optional, Union
 
@@ -23,6 +24,7 @@ import parsers                                  # noqa: E402
 
 
 DEBUGFS = "/sys/kernel/debug/zx279133-9132"
+_IFACE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,31}$")
 
 mcp = FastMCP("sk-d840n-bench")
 
@@ -205,12 +207,14 @@ def uboot_md(addr: str, words: str = "0x40") -> dict:
     refuses device addresses.
 
     Needs the board to be in the loader state."""
-    the = the_bench()
-    the.require_state("loader")
     address = _num(addr, "addr")
+    if address & 3:
+        raise ValueError("addr must be a multiple of four")
     count = _num(words, "words")
     if count < 1 or count > 1024:
         raise ValueError("words must be between 1 and 1024")
+    the = the_bench()
+    the.require_state("loader")
     # U-Boot's md prints four words to a line, so the last line of the dump
     # starts at this address.  Waiting for that line is what makes the
     # answer complete: waiting for the first line would cut the dump short.
@@ -244,7 +248,11 @@ def nppt_reg(offset: str) -> dict:
     0x - without it the driver reads the number as decimal.
 
     Needs the board to be in the kernel state."""
-    result = _kernel_call("reg %s" % _hex(_num(offset, "offset")),
+    at = _num(offset, "offset")
+    if at & 3:
+        raise ValueError("the offset must be a multiple of four: an unaligned "
+                         "read is an alignment fault and it takes the kernel down")
+    result = _kernel_call("reg %s" % _hex(at),
                           r"soc reg 0x[0-9a-f]{8} \(nppt \+0x[0-9a-f]{6}\) = 0x[0-9a-f]{8}")
     rows = parsers.parse_soc_reg(result.text)
     return {"ok": bool(rows), "registers": rows, "output": result.text}
@@ -291,6 +299,9 @@ def soc_read(addr: str, count: int = 1) -> dict:
 
     Needs the board to be in the kernel state."""
     address = _num(addr, "addr")
+    if address & 3:
+        raise ValueError("addr must be a multiple of four: an unaligned "
+                         "read is an alignment fault and it takes the kernel down")
     if count < 1 or count > 256:
         raise ValueError("count must be between 1 and 256")
     if not bench.soc_block_ok(address, count * 4):
@@ -478,6 +489,8 @@ def net_counters() -> dict:
 @mcp.tool()
 def eth_stats(iface: str = "eth0") -> dict:
     """The driver's own counters for one interface ('ethtool -S')."""
+    if not isinstance(iface, str) or not _IFACE_RE.fullmatch(iface):
+        raise ValueError("invalid interface name: %r" % (iface,))
     the = the_bench()
     the.require_state("kernel")
     result = the.run("ethtool -S %s" % iface, expect=parsers.PROMPT_LINE_RE,
@@ -755,6 +768,9 @@ def apply_xbasex(base: str = "0x140000", speed: int = 2,
     if not confirm:
         return _refuse("apply_xbasex", "the vendor's 1000BASE-X sequence")
     at = _num(base, "base")
+    if at & 3:
+        raise ValueError("base must be a multiple of four: an unaligned "
+                         "MMIO access is an alignment fault")
     result = _kernel_call(
         "xbasex %s %d" % (_hex(at), speed),
         r"xbasex: done, base nppt\+0x%06x, speed %d" % (at, speed),

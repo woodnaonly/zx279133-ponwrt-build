@@ -21,6 +21,17 @@ static int hash_flash(const struct bw_port *p,uint32_t off,uint32_t n,uint8_t *s
     }
     bw_hash_end(&s,hash);return 0;
 }
+static int audit_fail(char error[BW_ERROR_SIZE],const char *msg) {
+    size_t n=0,i=0;
+    if(!error[0])return bw_fail(error,msg);
+    while(n<BW_ERROR_SIZE-1&&error[n])n++;
+    if(n+2<BW_ERROR_SIZE-1) {
+        error[n++]=';';error[n++]=' ';
+        while(msg[i]&&n<BW_ERROR_SIZE-1)error[n++]=msg[i++];
+        error[n]=0;
+    }
+    return -1;
+}
 /* Includes BOTH boot tail and parameter tags, even for system updates. */
 static int protected_hash(const struct bw_port *p,uint8_t *scratch,char out[4][65]) {
     return hash_flash(p,0,0x20000,scratch,out[0])||
@@ -157,9 +168,9 @@ audit:
     /* Attempt this even after an erase/write/readback error. A failed update
      * must not silently skip the protected-region check. No further writes. */
     if(protected_hash(p,scratch,after)||!bw_equal(before,after,sizeof(before)))
-        return bw_fail(error,"protected region hash changed/read failed; NOT success");
+        return audit_fail(error,"protected region hash changed/read failed; NOT success");
     if(strict_system&&(hash_flash(p,0,0x200000,scratch,actual)||!bw_string(actual,boot_before)))
-        return bw_fail(error,"complete boot region changed/read failed; NOT success");
+        return audit_fail(error,"complete boot region changed/read failed; NOT success");
     if(error[0])return -1;
     if(strict_system)progress(p,"protected-audit",4,4);
     progress(p,"complete",r.count,r.count);return 0;

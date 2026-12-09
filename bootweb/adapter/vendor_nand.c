@@ -32,7 +32,7 @@ static int bad(void *context,uint32_t off) {
     rc=((int (*)(void *,uint64_t))(n->reloc+0x192c0))((void *)n->mtd,off);elapsed=now(n)-start;
     if(bw_native_spi_io_end())rc=-1;
     maximum(&n->max_bad_ms,elapsed);
-    if(bw_native_spi_failed()||elapsed>100||rc<0||rc>1){n->failed=1;return -1;}
+    if(bw_native_spi_failed()||elapsed>100||rc<0||rc>1){n->failed=1;n->write_locked=1;return -1;}
     return rc;
 }
 static int read_ecc(void *context,uint32_t off,void *buffer,size_t len) {
@@ -42,7 +42,7 @@ static int read_ecc(void *context,uint32_t off,void *buffer,size_t len) {
     if(bw_native_spi_io_end())rc=-1;
     n->reads++;maximum(&n->max_read_ms,elapsed);
     if(bw_native_spi_failed()||elapsed>3000||done!=len||(rc!=0&&rc!=-117)) {
-        n->failed=1;
+        n->failed=1;n->write_locked=1;
         ((int (*)(const char *,...))(n->reloc+0x6677c))("BW_INSTALL_ECC_ERROR off=%x requested=%lu returned=%lu rc=%d elapsed_ms=%llu\n",
             off,(unsigned long)len,(unsigned long)done,rc,(unsigned long long)elapsed);return -1;
     }
@@ -51,7 +51,7 @@ static int read_ecc(void *context,uint32_t off,void *buffer,size_t len) {
 }
 static int erase_block(void *context,uint32_t off) {
     struct bw_native_nand *n=context;_Alignas(16) uint8_t erase[80];uint64_t start,elapsed;int rc,gate,target=target_at(n,off,BW_ERASE_SIZE);
-    if(n->failed||target<0||off%BW_ERASE_SIZE)return -1;
+    if(n->failed||n->write_locked||target<0||off%BW_ERASE_SIZE)return -1;
     bw_zero(erase,sizeof(erase));*(uintptr_t *)erase=n->mtd;*(uint64_t *)(erase+8)=off;*(uint64_t *)(erase+16)=BW_ERASE_SIZE;
 #ifdef BW_INSTALL_PREFLIGHT
 #ifdef BW_RESIDENT_NATIVE_WRITE
@@ -73,12 +73,12 @@ static int erase_block(void *context,uint32_t off) {
     gate=bw_native_spi_write_end();
 #endif
     maximum(&n->max_erase_ms,elapsed);
-    if(rc||gate||bw_native_spi_failed()||elapsed>2100||*(uint64_t *)(erase+24)!=UINT64_MAX){n->failed=1;return -1;}
+    if(rc||gate||bw_native_spi_failed()||elapsed>2100||*(uint64_t *)(erase+24)!=UINT64_MAX){n->write_locked=1;return -1;}
     n->erases++;return 0;
 }
 static int write_page(void *context,uint32_t off,const void *page) {
     struct bw_native_nand *n=context;uint64_t start,elapsed;size_t done=0,i;int rc,gate,target=target_at(n,off,BW_PAGE_SIZE);
-    if(n->failed||!page||target<0||off%BW_PAGE_SIZE)return -1;
+    if(n->failed||n->write_locked||!page||target<0||off%BW_PAGE_SIZE)return -1;
     for(i=0;i<BW_PAGE_SIZE&&((const uint8_t *)page)[i]==255;i++){}
     if(i==BW_PAGE_SIZE){n->skipped_ff++;return 0;}
 #ifdef BW_INSTALL_PREFLIGHT
@@ -101,7 +101,7 @@ static int write_page(void *context,uint32_t off,const void *page) {
     gate=bw_native_spi_write_end();
 #endif
     maximum(&n->max_page_ms,elapsed);
-    if(rc||gate||bw_native_spi_failed()||elapsed>300||done!=BW_PAGE_SIZE){n->failed=1;return -1;}
+    if(rc||gate||bw_native_spi_failed()||elapsed>300||done!=BW_PAGE_SIZE){n->write_locked=1;return -1;}
     n->pages++;return 0;
 }
 int bw_native_nand_bind(struct bw_native_nand *n,uintptr_t reloc,uintptr_t mtd,struct bw_port *port) {
@@ -123,19 +123,19 @@ int bw_native_nand_bind(struct bw_native_nand *n,uintptr_t reloc,uintptr_t mtd,s
 }
 #ifdef BW_RESIDENT_NATIVE_WRITE
 int bw_native_nand_enable_system(struct bw_native_nand *n,unsigned layout) {
-    if(!n||n->failed||n->reloc!=0x9ff3c000u||!bw_native_spi_ready()||layout!=BW_LAYOUT_NATIVE241)return -1;
+    if(!n||n->failed||n->write_locked||n->reloc!=0x9ff3c000u||!bw_native_spi_ready()||layout!=BW_LAYOUT_NATIVE241)return -1;
     /* A Web service cannot arm BOOT. Its installer remains a separate binary. */
     n->layout=layout;n->targets=(1u<<BW_NAND_KERNEL)|(1u<<BW_NAND_DTB)|(1u<<BW_NAND_ROOT);return 0;
 }
 int bw_native_nand_system_ready(const struct bw_native_nand *n) {
-    return n&&!n->failed&&n->reloc==0x9ff3c000u&&n->layout==BW_LAYOUT_NATIVE241&&
+    return n&&!n->failed&&!n->write_locked&&n->reloc==0x9ff3c000u&&n->layout==BW_LAYOUT_NATIVE241&&
         n->targets==((1u<<BW_NAND_KERNEL)|(1u<<BW_NAND_DTB)|(1u<<BW_NAND_ROOT))&&bw_native_spi_ready();
 }
 #endif
 int bw_native_nand_release(struct bw_native_nand *n) {
     int rc;
     if(!n||!n->reloc)return -1;rc=bw_native_spi_detach();
-    ((int (*)(const char *,...))(n->reloc+0x6677c))("BW_INSTALL_NAND_RELEASE rc=%d reads=%u corrected_reads=%u erases=%u pages=%u skipped_ff=%u max_read_ms=%u max_bad_ms=%u max_erase_ms=%u max_page_ms=%u failed=%d\n",
-        rc,n->reads,n->corrected_reads,n->erases,n->pages,n->skipped_ff,n->max_read_ms,n->max_bad_ms,n->max_erase_ms,n->max_page_ms,n->failed);
-    return rc||n->failed?-1:0;
+    ((int (*)(const char *,...))(n->reloc+0x6677c))("BW_INSTALL_NAND_RELEASE rc=%d reads=%u corrected_reads=%u erases=%u pages=%u skipped_ff=%u max_read_ms=%u max_bad_ms=%u max_erase_ms=%u max_page_ms=%u failed=%d write_locked=%d\n",
+        rc,n->reads,n->corrected_reads,n->erases,n->pages,n->skipped_ff,n->max_read_ms,n->max_bad_ms,n->max_erase_ms,n->max_page_ms,n->failed,n->write_locked);
+    return rc||n->failed||n->write_locked?-1:0;
 }

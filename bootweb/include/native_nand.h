@@ -7,7 +7,7 @@ struct bw_native_nand {
     uint32_t reads,corrected_reads,erases,pages,skipped_ff;
     uint32_t max_read_ms,max_bad_ms,max_erase_ms,max_page_ms;
     uint32_t targets,layout; /* installer binds BOOT/current240 only */
-    int failed;
+    int failed,write_locked;
 };
 /* Interface binding is not flash authorization. Caller owns the complete
  * candidate/current-backup/container/confirmation/power preflight. */

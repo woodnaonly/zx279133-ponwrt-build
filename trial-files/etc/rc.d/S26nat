@@ -322,7 +322,8 @@ if [ -f /etc/labnowan ]; then
 	# kernel log said "the test PC is in lan4" - lan4 is where the ONT
 	# is.)
 	NO_WAN=$(grep -v '^[[:space:]]*#' /etc/labnowan 2>/dev/null |
-		grep -v '^[[:space:]]*$' | head -n 1 | tr -d '\r\n ')
+		grep -v '^[[:space:]]*$' | head -n 1 | tr -d '\r\n' |
+		sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 	[ "$NO_WAN" = "off" ] && SKIP_WAN=1
 fi
 
@@ -424,6 +425,7 @@ search_others() {
 	for p in lan1 lan4 lan2; do
 		[ -e "/sys/class/net/$p" ] || continue
 		[ "$p" = "$PC_PORT" ] && continue
+		case " $NO_WAN " in *" $p "*) continue ;; esac
 		# A port that is not in the bridge needs no moving; one that is
 		# comes out for the length of the attempt, which also turns it
 		# into a WAN-typed port in the NPPT.
@@ -658,6 +660,32 @@ if [ -n "$BR" ] && [ "$SKIP_WAN" = 0 ]; then
 #      answers.
 PC=lan2
 WAN=""
+NO_WAN=""
+if [ -f /etc/labnowan ]; then
+	NO_WAN=$(grep -v '^[[:space:]]*#' /etc/labnowan 2>/dev/null |
+		grep -v '^[[:space:]]*$' | head -n 1 | tr -d '\r\n' |
+		sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+	[ "$NO_WAN" = "off" ] && exit 0
+fi
+
+in_bridge() {
+	[ -e "/sys/class/net/$1/master" ] || [ -e "/sys/class/net/$1/bridge" ]
+}
+
+dev_of_port() {
+	p=$1
+	d=""
+	for n in $(dmesg 2>/dev/null |
+		sed -n "s/.*br-lan: port $p(\([^)]*\)).*/\1/p"); do
+		[ -e "/sys/class/net/br-lan/brif/$n" ] || continue
+		d="$n"
+	done
+	if [ -z "$d" ] && [ -e "/sys/class/net/lan$p" ]; then
+		d="lan$p"
+	fi
+	echo "$d"
+}
+
 [ -f /etc/labwan ] && WAN=$(head -n 1 /etc/labwan 2>/dev/null | tr -d '\r\n ')
 # "pc" is a name for the port the test PC is in, not a port name, and it has
 # to become one before it can be used.  The port the PC is in is found in the
@@ -684,7 +712,7 @@ while true; do
 	sleep 60
 	if [ -n "$WAN" ]; then
 		[ -e "/sys/class/net/$WAN" ] || continue
-		if [ -e "/sys/class/net/$WAN/bridge" ]; then
+		if in_bridge "$WAN"; then
 			ip link set "$WAN" nomaster 2>/dev/null
 			ip link set "$WAN" up 2>/dev/null
 			echo "trial: nat: the watcher took $WAN out of the bridge again" >/dev/kmsg
@@ -700,7 +728,7 @@ while true; do
 		case " $NO_WAN " in *" $p "*) continue ;; esac
 		ip addr show dev "$p" 2>/dev/null | grep -q 'inet ' && continue
 		was=0
-		[ -e "/sys/class/net/$p/bridge" ] && was=1
+		in_bridge "$p" && was=1
 		[ "$was" = 1 ] && ip link set "$p" nomaster 2>/dev/null
 		if udhcpc -i "$p" -n -q -t 2 -s /tmp/probe-script.sh >/dev/null 2>&1; then
 			echo "trial: nat: the watcher found an upstream on $p" >/dev/kmsg

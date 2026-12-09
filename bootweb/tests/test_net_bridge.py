@@ -173,7 +173,7 @@ class NetTests(unittest.TestCase):
         self.assertFalse(any(segment[2] & 4 for segment in segments))
         # A peer that never finishes cannot prolong close beyond its short
         # drain budget or the platform's absolute power-window deadline.
-        for index in range(2):
+        for index in range(3):
             port = 43000+index
             outgoing.clear()
             incoming.append(packet(4000, 0, 2, port=port))
@@ -188,13 +188,20 @@ class NetTests(unittest.TestCase):
             stop_at = before_close+3
             stop_callback = INIT(lambda ctx: int(index==1 and clock[0]>=stop_at))
             platform.stop_requested = stop_callback
+            platform.progress_io = int(index == 2)
             platform.close(None, fd)
             elapsed = clock[0]-before_close
-            if index:
+            if index == 1:
                 self.assertLessEqual(elapsed, 3)
+            elif index == 2:
+                self.assertEqual(elapsed, 25)
             else:
                 self.assertEqual(elapsed, 200)
+            platform.progress_io = 0
             platform.stop_requested = INIT()
+            # Release the lingering FIN_WAIT PCB so MEMP_NUM_TCP_PCB=3 stays free for later cases.
+            incoming.append(packet(4001, syn[0]+1, 0x14, port=port))
+            platform.poll(None)
         # Dropped connections before accept must not exhaust all stream slots.
         for index in range(4):
             port = 41000 + index
