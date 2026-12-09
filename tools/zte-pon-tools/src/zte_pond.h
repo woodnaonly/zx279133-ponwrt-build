@@ -266,6 +266,7 @@ enum zte_enh_psk_src {
 struct zte_uci_cfg {
 	bool enabled;
 	uint8_t pon_mode;
+	bool pon_mode_explicit;
 	char mode_str[24];
 	char netdev[16];
 	char sn[20];
@@ -275,6 +276,8 @@ struct zte_uci_cfg {
 	bool pon_mac_set;
 	bool pon_mac_invalid;
 	char regid[76];
+	char regid_format[16];
+	char gpon_password[24];
 	char loid[28];
 	char loid_passwd[16];
 	uint8_t omci_tx_mode;
@@ -303,12 +306,15 @@ struct zte_uci_cfg {
 	uint8_t enh_custom_psk[16];
 	bool enh_psk_invalid;
 	char oam_profile[16];
+	uint8_t ctc_version;
 	char epon_auth_mode[16];
 	uint8_t ctc_oui[3];
 	uint8_t ge_ports;
 };
 
 const char *zte_get_net_cfg_path(void);
+bool zte_uci_detect_pon_section(const char *pon_cfg_path, char *sec_out,
+				size_t sec_sz, bool *has_luci_keys_out);
 bool zte_uci_read_netdev_mac(const char *net_cfg_path, const char *ifname,
 			     uint8_t mac_out[6], bool *invalid_out);
 int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,

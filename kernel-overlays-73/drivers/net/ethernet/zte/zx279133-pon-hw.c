@@ -17,6 +17,7 @@
 
 #include <linux/atomic.h>
 #include <linux/bitmap.h>
+#include <linux/build_bug.h>
 #include <linux/capability.h>
 #include <linux/clk.h>
 #include <linux/compat.h>
@@ -58,6 +59,8 @@
 #include <linux/zx279133-bosa.h>
 #include <linux/zx279133-pon-hw.h>
 #include <uapi/linux/zte_pon.h>
+
+static_assert(sizeof(struct zte_pon_info) == 132);
 
 #define ZX279133_PON_REGID_TEXT_LEN	76
 #define ZX279133_PON_RX_RING_SIZE	64U
@@ -5714,6 +5717,23 @@ static void zx279133_pon_work_fn(struct work_struct *work)
 
 		zx279133_pon_poll_xgmac(pon);
 		zx279133_pon_poll_gpon_epon(pon);
+		if (zx279133_pon_mmio_ready(pon) &&
+		    !zx279133_pon_mode_is_epon(pon->pon_mode)) {
+			zx279133_pon_bind_stat_monitors(pon);
+			if ((pon->pon_mode == ZTE_PON_MODE_XGPON ||
+			     pon->pon_mode == ZTE_PON_MODE_XGSPON) &&
+			    pon->pon_onu_id < 0x3fe) {
+				u32 omcc_c4 = 0, omcc_c8 = 0;
+
+				zx279133_pon_read_ugem_tx_cnt(pon,
+							      pon->pon_onu_id,
+							      &omcc_c4,
+							      &omcc_c8);
+				pon->last_omcc_onu_id = pon->pon_onu_id;
+				pon->last_ugem_c4 = omcc_c4;
+				pon->last_ugem_c8 = omcc_c8;
+			}
+		}
 		if (!zx279133_pon_mode_is_epon(pon->pon_mode) &&
 		    READ_ONCE(omci_rx_mode) && pon->pon_onu_state >= 4)
 			zx279133_pon_drain_omci_rx(pon);
@@ -6179,7 +6199,6 @@ static void zx279133_pon_fill_info_locked(struct zx279133_pon *pon,
 					  struct zte_pon_info *info)
 {
 	u32 pll_stat = 0, rx_stat = 0, sync_reg = 0;
-	u32 omcc_c4 = 0, omcc_c8 = 0;
 	bool serdes_ok, pon_ok, xgmac;
 	int opsd;
 
@@ -6242,32 +6261,17 @@ static void zx279133_pon_fill_info_locked(struct zx279133_pon *pon,
 	if (pon_ok) {
 		u8 hw_state = zx279133_pon_hw_onu_state(pon);
 
-		if (zx279133_pon_mode_is_epon(pon->pon_mode)) {
+		if (zx279133_pon_mode_is_epon(pon->pon_mode))
 			info->onu_state = pon->pon_onu_state;
-			if (hw_state != pon->pon_onu_state && !pon->disabled &&
-			    !pon->stopping && pon->wq)
-				mod_delayed_work(pon->wq, &pon->pon_work, 0);
-		} else {
+		else
 			info->onu_state = hw_state;
-		}
 		if (xgmac) {
 			sync_reg = readl(pon->pon_base + 0x58414);
 			if (serdes_ok)
 				info->ds_synced = !!(
 					!(sync_reg & BIT(4)) &&
 					((rx_stat & (BIT(1) | BIT(0))) == BIT(1)));
-			if (pon->pon_onu_id < 0x3fe) {
-				zx279133_pon_read_ugem_tx_cnt(pon,
-							      pon->pon_onu_id,
-							      &omcc_c4,
-							      &omcc_c8);
-				pon->last_omcc_onu_id = pon->pon_onu_id;
-				pon->last_ugem_c4 = omcc_c4;
-				pon->last_ugem_c8 = omcc_c8;
-			} else {
-				omcc_c8 = pon->last_ugem_c8;
-			}
-			info->ugem_omcc_tx_pkts = omcc_c8;
+			info->ugem_omcc_tx_pkts = pon->last_ugem_c8;
 		} else if (pon->pon_mode == ZTE_PON_MODE_10GEPON_SYM ||
 			   pon->pon_mode == ZTE_PON_MODE_10GEPON_ASYM) {
 			u32 dn_sync = readl(pon->pon_base + 0x200804);
@@ -6501,16 +6505,6 @@ static void zx279133_pon_fill_diag_snap(struct zx279133_pon *pon,
 		u32 fc;
 
 		snap->flags |= BIT(1);
-		zx279133_pon_bind_stat_monitors(pon);
-		if (!zx279133_pon_mode_is_epon(pon->pon_mode) &&
-		    pon->pon_onu_id < 0x3fe) {
-			omcc_id = pon->pon_onu_id;
-			zx279133_pon_read_ugem_tx_cnt(pon, pon->pon_onu_id,
-						      &omcc_c4, &omcc_c8);
-			pon->last_omcc_onu_id = omcc_id;
-			pon->last_ugem_c4 = omcc_c4;
-			pon->last_ugem_c8 = omcc_c8;
-		}
 		s[92] = readl(pon->pon_base + 0x40);
 		s[93] = readl(pon->pon_base + 0x44);
 		s[94] = readl(pon->pon_base + 0x80);
@@ -6612,6 +6606,10 @@ static long zx279133_pon_chr_ioctl(struct file *file, unsigned int cmd,
 	case ZTE_PON_IOC_GET_INFO: {
 		struct zte_pon_info info;
 
+		if (!capable(CAP_NET_ADMIN)) {
+			ret = -EPERM;
+			break;
+		}
 		mutex_lock(&pon->hw_lock);
 		zx279133_pon_fill_info_locked(pon, &info);
 		mutex_unlock(&pon->hw_lock);
@@ -6644,7 +6642,7 @@ static long zx279133_pon_chr_ioctl(struct file *file, unsigned int cmd,
 	case ZTE_PON_IOC_SET_MSK: {
 		struct zte_pon_msk msk;
 
-		if (!capable(CAP_NET_ADMIN)) {
+		if (!priv || !priv->is_master || !capable(CAP_NET_ADMIN)) {
 			ret = -EPERM;
 			break;
 		}
@@ -6672,7 +6670,7 @@ static long zx279133_pon_chr_ioctl(struct file *file, unsigned int cmd,
 		bool ready;
 		int i;
 
-		if (!capable(CAP_NET_ADMIN)) {
+		if (!priv || !priv->is_master || !capable(CAP_NET_ADMIN)) {
 			ret = -EPERM;
 			break;
 		}
@@ -6724,7 +6722,7 @@ static long zx279133_pon_chr_ioctl(struct file *file, unsigned int cmd,
 	case ZTE_PON_IOC_SET_AUTH_STATE: {
 		u32 val = 0;
 
-		if (!capable(CAP_NET_ADMIN)) {
+		if (!priv || !priv->is_master || !capable(CAP_NET_ADMIN)) {
 			ret = -EPERM;
 			break;
 		}
@@ -6741,6 +6739,10 @@ static long zx279133_pon_chr_ioctl(struct file *file, unsigned int cmd,
 		unsigned long flags;
 		u32 n, start, i;
 
+		if (!capable(CAP_NET_ADMIN)) {
+			ret = -EPERM;
+			break;
+		}
 		cap = kzalloc(sizeof(*cap), GFP_KERNEL);
 		if (!cap) {
 			ret = -ENOMEM;
@@ -6788,6 +6790,10 @@ static long zx279133_pon_chr_ioctl(struct file *file, unsigned int cmd,
 		struct zte_pon_l2br_status *l2st;
 		unsigned int k;
 
+		if (!capable(CAP_NET_ADMIN)) {
+			ret = -EPERM;
+			break;
+		}
 		l2st = kzalloc(sizeof(*l2st), GFP_KERNEL);
 		if (!l2st) {
 			ret = -ENOMEM;
@@ -6807,7 +6813,7 @@ static long zx279133_pon_chr_ioctl(struct file *file, unsigned int cmd,
 	case ZTE_PON_IOC_SET_EPON_CHURNING: {
 		struct zte_pon_epon_churning ch;
 
-		if (!capable(CAP_NET_ADMIN)) {
+		if (!priv || !priv->is_master || !capable(CAP_NET_ADMIN)) {
 			ret = -EPERM;
 			break;
 		}
@@ -6825,7 +6831,7 @@ static long zx279133_pon_chr_ioctl(struct file *file, unsigned int cmd,
 	case ZTE_PON_IOC_SET_EPON_CTRL: {
 		struct zte_pon_epon_ctrl ctrl;
 
-		if (!capable(CAP_NET_ADMIN)) {
+		if (!priv || !priv->is_master || !capable(CAP_NET_ADMIN)) {
 			ret = -EPERM;
 			break;
 		}
@@ -6881,6 +6887,10 @@ static long zx279133_pon_chr_ioctl(struct file *file, unsigned int cmd,
 	case ZTE_PON_IOC_GET_EPON_INFO: {
 		struct zte_pon_epon_info *ei;
 
+		if (!capable(CAP_NET_ADMIN)) {
+			ret = -EPERM;
+			break;
+		}
 		ei = kzalloc(sizeof(*ei), GFP_KERNEL);
 		if (!ei) {
 			ret = -ENOMEM;

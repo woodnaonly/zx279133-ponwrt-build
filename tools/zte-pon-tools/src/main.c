@@ -554,6 +554,12 @@ static void pon_leds_refresh_ownership(struct zte_pond_ctx *ctx,
 	while (fgets(line, sizeof(line), fp)) {
 		char *p = line;
 
+		if (!strchr(line, '\n') && !feof(fp)) {
+			int ch;
+
+			while ((ch = fgetc(fp)) != '\n' && ch != EOF)
+				;
+		}
 		while (*p == ' ' || *p == '\t')
 			p++;
 		if (*p == '\0' || *p == '#' || *p == '\n' || *p == '\r')
@@ -683,9 +689,16 @@ static void pon_leds_update_net(struct zte_pond_ctx *ctx)
 			  ctx->led_net_uci_owned);
 }
 
+static bool oam_engine_enabled(const struct zte_pond_ctx *ctx)
+{
+	return ctx && ctx->cfg.enabled &&
+	       zte_mode_is_epon(ctx->cfg.pon_mode) &&
+	       strcasecmp(ctx->cfg.oam_profile, "off") != 0;
+}
+
 static void try_open_oam_socket(struct zte_pond_ctx *ctx, uint64_t now_ms)
 {
-	if (!ctx->cfg.enabled || !zte_mode_is_epon(ctx->cfg.pon_mode) ||
+	if (!oam_engine_enabled(ctx) ||
 	    ctx->oam_fd >= 0 || now_ms < ctx->next_oam_open_ms)
 		return;
 	if (zte_oam_open_socket(ctx) == 0)
@@ -967,8 +980,10 @@ static void drain_omci_channel(struct zte_pond_ctx *ctx)
 			break;
 
 		if (zte_mode_is_epon(ctx->cfg.pon_mode)) {
-			zte_oam_process_frame(ctx, rx_buf, (size_t)n);
-			push_auth_state_to_kernel(ctx);
+			if (oam_engine_enabled(ctx)) {
+				zte_oam_process_frame(ctx, rx_buf, (size_t)n);
+				push_auth_state_to_kernel(ctx);
+			}
 			continue;
 		}
 
@@ -1058,7 +1073,7 @@ static void reload_runtime_cfg(struct zte_pond_ctx *ctx, const char *pon_cfg_pat
 			   strcmp(old_epon_auth_mode, ctx->cfg.epon_auth_mode) != 0;
 	zte_secure_zero(old_loid_passwd, sizeof(old_loid_passwd));
 
-	if (!ctx->cfg.enabled || !zte_mode_is_epon(ctx->cfg.pon_mode) ||
+	if (!oam_engine_enabled(ctx) ||
 	    strcmp(old_netdev, ctx->cfg.netdev) != 0) {
 		zte_oam_close_socket(ctx);
 		ctx->next_oam_open_ms = 0;
@@ -1511,7 +1526,7 @@ int main(int argc, char **argv)
 
 		now_ms = zte_mono_ms();
 		poll_uci_and_live_mac(ctx, pon_cfg_path, now_ms);
-		if (ctx->cfg.enabled && zte_mode_is_epon(ctx->cfg.pon_mode))
+		if (oam_engine_enabled(ctx))
 			try_open_oam_socket(ctx, now_ms);
 		else if (ctx->oam_fd >= 0)
 			zte_oam_close_socket(ctx);

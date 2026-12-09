@@ -10,8 +10,9 @@ Stack optical PON hardware prerequisites on top of 550:
   - pinctrl-zx279133.c: add pon_ben mux function on p2-2 (0x10e20008 BIT(4)=0).
   - zx279133.dtsi: add pon_ben_pins and zte,zx279133-pon-hw node with standard
     reg-names ("pon", "serdes-pll", "serdes"), TOPCRM clocks/muxes, active-low
-    resets (mac, serdes, serdes-apb), GIC_SPI 6, txp-gpios = gpio2 2 active-low,
-    and zte,defer-tx-until-configured (keeps opsd-gpios owned by &nppt).
+    resets (mac, serdes, serdes-apb), GIC_SPI 6, and
+    zte,defer-tx-until-configured (keeps board-specific txp-gpios in board DTS
+    and opsd-gpios owned by &nppt).
   - phy-zx279133-pon-serdes.c: fix 10G-EPON asym 13 DPLL/FIFO words, XGS-PON
     2 words, 1G-EPON & 10G-EPON sym 1 word, TOPCRM+0x0c[9:8] EPON mux + EPON
     cfg0 + post-EPON 0x90/0x40 cleanup, use exclusive-released local_reset
@@ -24,15 +25,7 @@ diff --git a/arch/arm64/boot/dts/zte/zx279133.dtsi b/arch/arm64/boot/dts/zte/zx2
 index e1798c7..05b02b0 100644
 --- a/arch/arm64/boot/dts/zte/zx279133.dtsi
 +++ b/arch/arm64/boot/dts/zte/zx279133.dtsi
-@@ -2,6 +2,7 @@
- 
- #include <dt-bindings/clock/zte,zx279133-lsp.h>
- #include <dt-bindings/clock/zte,zx279133-topcrm.h>
-+#include <dt-bindings/gpio/gpio.h>
- #include <dt-bindings/interrupt-controller/arm-gic.h>
- #include <dt-bindings/reset/zte,zx279133-lsp.h>
- #include <dt-bindings/reset/zte,zx279133-topcrm.h>
-@@ -273,6 +274,11 @@
+@@ -273,6 +273,11 @@
  				function = "i2c0";
  				pins = "p0-6", "p0-7";
  			};
@@ -44,7 +37,7 @@ index e1798c7..05b02b0 100644
  		};
  
  		gpio0: gpio@10d10000 {
-@@ -581,6 +587,49 @@
+@@ -581,6 +586,48 @@
  			reg = <0x0 0x17000080 0x0 0x4>;
  		};
  
@@ -86,7 +79,6 @@ index e1798c7..05b02b0 100644
 +			reset-names = "mac", "serdes", "serdes-apb";
 +			pinctrl-names = "default";
 +			pinctrl-0 = <&pon_ben_pins>;
-+			txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
 +			zte,defer-tx-until-configured;
 +			status = "okay";
 +		};

@@ -110,6 +110,52 @@ def check_repo():
     assert ingest_m and "0x59854" not in ingest_m.group(0), (
         "zx279133_pon_ingest_omci_frame() must not write 0x59854 MMIO in softirq/NAPI"
     )
+    # r12 kernel security hardening: CAP_NET_ADMIN on all ioctls, is_master on 5 writes, pure read-only _IOR, ABI lock
+    assert "static_assert(sizeof(struct zte_pon_info) == 132);" in pon_hw_c
+    ioctl_m = re.search(
+        r"static long zx279133_pon_chr_ioctl\s*\([^)]*\)\s*\{.*?\n\}",
+        pon_hw_c, re.S)
+    assert ioctl_m is not None
+    ioctl_cases = {
+        cm.group(1): cm.group(2)
+        for cm in re.finditer(
+            r"case\s+(ZTE_PON_IOC_\w+)\s*:\s*\{(.*?)(?=\n\tcase\s+ZTE_PON_IOC_|\n\tdefault:)",
+            ioctl_m.group(0), re.S,
+        )
+    }
+    for ioc in (
+        "ZTE_PON_IOC_GET_INFO", "ZTE_PON_IOC_SET_CONFIG", "ZTE_PON_IOC_SET_MSK",
+        "ZTE_PON_IOC_SET_DATAPATH", "ZTE_PON_IOC_SET_AUTH_STATE", "ZTE_PON_IOC_GET_OMCI_CAP",
+        "ZTE_PON_IOC_GET_DIAG_SNAP", "ZTE_PON_IOC_GET_L2BR", "ZTE_PON_IOC_SET_EPON_CHURNING",
+        "ZTE_PON_IOC_SET_EPON_CTRL", "ZTE_PON_IOC_GET_EPON_INFO",
+    ):
+        assert "capable(CAP_NET_ADMIN)" in ioctl_cases.get(ioc, ""), (
+            f"{ioc} must enforce capable(CAP_NET_ADMIN)"
+        )
+    for master_ioc in (
+        "ZTE_PON_IOC_SET_MSK", "ZTE_PON_IOC_SET_DATAPATH", "ZTE_PON_IOC_SET_AUTH_STATE",
+        "ZTE_PON_IOC_SET_EPON_CHURNING", "ZTE_PON_IOC_SET_EPON_CTRL",
+    ):
+        assert "priv->is_master" in ioctl_cases.get(master_ioc, ""), (
+            f"{master_ioc} must enforce priv->is_master"
+        )
+    assert "is_master" not in ioctl_cases["ZTE_PON_IOC_SET_CONFIG"], (
+        "ZTE_PON_IOC_SET_CONFIG must not require priv->is_master"
+    )
+    fill_info_m = re.search(
+        r"static void zx279133_pon_fill_info_locked\s*\([^)]*\)\s*\{.*?\n\}",
+        pon_hw_c, re.S)
+    assert fill_info_m is not None
+    assert "mod_delayed_work" not in fill_info_m.group(0)
+    assert "zx279133_pon_read_ugem_tx_cnt" not in fill_info_m.group(0)
+    assert "writel(" not in fill_info_m.group(0)
+    fill_diag_m = re.search(
+        r"static void zx279133_pon_fill_diag_snap\s*\([^)]*\)\s*\{.*?\n\}",
+        pon_hw_c, re.S)
+    assert fill_diag_m is not None
+    assert "zx279133_pon_bind_stat_monitors" not in fill_diag_m.group(0)
+    assert "zx279133_pon_read_ugem_tx_cnt" not in fill_diag_m.group(0)
+    assert "writel(" not in fill_diag_m.group(0)
 
     p560 = P560.read_text(encoding="utf-8")
     for tok in (
@@ -120,13 +166,15 @@ def check_repo():
         "ZX279133_TOPCRM_CLK_PON_WCLK0_MUX",
         "ZX279133_TOPCRM_RESET_PON_MAC",
         "pinctrl-0 = <&pon_ben_pins>;",
-        "txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;",
         "zte,defer-tx-until-configured;",
         "zx279133_pon_serdes_hw_owned",
         "if (READ_ONCE(zx279133_pon_serdes_hw_owned))",
         "return -EBUSY;",
     ):
         assert tok in p560, f"missing {tok} in 560-sk-pon-pinctrl-dts-bosa-serdes.patch"
+    assert "txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;" not in p560, (
+        "board-specific txp-gpios must live in zx279133-sk-d840n.dts, not shared zx279133.dtsi (560)"
+    )
 
     p570 = P570.read_text(encoding="utf-8")
     for tok in (
@@ -170,6 +218,24 @@ def check_repo():
     assert "ZTE_IPC_CLIENT_TIMEOUT_MS" in pond_main_c
     assert "MSG_NOSIGNAL" in pond_main_c
     assert "O_NONBLOCK" in pond_main_c and "v > UINT32_MAX" in pond_main_c
+
+    # r12 userspace hardening & LuCI/UCI/BOSA/multi-KV regressions
+    uci_cfg_c = (ROOT / "tools/zte-pon-tools/src/uci_cfg.c").read_text(encoding="utf-8")
+    for tok in ('"pon_mode"', '"mac_address"', '"omci_psk"', "O_NOFOLLOW", "O_EXCL", "st_uid", "65535U", "zte_read_bosa_sysfs_ddm_raw"):
+        assert tok in uci_cfg_c, f"missing {tok} in tools/zte-pon-tools/src/uci_cfg.c"
+    ponctl_c = (ROOT / "tools/zte-pon-tools/src/ponctl.c").read_text(encoding="utf-8")
+    assert '"pon.main' not in ponctl_c and "pon.main." not in ponctl_c, (
+        "hardcoded pon.main override must not appear in tools/zte-pon-tools/src/ponctl.c"
+    )
+    assert "zte_uci_detect_pon_section" in ponctl_c
+    assert "parse_sysfs_extra_line" in ponctl_c and "load_sysfs_extra" in ponctl_c
+    status_json_m = re.search(
+        r"static int cmd_status_json\s*\([^)]*\)\s*\{.*?\n\}",
+        ponctl_c, re.S)
+    assert status_json_m is not None
+    assert r'\"has_regid\"' in status_json_m.group(0)
+    assert "sb_put_json_str(&sb, fac.regid)" not in status_json_m.group(0)
+    assert r',\"regid\":' not in status_json_m.group(0)
 
     # 3. Rust OAM FFI header exports full IEEE/CTC OAM ABI
     oam_h = OAM_H.read_text(encoding="utf-8")
@@ -227,6 +293,10 @@ def check_repo():
     dts = DTS.read_text(encoding="utf-8")
     assert "&i2c0 {" in dts and 'compatible = "zte,zx279133-bosa";' in dts and "reg = <0x51>;" in dts
     assert "opsd-gpios = <&gpio2 1 GPIO_ACTIVE_HIGH>;" in dts
+    assert re.search(
+        r"&pon_hw\s*\{[^}]*txp-gpios\s*=\s*<&gpio2\s+2\s+GPIO_ACTIVE_LOW>;",
+        dts, re.S,
+    ), "board-specific txp-gpios missing on &pon_hw in zx279133-sk-d840n.dts"
     assert 'linux,default-trigger = "zx279133-pon";' in dts
     assert 'linux,default-trigger = "zx279133-los";' in dts
     cfg = CFG.read_text(encoding="utf-8")

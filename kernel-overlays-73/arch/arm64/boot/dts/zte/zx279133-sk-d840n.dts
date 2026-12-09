@@ -407,6 +407,11 @@
 	status = "okay";
 };
 
+&pon_hw {
+	/* Board-specific laser TX power enable GPIO on SK-D840N (active-low). */
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+};
+
 &uni_serdes {
 	status = "okay";
 };

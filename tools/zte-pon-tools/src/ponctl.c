@@ -164,53 +164,87 @@ static size_t collect_pon_vlan_stats(const char *base_dev,
 	return n;
 }
 
+static void drain_long_line(FILE *fp, const char *line)
+{
+	if (!fp || !line)
+		return;
+	if (!strchr(line, '\n') && !feof(fp)) {
+		int ch;
+
+		while ((ch = fgetc(fp)) != '\n' && ch != EOF)
+			;
+	}
+}
+
+static void parse_sysfs_extra_line(char *line, struct pon_sysfs_extra *ex)
+{
+	char *p = line;
+
+	while (*p) {
+		char *tok, *eq;
+
+		while (*p && isspace((unsigned char)*p))
+			p++;
+		if (!*p)
+			break;
+		tok = p;
+		while (*p && !isspace((unsigned char)*p))
+			p++;
+		if (*p)
+			*p++ = '\0';
+
+		eq = strchr(tok, '=');
+		if (!eq || eq == tok)
+			continue;
+		*eq++ = '\0';
+
+		if (!strcmp(tok, "irq_cnt"))
+			ex->irq_cnt = (uint64_t)strtoull(eq, NULL, 0);
+		else if (!strcmp(tok, "sn_burst_tx_cnt"))
+			ex->sn_burst_tx_cnt = (uint32_t)strtoul(eq, NULL, 0);
+		else if (!strcmp(tok, "key_ctrl_rx"))
+			ex->key_ctrl_rx = (uint32_t)strtoul(eq, NULL, 0);
+		else if (!strcmp(tok, "key_report_tx"))
+			ex->key_report_tx = (uint32_t)strtoul(eq, NULL, 0);
+		else if (!strcmp(tok, "xgmac_sn_reg"))
+			snprintf(ex->xgmac_sn_reg, sizeof(ex->xgmac_sn_reg), "%s", eq);
+		else if (!strcmp(tok, "last_ploam_id"))
+			snprintf(ex->last_ploam_id, sizeof(ex->last_ploam_id), "%s", eq);
+		else if (!strcmp(tok, "serdes_sequence"))
+			snprintf(ex->serdes_sequence, sizeof(ex->serdes_sequence), "%s", eq);
+		else if (!strcmp(tok, "init_stage"))
+			snprintf(ex->init_stage, sizeof(ex->init_stage), "%s", eq);
+		else if (!strcmp(tok, "regid_set"))
+			ex->regid_set = strcmp(eq, "1") == 0;
+	}
+}
+
 static void load_sysfs_extra(const char *netdev, struct pon_sysfs_extra *ex)
 {
-	char path[160], line[256];
-	FILE *fp;
+	const char *env_status = getenv("ZTE_PON_STATUS_PATH");
+	char path[160], line[512];
+	FILE *fp = NULL;
 
 	memset(ex, 0, sizeof(*ex));
 	snprintf(ex->init_stage, sizeof(ex->init_stage), "ready");
 	snprintf(ex->serdes_sequence, sizeof(ex->serdes_sequence), "native");
 
-	snprintf(path, sizeof(path), "/sys/class/net/%s/device/pon_status", netdev);
-	fp = fopen(path, "r");
-	if (!fp)
-		fp = fopen("/sys/kernel/debug/zx279133-pon-hw/status", "r");
-	if (!fp)
-		fp = fopen("/sys/kernel/debug/zx279133_pon/status", "r");
+	if (env_status && *env_status) {
+		fp = fopen(env_status, "r");
+	} else {
+		snprintf(path, sizeof(path), "/sys/class/net/%s/device/pon_status", netdev);
+		fp = fopen(path, "r");
+		if (!fp)
+			fp = fopen("/sys/kernel/debug/zx279133-pon-hw/status", "r");
+		if (!fp)
+			fp = fopen("/sys/kernel/debug/zx279133_pon/status", "r");
+	}
 	if (!fp)
 		return;
 
 	while (fgets(line, sizeof(line), fp)) {
-		char *eq = strchr(line, '=');
-		size_t vlen;
-
-		if (!eq)
-			continue;
-		*eq++ = '\0';
-		vlen = strlen(eq);
-		while (vlen > 0 && (eq[vlen - 1] == '\n' || eq[vlen - 1] == '\r'))
-			eq[--vlen] = '\0';
-
-		if (!strcmp(line, "irq_cnt"))
-			ex->irq_cnt = (uint64_t)strtoull(eq, NULL, 0);
-		else if (!strcmp(line, "sn_burst_tx_cnt"))
-			ex->sn_burst_tx_cnt = (uint32_t)strtoul(eq, NULL, 0);
-		else if (!strcmp(line, "key_ctrl_rx"))
-			ex->key_ctrl_rx = (uint32_t)strtoul(eq, NULL, 0);
-		else if (!strcmp(line, "key_report_tx"))
-			ex->key_report_tx = (uint32_t)strtoul(eq, NULL, 0);
-		else if (!strcmp(line, "xgmac_sn_reg"))
-			snprintf(ex->xgmac_sn_reg, sizeof(ex->xgmac_sn_reg), "%s", eq);
-		else if (!strcmp(line, "last_ploam_id"))
-			snprintf(ex->last_ploam_id, sizeof(ex->last_ploam_id), "%s", eq);
-		else if (!strcmp(line, "serdes_sequence"))
-			snprintf(ex->serdes_sequence, sizeof(ex->serdes_sequence), "%s", eq);
-		else if (!strcmp(line, "init_stage"))
-			snprintf(ex->init_stage, sizeof(ex->init_stage), "%s", eq);
-		else if (!strcmp(line, "regid_set"))
-			ex->regid_set = strcmp(eq, "1") == 0;
+		drain_long_line(fp, line);
+		parse_sysfs_extra_line(line, ex);
 	}
 	fclose(fp);
 }
@@ -244,13 +278,67 @@ static double mw_to_dbm(double mw)
 }
 #endif
 
-static void read_optical_telemetry(int bus_override, double tx_offset_db,
-				   double rx_offset_db,
+static bool read_pon_bosa_chip(const char *netdev, char *chip_out, size_t chip_sz)
+{
+	const char *env_path = getenv("ZTE_PON_BOSA_SYSFS_PATH");
+	char path[96], line[512];
+	FILE *fp = NULL;
+	bool present = false;
+	char chip_buf[32] = { 0 };
+
+	if (env_path && *env_path) {
+		fp = fopen(env_path, "r");
+	} else {
+		if (netdev && *netdev) {
+			snprintf(path, sizeof(path), "/sys/class/net/%s/pon_bosa", netdev);
+			fp = fopen(path, "r");
+		}
+		if (!fp && (!netdev || strcmp(netdev, "eth0") != 0))
+			fp = fopen("/sys/class/net/eth0/pon_bosa", "r");
+	}
+	if (!fp)
+		return false;
+
+	while (fgets(line, sizeof(line), fp)) {
+		char *p = line;
+
+		drain_long_line(fp, line);
+		while (*p) {
+			char *tok, *eq;
+
+			while (*p && isspace((unsigned char)*p))
+				p++;
+			if (!*p)
+				break;
+			tok = p;
+			while (*p && !isspace((unsigned char)*p))
+				p++;
+			if (*p)
+				*p++ = '\0';
+			eq = strchr(tok, '=');
+			if (!eq || eq == tok)
+				continue;
+			*eq++ = '\0';
+			if (!strcmp(tok, "present") && !strcmp(eq, "1"))
+				present = true;
+			else if (!strcmp(tok, "chip") && *eq && strcmp(eq, "none") != 0)
+				snprintf(chip_buf, sizeof(chip_buf), "%s", eq);
+		}
+	}
+	fclose(fp);
+	if (present && chip_buf[0] && chip_out && chip_sz)
+		snprintf(chip_out, chip_sz, "%s", chip_buf);
+	return present;
+}
+
+static void read_optical_telemetry(const char *netdev, int bus_override,
+				   double tx_offset_db, double rx_offset_db,
 				   struct pon_optical_telemetry *opt)
 {
 	char line[256];
 	FILE *fp;
 	int bus;
+	bool has_pon_bosa = false;
 
 	memset(opt, 0, sizeof(*opt));
 	opt->calib_bus = -1;
@@ -270,9 +358,11 @@ static void read_optical_telemetry(int bus_override, double tx_offset_db,
 	fp = fopen(ZTE_PON_CALIB_STATE, "r");
 	if (fp) {
 		while (fgets(line, sizeof(line), fp)) {
-			char *eq = strchr(line, '=');
+			char *eq;
 			size_t vlen;
 
+			drain_long_line(fp, line);
+			eq = strchr(line, '=');
 			if (!eq)
 				continue;
 			*eq++ = '\0';
@@ -312,6 +402,7 @@ static void read_optical_telemetry(int bus_override, double tx_offset_db,
 		if (bus == opt->calib_bus)
 			snprintf(opt->chip, sizeof(opt->chip), "%s", opt->calib_chip);
 	}
+	has_pon_bosa = read_pon_bosa_chip(netdev, opt->chip, sizeof(opt->chip));
 	if (opt->calib_busy)
 		return;
 
@@ -319,11 +410,16 @@ static void read_optical_telemetry(int bus_override, double tx_offset_db,
 	{
 		uint8_t page = 0, a2[10] = { 0 };
 		bool have_a2 = false;
-		bool from_hwmon = false;
+		const char *a2_src = "raw";
 		bool all_zero = true;
 		int i;
 
-		if (bus >= 0) {
+		if (has_pon_bosa && zte_read_bosa_ddm_raw(bus, a2, NULL)) {
+			have_a2 = true;
+			a2_src = "pon_bosa";
+			snprintf(opt->a2_page, sizeof(opt->a2_page), "pon_bosa");
+		}
+		if (!have_a2 && bus >= 0) {
 			char dev[32];
 			int fd;
 
@@ -339,7 +435,7 @@ static void read_optical_telemetry(int bus_override, double tx_offset_db,
 		}
 		if (!have_a2 && zte_read_bosa_ddm_raw(bus, a2, NULL)) {
 			have_a2 = true;
-			from_hwmon = true;
+			a2_src = "hwmon";
 			snprintf(opt->a2_page, sizeof(opt->a2_page), "hwmon");
 		}
 		if (have_a2) {
@@ -362,7 +458,7 @@ static void read_optical_telemetry(int bus_override, double tx_offset_db,
 				double rx_mw = (double)rx_raw * 0.0001;
 
 				snprintf(opt->a2_status, sizeof(opt->a2_status),
-					 "%s", from_hwmon ? "hwmon" : "raw");
+					 "%s", a2_src);
 				opt->valid_ddm = true;
 				opt->temp_c = (double)temp_raw / 256.0;
 				opt->vcc_v = (double)vcc_raw * 0.0001;
@@ -378,6 +474,8 @@ static void read_optical_telemetry(int bus_override, double tx_offset_db,
 			}
 		}
 	}
+#else
+	(void)has_pon_bosa;
 #endif
 }
 
@@ -776,7 +874,7 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	}
 
 	load_sysfs_extra(ucfg.netdev, &ex);
-	read_optical_telemetry(ucfg.i2c_bus, ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
+	read_optical_telemetry(ucfg.netdev, ucfg.i2c_bus, ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
 	read_netdev_stat(ucfg.netdev, &pon_nd);
 	nvlan = collect_pon_vlan_stats(ucfg.netdev, vlans, 16U);
 
@@ -934,7 +1032,7 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	}
 	sb_puts(&sb, "}");
 
-	/* Factory section (never expose loid_passwd in status JSON!) */
+	/* Factory section (never expose regid or loid_passwd in status JSON!) */
 	sb_puts(&sb, ",\"factory\":{");
 	sb_puts(&sb, "\"param_partition\":");
 	sb_put_json_str(&sb, fac.param_part[0] ? fac.param_part : "missing");
@@ -950,8 +1048,8 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	sb_put_json_str(&sb, fac.vssn);
 	sb_puts(&sb, ",\"mac\":");
 	sb_put_json_str(&sb, fac.mac);
-	sb_puts(&sb, ",\"regid\":");
-	sb_put_json_str(&sb, fac.regid);
+	sb_appendf(&sb, ",\"has_regid\":%s",
+		   fac.regid[0] ? "true" : "false");
 	sb_puts(&sb, ",\"loid\":");
 	sb_put_json_str(&sb, fac.loid);
 	sb_appendf(&sb, ",\"has_loid_password\":%s}",
@@ -1076,7 +1174,7 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 	close(fd);
 
 	load_sysfs_extra(ucfg.netdev, &ex);
-	read_optical_telemetry(ucfg.i2c_bus, ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
+	read_optical_telemetry(ucfg.netdev, ucfg.i2c_bus, ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
 	read_netdev_stat(ucfg.netdev, &pon_nd);
 	nvlan = collect_pon_vlan_stats(ucfg.netdev, vlans, 16U);
 
@@ -1472,7 +1570,7 @@ static int cmd_ddm(const char *pon_cfg_path)
 	struct pon_optical_telemetry opt;
 
 	(void)zte_load_uci_cfg(pon_cfg_path, "/etc/config/zte-pon", NULL, &ucfg);
-	read_optical_telemetry(ucfg.i2c_bus, ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
+	read_optical_telemetry(ucfg.netdev, ucfg.i2c_bus, ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
 	zte_secure_zero(&ucfg, sizeof(ucfg));
 	printf("chip=%s\ni2c_bus=%s\na2_page=%s\na2_status=%s\n",
 	       opt.chip, opt.i2c_bus, opt.a2_page, opt.a2_status);
@@ -1559,13 +1657,24 @@ static bool netdev_driver_is(const char *ifname, const char * const *allowed,
 
 static bool find_pon_netdev_name(char *out, size_t out_sz)
 {
-	static const char * const pon_drvs[] = { "zx279133-pon" };
-	DIR *drv_dir;
-	struct dirent *ent;
+	static const char * const drv_bases[] = {
+		"/sys/bus/platform/drivers/zx279133-pon",
+		"/sys/bus/platform/drivers/zx279133-pon-hw",
+	};
+	static const char * const pon_drvs[] = {
+		"zx279133-pon", "zx279133-pon-hw"
+	};
+	static const char * const eth_drvs[] = { "zx279133-eth" };
+	struct stat sb;
+	size_t di;
 
 	out[0] = '\0';
-	drv_dir = opendir("/sys/bus/platform/drivers/zx279133-pon");
-	if (drv_dir) {
+	for (di = 0; di < sizeof(drv_bases) / sizeof(drv_bases[0]); di++) {
+		DIR *drv_dir = opendir(drv_bases[di]);
+		struct dirent *ent;
+
+		if (!drv_dir)
+			continue;
 		while ((ent = readdir(drv_dir)) != NULL) {
 			char net_path[320];
 			DIR *net_dir;
@@ -1573,9 +1682,10 @@ static bool find_pon_netdev_name(char *out, size_t out_sz)
 
 			if (ent->d_name[0] == '.')
 				continue;
-			snprintf(net_path, sizeof(net_path),
-				 "/sys/bus/platform/drivers/zx279133-pon/%s/net",
-				 ent->d_name);
+			if ((size_t)snprintf(net_path, sizeof(net_path),
+					     "%s/%s/net", drv_bases[di],
+					     ent->d_name) >= sizeof(net_path))
+				continue;
 			net_dir = opendir(net_path);
 			if (!net_dir)
 				continue;
@@ -1593,10 +1703,78 @@ static bool find_pon_netdev_name(char *out, size_t out_sz)
 		}
 		closedir(drv_dir);
 	}
-	if (netdev_driver_is("pon", pon_drvs, 1)) {
+	if (netdev_driver_is("pon", pon_drvs, sizeof(pon_drvs) / sizeof(pon_drvs[0]))) {
 		snprintf(out, out_sz, "pon");
 		return true;
 	}
+	/*
+	 * SK-D840N exposes the optical PON WAN interface as eth0 (zx279133-eth)
+	 * paired with zx279133-pon-hw / /dev/zte-pon.
+	 */
+	if (stat("/sys/class/net/eth0", &sb) == 0 &&
+	    stat("/sys/class/net/pon", &sb) != 0 &&
+	    netdev_driver_is("eth0", eth_drvs, 1) &&
+	    (stat(ZTE_PON_DEV_PATH, &sb) == 0 ||
+	     stat("/sys/bus/platform/drivers/zx279133-pon-hw", &sb) == 0 ||
+	     stat("/sys/class/net/eth0/pon_bosa", &sb) == 0 ||
+	     stat("/sys/class/net/eth0/pon_serdes", &sb) == 0)) {
+		snprintf(out, out_sz, "eth0");
+		return true;
+	}
+	return false;
+}
+
+static bool is_dsa_conduit_netdev(const char *ifname)
+{
+	static const char * const conduit_drvs[] = { "zx279133-lan-conduit" };
+	char path[160];
+	struct stat sb;
+
+	if (!ifname || !*ifname)
+		return false;
+	if (strncmp(ifname, "lan-cpu", 7) == 0)
+		return true;
+	if (netdev_driver_is(ifname, conduit_drvs, 1))
+		return true;
+	snprintf(path, sizeof(path), "/sys/class/net/%s/dsa/tagging", ifname);
+	if (stat(path, &sb) == 0)
+		return true;
+	return false;
+}
+
+static bool is_pon_wan_netdev(const char *ifname, const char *pon_name)
+{
+	char path[160];
+	struct stat sb;
+
+	if (!ifname || !*ifname)
+		return false;
+	if (pon_name && pon_name[0] && strcmp(ifname, pon_name) == 0)
+		return true;
+	snprintf(path, sizeof(path), "/sys/class/net/%s/pon_bosa", ifname);
+	if (stat(path, &sb) == 0)
+		return true;
+	snprintf(path, sizeof(path), "/sys/class/net/%s/pon_serdes", ifname);
+	if (stat(path, &sb) == 0)
+		return true;
+	return false;
+}
+
+static int parse_lan_index(const char *ifname);
+
+static bool is_dsa_lan_port(const char *ifname)
+{
+	char path[160];
+	struct stat sb;
+
+	if (!ifname || parse_lan_index(ifname) < 1)
+		return false;
+	snprintf(path, sizeof(path), "/sys/class/net/%s/dsa", ifname);
+	if (stat(path, &sb) == 0)
+		return true;
+	snprintf(path, sizeof(path), "/sys/class/net/%s/phys_switch_id", ifname);
+	if (stat(path, &sb) == 0)
+		return true;
 	return false;
 }
 
@@ -1721,7 +1899,7 @@ static bool mac_in_list(const uint8_t cand[6], const uint8_t list[][6],
 static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 {
 	static const char * const lan_drvs[] = {
-		"zx279133-eth", "zx279133-sg351-ge"
+		"zx279133-switch", "zx279133-eth", "zx279133-sg351-ge"
 	};
 	struct zte_factory_info fac;
 	struct zte_uci_cfg ucfg;
@@ -1812,11 +1990,13 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 				if (ent->d_name[0] == '.' ||
 				    strchr(ent->d_name, '.') != NULL)
 					continue;
-				if (pon_name[0] &&
-				    strcmp(ent->d_name, pon_name) == 0)
+				if (is_pon_wan_netdev(ent->d_name, pon_name))
+					continue;
+				if (is_dsa_conduit_netdev(ent->d_name))
 					continue;
 				if (!netdev_driver_is(ent->d_name, lan_drvs,
-						      sizeof(lan_drvs) / sizeof(lan_drvs[0])))
+						      sizeof(lan_drvs) / sizeof(lan_drvs[0])) &&
+				    !is_dsa_lan_port(ent->d_name))
 					continue;
 				if (strcmp(ent->d_name, "mini-olt") == 0) {
 					has_miniolt = true;
@@ -2057,7 +2237,263 @@ static void strip_uci_quotes(const char *in, char *out, size_t out_sz)
 	out[len] = '\0';
 }
 
-static void persist_uci_netdev_mac(const char *ifname, const char *norm_mac)
+static bool split_uci_pkg_path(const char *cfg_path, char *dir_out,
+			       size_t dir_sz, char *pkg_out, size_t pkg_sz)
+{
+	const char *slash, *base, *p;
+
+	if (dir_out && dir_sz)
+		dir_out[0] = '\0';
+	if (pkg_out && pkg_sz)
+		pkg_out[0] = '\0';
+	if (!cfg_path || !*cfg_path || strcmp(cfg_path, "/etc/config/pon") == 0) {
+		snprintf(pkg_out, pkg_sz, "pon");
+		return true;
+	}
+	slash = strrchr(cfg_path, '/');
+	if (slash) {
+		size_t dlen = (size_t)(slash - cfg_path);
+
+		if (dlen == 0U) {
+			snprintf(dir_out, dir_sz, "/");
+		} else {
+			if (dlen >= dir_sz)
+				return false;
+			memcpy(dir_out, cfg_path, dlen);
+			dir_out[dlen] = '\0';
+		}
+		base = slash + 1;
+	} else {
+		snprintf(dir_out, dir_sz, ".");
+		base = cfg_path;
+	}
+	if (!base[0] || strlen(base) >= pkg_sz)
+		return false;
+	for (p = base; *p; p++) {
+		if (*p == '.' || isspace((unsigned char)*p))
+			return false;
+	}
+	snprintf(pkg_out, pkg_sz, "%s", base);
+	return true;
+}
+
+static int run_uci_pkg_op(const char *confdir, const char *op, const char *arg)
+{
+	if (confdir && *confdir) {
+		char *argv[] = {
+			"uci", "-c", (char *)confdir, "-q",
+			(char *)op, (char *)arg, NULL
+		};
+
+		return run_uci_cmd(argv);
+	}
+	{
+		char *argv[] = {
+			"uci", "-q", (char *)op, (char *)arg, NULL
+		};
+
+		return run_uci_cmd(argv);
+	}
+}
+
+static void sb_append_uci_opt_line(struct zte_strbuf *sb, const char *key,
+				   const char *val)
+{
+	const char *p;
+
+	sb_appendf(sb, "\toption %s '", key);
+	for (p = val ? val : ""; *p; p++) {
+		if (*p == '\'')
+			sb_puts(sb, "'\\''");
+		else
+			sb_appendf(sb, "%c", *p);
+	}
+	sb_puts(sb, "'\n");
+}
+
+static bool parse_line_uci_words(const char *line, char *w0, size_t w0_sz,
+				 char *w1, size_t w1_sz,
+				 char *w2, size_t w2_sz)
+{
+	const char *p = line;
+	char *outs[3] = { w0, w1, w2 };
+	size_t szs[3] = { w0_sz, w1_sz, w2_sz };
+	int idx;
+
+	for (idx = 0; idx < 3; idx++) {
+		size_t o = 0;
+		char quote = 0;
+
+		if (outs[idx] && szs[idx])
+			outs[idx][0] = '\0';
+		while (*p && isspace((unsigned char)*p))
+			p++;
+		if (!*p || *p == '#')
+			continue;
+		if (*p == '\'' || *p == '"')
+			quote = *p++;
+		while (*p) {
+			if (quote) {
+				if (*p == quote) {
+					p++;
+					break;
+				}
+				if (quote == '"' && *p == '\\' && p[1])
+					p++;
+			} else if (isspace((unsigned char)*p) || *p == '#') {
+				break;
+			}
+			if (outs[idx] && o + 1U < szs[idx])
+				outs[idx][o++] = *p;
+			p++;
+		}
+		if (outs[idx] && szs[idx])
+			outs[idx][o] = '\0';
+	}
+	return w0[0] != '\0';
+}
+
+static void update_uci_file_opt(const char *cfg_path, const char *sec_name,
+				const char *key, const char *alias_del,
+				const char *val, const char *extra_key,
+				const char *extra_val)
+{
+	struct zte_strbuf out;
+	char line[512], tmp_path[320];
+	FILE *fp;
+	bool in_target = false, saw_target = false;
+	bool wrote_key = false, wrote_extra = false;
+	unsigned int attempt;
+	int fd = -1;
+
+	if (!cfg_path || !*cfg_path || !sec_name || !*sec_name || !key || !*key)
+		return;
+
+	sb_init(&out, 1024);
+	fp = fopen(cfg_path, "r");
+	if (fp) {
+		while (fgets(line, sizeof(line), fp)) {
+			char w0[32], w1[64], w2[64];
+			bool truncated = (!strchr(line, '\n') && !feof(fp));
+
+			if (truncated)
+				drain_long_line(fp, line);
+			if (parse_line_uci_words(line, w0, sizeof(w0),
+						 w1, sizeof(w1),
+						 w2, sizeof(w2))) {
+				if (!strcmp(w0, "config")) {
+					if (in_target) {
+						if (val && !wrote_key) {
+							sb_append_uci_opt_line(&out, key, val);
+							wrote_key = true;
+						}
+						if (extra_key && extra_val && !wrote_extra) {
+							sb_append_uci_opt_line(&out, extra_key, extra_val);
+							wrote_extra = true;
+						}
+					}
+					in_target = (!strcmp(w1, "pon") &&
+						     !strcmp(w2, sec_name));
+					if (in_target)
+						saw_target = true;
+				} else if (in_target && !strcmp(w0, "option")) {
+					if (!strcmp(w1, key)) {
+						if (val && !wrote_key) {
+							sb_append_uci_opt_line(&out, key, val);
+							wrote_key = true;
+						}
+						continue;
+					}
+					if (alias_del && !strcmp(w1, alias_del))
+						continue;
+					if (extra_key && !strcmp(w1, extra_key)) {
+						if (extra_val && !wrote_extra) {
+							sb_append_uci_opt_line(&out, extra_key, extra_val);
+							wrote_extra = true;
+						}
+						continue;
+					}
+				}
+			}
+			sb_puts(&out, line);
+			if (truncated)
+				sb_puts(&out, "\n");
+		}
+		fclose(fp);
+	}
+
+	if (in_target) {
+		if (val && !wrote_key) {
+			sb_append_uci_opt_line(&out, key, val);
+			wrote_key = true;
+		}
+		if (extra_key && extra_val && !wrote_extra) {
+			sb_append_uci_opt_line(&out, extra_key, extra_val);
+			wrote_extra = true;
+		}
+	} else if (!saw_target && val) {
+		if (out.len > 0U && out.buf && out.buf[out.len - 1U] != '\n')
+			sb_puts(&out, "\n");
+		sb_appendf(&out, "config pon '%s'\n", sec_name);
+		sb_append_uci_opt_line(&out, key, val);
+		if (extra_key && extra_val)
+			sb_append_uci_opt_line(&out, extra_key, extra_val);
+	}
+
+	if (out.oom || !out.buf) {
+		sb_free(&out);
+		return;
+	}
+
+	for (attempt = 0; attempt < 16U; attempt++) {
+		int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%u",
+				 cfg_path, (long)getpid(), attempt);
+
+		if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
+			sb_free(&out);
+			return;
+		}
+		fd = open(tmp_path,
+			  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+			  0600);
+		if (fd >= 0)
+			break;
+		if (errno != EEXIST) {
+			sb_free(&out);
+			return;
+		}
+	}
+	if (fd < 0) {
+		sb_free(&out);
+		return;
+	}
+	{
+		size_t off = 0;
+		bool ok = true;
+
+		while (off < out.len) {
+			ssize_t w = write(fd, out.buf + off, out.len - off);
+
+			if (w < 0) {
+				if (errno == EINTR)
+					continue;
+				ok = false;
+				break;
+			}
+			off += (size_t)w;
+		}
+		if (ok && fsync(fd) != 0)
+			ok = false;
+		if (close(fd) != 0)
+			ok = false;
+		if (!ok || rename(tmp_path, cfg_path) != 0)
+			unlink(tmp_path);
+	}
+	sb_free(&out);
+}
+
+static void persist_uci_netdev_mac(const char *pon_cfg_path,
+				   const char *ifname, const char *norm_mac)
 {
 	struct zte_strbuf dump;
 	char *show_argv[] = { "uci", "-q", "show", "network", NULL };
@@ -2175,15 +2611,31 @@ static void persist_uci_netdev_mac(const char *ifname, const char *norm_mac)
 	}
 
 	{
-		char *del_pon1[] = { "uci", "-q", "delete", "pon.main.macaddr", NULL };
-		char *del_pon2[] = { "uci", "-q", "delete", "pon.main.pon_mac", NULL };
+		char active_sec[64] = { 0 };
+		char confdir[192] = { 0 }, pkg[64] = { 0 };
 		char *c_net[] = { "uci", "-q", "commit", "network", NULL };
-		char *c_pon[] = { "uci", "-q", "commit", "pon", NULL };
 
-		(void)run_uci_cmd(del_pon1);
-		(void)run_uci_cmd(del_pon2);
+		(void)zte_uci_detect_pon_section(pon_cfg_path, active_sec,
+						 sizeof(active_sec), NULL);
+		if (split_uci_pkg_path(pon_cfg_path, confdir, sizeof(confdir),
+				       pkg, sizeof(pkg))) {
+			static const char * const mac_keys[] = {
+				"mac_address", "macaddr", "pon_mac"
+			};
+			size_t ki;
+
+			for (ki = 0; ki < sizeof(mac_keys) / sizeof(mac_keys[0]); ki++) {
+				snprintf(expr, sizeof(expr), "%s.%s.%s",
+					 pkg, active_sec, mac_keys[ki]);
+				(void)run_uci_pkg_op(confdir, "delete", expr);
+			}
+			(void)run_uci_pkg_op(confdir, "commit", pkg);
+		} else if (pon_cfg_path && *pon_cfg_path) {
+			update_uci_file_opt(pon_cfg_path, active_sec,
+					    "mac_address", "macaddr", NULL,
+					    "pon_mac", NULL);
+		}
 		(void)run_uci_cmd(c_net);
-		(void)run_uci_cmd(c_pon);
 	}
 }
 
@@ -2209,17 +2661,88 @@ static void run_ubus_net_reload(void)
 	(void)waitpid(pid, &st, 0);
 }
 
-static void persist_uci_pon_opt(const char *uci_key, const char *val)
+static bool is_all_hex_len(const char *s, size_t expected_len)
 {
-	char expr[160];
-	char *ensure_argv[] = { "uci", "-q", "set", "pon.main=pon", NULL };
-	char *set_argv[] = { "uci", "-q", "set", expr, NULL };
-	char *commit_argv[] = { "uci", "-q", "commit", "pon", NULL };
+	size_t i;
 
-	snprintf(expr, sizeof(expr), "pon.main.%s=%s", uci_key, val ? val : "");
-	(void)run_uci_cmd(ensure_argv);
-	(void)run_uci_cmd(set_argv);
-	(void)run_uci_cmd(commit_argv);
+	if (!s || strlen(s) != expected_len)
+		return false;
+	for (i = 0; i < expected_len; i++) {
+		if (!isxdigit((unsigned char)s[i]))
+			return false;
+	}
+	return true;
+}
+
+static void persist_uci_pon_opt(const char *pon_cfg_path,
+				const char *uci_key, const char *val)
+{
+	char active_sec[64] = { 0 };
+	char confdir[192] = { 0 }, pkg[64] = { 0 };
+	char expr[192];
+	bool has_luci_keys = false;
+	const char *alias_del = NULL;
+	const char *extra_key = NULL;
+	const char *extra_val = NULL;
+	const char *store_val = val ? val : "";
+	const char *eff_path = (pon_cfg_path && *pon_cfg_path) ?
+			       pon_cfg_path : "/etc/config/pon";
+
+	(void)zte_uci_detect_pon_section(eff_path, active_sec,
+					 sizeof(active_sec), &has_luci_keys);
+	if (!active_sec[0])
+		snprintf(active_sec, sizeof(active_sec), "pon");
+
+	if (!strcmp(uci_key, "serial_number"))
+		alias_del = "sn";
+	else if (!strcmp(uci_key, "loid_password"))
+		alias_del = "loid_passwd";
+	else if (!strcmp(uci_key, "registration_id")) {
+		alias_del = "regid";
+		if (!strcmp(active_sec, "pon") || has_luci_keys) {
+			if (store_val[0] == '0' &&
+			    (store_val[1] == 'x' || store_val[1] == 'X') &&
+			    is_all_hex_len(store_val + 2, 72U)) {
+				store_val += 2;
+				extra_key = "registration_id_format";
+				extra_val = "hex";
+			} else if (is_all_hex_len(store_val, 72U) ||
+				   (store_val[0] == '0' &&
+				    (store_val[1] == 'x' || store_val[1] == 'X'))) {
+				extra_key = "registration_id_format";
+				extra_val = "hex";
+			} else if (store_val[0]) {
+				extra_key = "registration_id_format";
+				extra_val = "text";
+			}
+		}
+	}
+
+	if (split_uci_pkg_path(eff_path, confdir, sizeof(confdir),
+			       pkg, sizeof(pkg))) {
+		snprintf(expr, sizeof(expr), "%s.%s=pon", pkg, active_sec);
+		if (run_uci_pkg_op(confdir, "set", expr) == 0) {
+			snprintf(expr, sizeof(expr), "%s.%s.%s=%s",
+				 pkg, active_sec, uci_key, store_val);
+			(void)run_uci_pkg_op(confdir, "set", expr);
+			if (alias_del) {
+				snprintf(expr, sizeof(expr), "%s.%s.%s",
+					 pkg, active_sec, alias_del);
+				(void)run_uci_pkg_op(confdir, "delete", expr);
+			}
+			if (extra_key && extra_val) {
+				snprintf(expr, sizeof(expr), "%s.%s.%s=%s",
+					 pkg, active_sec, extra_key, extra_val);
+				(void)run_uci_pkg_op(confdir, "set", expr);
+			}
+			(void)run_uci_pkg_op(confdir, "commit", pkg);
+			zte_secure_zero(expr, sizeof(expr));
+			return;
+		}
+	}
+
+	update_uci_file_opt(eff_path, active_sec, uci_key, alias_del,
+			    store_val, extra_key, extra_val);
 	zte_secure_zero(expr, sizeof(expr));
 }
 
@@ -2247,7 +2770,7 @@ static int cmd_cred_update(const char *dev_path, const char *pon_cfg_path,
 				       &fac, &ucfg);
 		if (!find_pon_netdev_name(pon_name, sizeof(pon_name)))
 			snprintf(pon_name, sizeof(pon_name), "%s",
-				 ucfg.netdev[0] ? ucfg.netdev : "pon");
+				 ucfg.netdev[0] ? ucfg.netdev : "eth0");
 		if (!new_val) {
 			snprintf(sys_path, sizeof(sys_path),
 				 "/sys/class/net/%s/address", pon_name);
@@ -2263,7 +2786,7 @@ static int cmd_cred_update(const char *dev_path, const char *pon_cfg_path,
 		}
 		if (!new_val[0] || !strcasecmp(new_val, "factory") ||
 		    !strcasecmp(new_val, "default") || !strcasecmp(new_val, "auto")) {
-			persist_uci_netdev_mac(pon_name, "");
+			persist_uci_netdev_mac(pon_cfg_path, pon_name, "");
 			ucfg.pon_mac_set = false;
 			ucfg.pon_mac[0] = '\0';
 		} else {
@@ -2281,7 +2804,7 @@ static int cmd_cred_update(const char *dev_path, const char *pon_cfg_path,
 			snprintf(norm_lower, sizeof(norm_lower),
 				 "%02x:%02x:%02x:%02x:%02x:%02x",
 				 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-			persist_uci_netdev_mac(pon_name, norm_upper);
+			persist_uci_netdev_mac(pon_cfg_path, pon_name, norm_upper);
 			memcpy(ucfg.pon_mac_bytes, mac, 6U);
 			snprintf(ucfg.pon_mac, sizeof(ucfg.pon_mac), "%s", norm_lower);
 			ucfg.pon_mac_set = true;
@@ -2349,7 +2872,7 @@ static int cmd_cred_update(const char *dev_path, const char *pon_cfg_path,
 
 	/* Persist to unified /etc/config/pon first so SSH and LuCI stay 100% in sync */
 	if (uci_key)
-		persist_uci_pon_opt(uci_key, new_val);
+		persist_uci_pon_opt(pon_cfg_path, uci_key, new_val);
 
 	(void)zte_load_factory_info(&fac, false);
 	(void)zte_load_uci_cfg(pon_cfg_path, "/etc/config/zte-pon", &fac, &ucfg);

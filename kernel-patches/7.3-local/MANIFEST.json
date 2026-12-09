@@ -286,9 +286,9 @@
     },
     {
       "file": "560-sk-pon-pinctrl-dts-bosa-serdes.patch",
-      "sha256": "aaf9bb15d6e6f746d400182259863bdb1e1c3fc069c91b420590a28c34bab665",
-      "bytes": 29982,
-      "what": "Add pon_ben pinmux on p2-2 (0x10e20008 BIT(4)=0), extend TOPCRM clk-zx279133.c and reset bindings with the 5 missing 0x48 PON gate clocks (IDs 32..36), 4 writable PON muxes (IDs 37..40), 2 parent clocks (IDs 41..42), and top_reset PON MAC reset (ID 9), declare pon_ben_pins and enabled pon_hw: pon-hw@17000000 (reg-names pon/serdes-pll/serdes, 18 clocks, 3 resets, pinctrl-0, GIC_SPI 6, txp-gpios active-low, zte,defer-tx-until-configured) in zx279133.dtsi, update phy-zx279133-pon-serdes.c to use exclusive_released resets + acquire/release alongside the four ZX279133 PON SerDes fixes and -EBUSY hw_owned guard while preserving C-05a/C-05b, and add eye-safe zx279133_bosa_set_tx_enable() keeping SOFT_TX_DIS=1 by default."
+      "sha256": "d74ea7084a4fcea7ee9cff01bbeee9f38c0905ac23b635260c118c6f2a792471",
+      "bytes": 29641,
+      "what": "Add pon_ben pinmux on p2-2 (0x10e20008 BIT(4)=0), extend TOPCRM clk-zx279133.c and reset bindings with the 5 missing 0x48 PON gate clocks (IDs 32..36), 4 writable PON muxes (IDs 37..40), 2 parent clocks (IDs 41..42), and top_reset PON MAC reset (ID 9), declare pon_ben_pins and enabled pon_hw: pon-hw@17000000 (reg-names pon/serdes-pll/serdes, 18 clocks, 3 resets, pinctrl-0, GIC_SPI 6, zte,defer-tx-until-configured; board-specific txp-gpios lives in board DTS) in zx279133.dtsi, update phy-zx279133-pon-serdes.c to use exclusive_released resets + acquire/release alongside the four ZX279133 PON SerDes fixes and -EBUSY hw_owned guard while preserving C-05a/C-05b, and add eye-safe zx279133_bosa_set_tx_enable() keeping SOFT_TX_DIS=1 by default."
     },
     {
       "file": "570-sk-pon-hw-mac.patch",

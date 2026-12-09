@@ -168,6 +168,47 @@ assert "synchronize_net()" in pon_hw and "synchronize_srcu(&g_pon_ops_srcu)" in 
 assert "pskb_may_pull(skb, VLAN_ETH_HLEN)" in pon_hw
 assert re.search(r"\bstatic\s+uint\s+omci_tx_mode\s*=\s*0\s*;", pon_hw)
 assert "regid_hw_sync_pending" in pon_hw
+# r12 hardening contracts: ioctl CAP_NET_ADMIN + 5 master-only writes + read-only _IOR + ABI lock + userspace fixes
+assert "static_assert(sizeof(struct zte_pon_info) == 132);" in pon_hw
+ioctl_m = re.search(r"static long zx279133_pon_chr_ioctl\s*\([^)]*\)\s*\{.*?\n\}", pon_hw, re.S)
+assert ioctl_m is not None
+ioctl_cases = {
+    cm.group(1): cm.group(2)
+    for cm in re.finditer(
+        r"case\s+(ZTE_PON_IOC_\w+)\s*:\s*\{(.*?)(?=\n\tcase\s+ZTE_PON_IOC_|\n\tdefault:)",
+        ioctl_m.group(0), re.S,
+    )
+}
+for ioc in (
+    "ZTE_PON_IOC_GET_INFO", "ZTE_PON_IOC_SET_CONFIG", "ZTE_PON_IOC_SET_MSK",
+    "ZTE_PON_IOC_SET_DATAPATH", "ZTE_PON_IOC_SET_AUTH_STATE", "ZTE_PON_IOC_GET_OMCI_CAP",
+    "ZTE_PON_IOC_GET_DIAG_SNAP", "ZTE_PON_IOC_GET_L2BR", "ZTE_PON_IOC_SET_EPON_CHURNING",
+    "ZTE_PON_IOC_SET_EPON_CTRL", "ZTE_PON_IOC_GET_EPON_INFO",
+):
+    assert "capable(CAP_NET_ADMIN)" in ioctl_cases.get(ioc, ""), f"{ioc} missing CAP_NET_ADMIN"
+for master_ioc in (
+    "ZTE_PON_IOC_SET_MSK", "ZTE_PON_IOC_SET_DATAPATH", "ZTE_PON_IOC_SET_AUTH_STATE",
+    "ZTE_PON_IOC_SET_EPON_CHURNING", "ZTE_PON_IOC_SET_EPON_CTRL",
+):
+    assert "priv->is_master" in ioctl_cases.get(master_ioc, ""), f"{master_ioc} missing priv->is_master"
+assert "is_master" not in ioctl_cases["ZTE_PON_IOC_SET_CONFIG"], "SET_CONFIG must not require is_master"
+fill_info_m = re.search(r"static void zx279133_pon_fill_info_locked\s*\([^)]*\)\s*\{.*?\n\}", pon_hw, re.S)
+assert fill_info_m and "mod_delayed_work" not in fill_info_m.group(0)
+assert "zx279133_pon_read_ugem_tx_cnt" not in fill_info_m.group(0) and "writel(" not in fill_info_m.group(0)
+fill_diag_m = re.search(r"static void zx279133_pon_fill_diag_snap\s*\([^)]*\)\s*\{.*?\n\}", pon_hw, re.S)
+assert fill_diag_m and "zx279133_pon_bind_stat_monitors" not in fill_diag_m.group(0)
+assert "zx279133_pon_read_ugem_tx_cnt" not in fill_diag_m.group(0) and "writel(" not in fill_diag_m.group(0)
+uci_cfg_c = (ROOT / "tools/zte-pon-tools/src/uci_cfg.c").read_text(encoding="utf-8")
+for tok in ('"pon_mode"', '"mac_address"', '"omci_psk"', "O_NOFOLLOW", "O_EXCL", "st_uid", "65535U", "zte_read_bosa_sysfs_ddm_raw"):
+    assert tok in uci_cfg_c, f"missing {tok} in uci_cfg.c"
+ponctl_c = (ROOT / "tools/zte-pon-tools/src/ponctl.c").read_text(encoding="utf-8")
+assert '"pon.main' not in ponctl_c and "pon.main." not in ponctl_c, "hardcoded pon.main override in ponctl.c"
+assert "zte_uci_detect_pon_section" in ponctl_c
+assert "parse_sysfs_extra_line" in ponctl_c and "load_sysfs_extra" in ponctl_c
+status_json_m = re.search(r"static int cmd_status_json\s*\([^)]*\)\s*\{.*?\n\}", ponctl_c, re.S)
+assert status_json_m is not None
+assert r'\"has_regid\"' in status_json_m.group(0)
+assert "sb_put_json_str(&sb, fac.regid)" not in status_json_m.group(0) and r',\"regid\":' not in status_json_m.group(0)
 omci_flow_c = (ROOT / "tools/zte-pon-tools/src/omci_flow.c").read_text(encoding="utf-8")
 assert "after_seq >= ctx->event_seq" in omci_flow_c
 assert "count = ctx->event_seq - oldest + 1U;" in omci_flow_c

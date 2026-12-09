@@ -32,8 +32,9 @@ What is checked:
   * The build wiring builds zx279133-pon-hw.o under CONFIG_ZTE_ZX279133_PON_HW
     and omits the retired legacy stub objects.
   * The board device tree & SoC dtsi declare opsd-gpios, zx279133-los,
-    zx279133-pon, pon-hw@17000000, txp-gpios, and zte,defer-tx-until-configured,
-    and the kernel config fragments enable LEDS_CLASS and LEDS_TRIGGERS.
+    zx279133-pon, pon-hw@17000000, board-level txp-gpios on &pon_hw, and
+    SoC-level zte,defer-tx-until-configured, and the kernel config fragments
+    enable LEDS_CLASS and LEDS_TRIGGERS.
 
 Usage:
   check-sk-pon-api.py --tree TREE [--repo REPO]
@@ -108,6 +109,7 @@ KERNEL_APIS = {
         ("misc_deregister", "linux/miscdevice.h"),
         ("capable", "linux/capability.h"),
         ("CAP_NET_ADMIN", "uapi/linux/capability.h"),
+        ("static_assert", "linux/build_bug.h"),
         ("debugfs_create_dir", "linux/debugfs.h"),
         ("of_property_read_bool", "linux/of.h"),
         ("zx279133_pon_serdes_claim_hw", "linux/phy/phy-zx279133-pon.h"),
@@ -554,6 +556,75 @@ def main():
         and chr_rd_m is not None and "0x28002c" not in chr_rd_m.group(0),
         "r11-1/5b: default omci_tx_mode=0 and chr_read() performs zero lockless 0x28002c MMIO")
 
+    # r12 hardening checks: ioctl CAP_NET_ADMIN / is_master boundaries, read-only _IOR, ABI size lock
+    report.require(
+        "static_assert(sizeof(struct zte_pon_info) == 132);" in pon_hw_c,
+        "r12-4: zx279133-pon-hw.c locks struct zte_pon_info size to 132 bytes")
+    ioctl_m = re.search(
+        r"zx279133_pon_chr_ioctl\s*\([^)]*\)\s*\{.*?\n\}",
+        pon_hw_c, re.S)
+    ioctl_body = ioctl_m.group(0) if ioctl_m else ""
+    ioctl_cases = {}
+    for cm in re.finditer(
+        r"case\s+(ZTE_PON_IOC_\w+)\s*:\s*\{(.*?)(?=\n\tcase\s+ZTE_PON_IOC_|\n\tdefault:)",
+        ioctl_body, re.S,
+    ):
+        ioctl_cases[cm.group(1)] = cm.group(2)
+    all_ioctls = (
+        "ZTE_PON_IOC_GET_INFO",
+        "ZTE_PON_IOC_SET_CONFIG",
+        "ZTE_PON_IOC_SET_MSK",
+        "ZTE_PON_IOC_SET_DATAPATH",
+        "ZTE_PON_IOC_SET_AUTH_STATE",
+        "ZTE_PON_IOC_GET_OMCI_CAP",
+        "ZTE_PON_IOC_GET_DIAG_SNAP",
+        "ZTE_PON_IOC_GET_L2BR",
+        "ZTE_PON_IOC_SET_EPON_CHURNING",
+        "ZTE_PON_IOC_SET_EPON_CTRL",
+        "ZTE_PON_IOC_GET_EPON_INFO",
+    )
+    master_ioctls = (
+        "ZTE_PON_IOC_SET_MSK",
+        "ZTE_PON_IOC_SET_DATAPATH",
+        "ZTE_PON_IOC_SET_AUTH_STATE",
+        "ZTE_PON_IOC_SET_EPON_CHURNING",
+        "ZTE_PON_IOC_SET_EPON_CTRL",
+    )
+    missing_cap = [c for c in all_ioctls if "capable(CAP_NET_ADMIN)" not in ioctl_cases.get(c, "")]
+    report.require(
+        not missing_cap,
+        "r12-4: every /dev/zte-pon ioctl enforces capable(CAP_NET_ADMIN)"
+        + (f" (missing: {missing_cap})" if missing_cap else ""))
+    missing_master = [c for c in master_ioctls if "priv->is_master" not in ioctl_cases.get(c, "")]
+    report.require(
+        not missing_master,
+        "r12-4: all 5 daemon-exclusive mutating ioctls enforce priv->is_master"
+        + (f" (missing: {missing_master})" if missing_master else ""))
+    report.require(
+        "ZTE_PON_IOC_SET_CONFIG" in ioctl_cases
+        and "is_master" not in ioctl_cases["ZTE_PON_IOC_SET_CONFIG"],
+        "r12-4: ZTE_PON_IOC_SET_CONFIG allows CAP_NET_ADMIN O_RDONLY callers (no is_master)")
+    fill_info_m = re.search(
+        r"zx279133_pon_fill_info_locked\s*\([^)]*\)\s*\{.*?\n\}",
+        pon_hw_c, re.S)
+    fill_info_body = fill_info_m.group(0) if fill_info_m else ""
+    report.require(
+        fill_info_m is not None
+        and "mod_delayed_work" not in fill_info_body
+        and "zx279133_pon_read_ugem_tx_cnt" not in fill_info_body
+        and "writel(" not in fill_info_body,
+        "r12-4: zx279133_pon_fill_info_locked() is strictly read-only (no mod_delayed_work/writel)")
+    fill_diag_m = re.search(
+        r"zx279133_pon_fill_diag_snap\s*\([^)]*\)\s*\{.*?\n\}",
+        pon_hw_c, re.S)
+    fill_diag_body = fill_diag_m.group(0) if fill_diag_m else ""
+    report.require(
+        fill_diag_m is not None
+        and "zx279133_pon_bind_stat_monitors" not in fill_diag_body
+        and "zx279133_pon_read_ugem_tx_cnt" not in fill_diag_body
+        and "writel(" not in fill_diag_body,
+        "r12-4: zx279133_pon_fill_diag_snap() is strictly read-only (no bind_stat_monitors/writel)")
+
     serdes_c_path = tree / "drivers/phy/zte/phy-zx279133-pon-serdes.c"
     if serdes_c_path.is_file():
         serdes_c = strip_comments(read(serdes_c_path))
@@ -587,6 +658,10 @@ def main():
                        "the board device tree uses the loss-of-signal trigger")
         report.require('linux,default-trigger = "zx279133-pon"' in board,
                        "the board device tree uses the green PON trigger")
+        report.require(
+            re.search(r"&pon_hw\s*\{[^}]*txp-gpios\s*=\s*<&gpio2\s+2\s+GPIO_ACTIVE_LOW>;",
+                      board, re.S) is not None,
+            "r12: the board device tree carries board-specific txp-gpios on &pon_hw")
     else:
         report.note("the board device tree is not in this tree")
 
@@ -599,9 +674,9 @@ def main():
                        and "clock-names =" in soc
                        and "reset-names =" in soc
                        and "pinctrl-0 = <&pon_ben_pins>;" in soc
-                       and "txp-gpios" in soc
-                       and "zte,defer-tx-until-configured" in soc,
-                       "the SoC dtsi declares eye-safe pon-hw@17000000 with DT clocks/resets/pinctrl/txp-gpios")
+                       and "zte,defer-tx-until-configured" in soc
+                       and "txp-gpios" not in soc,
+                       "the SoC dtsi declares eye-safe pon-hw@17000000 with DT clocks/resets/pinctrl and no board-specific txp-gpios")
     else:
         report.note("the SoC dtsi is not in this tree")
 
