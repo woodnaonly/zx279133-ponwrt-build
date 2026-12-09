@@ -65,7 +65,14 @@ function fixture(scenario) {
 	}};
 	const rpc = {declare: ({object, method}) => async (...args) => {
 		if (scenario.failRPC) throw Error('unavailable');
-		if (object === 'luci.skd840n-pon') return scenario.pon;
+		if (object === 'luci.skd840n-pon') {
+			if (method === 'wan_status') {
+				const raw = typeof scenario.wanStatus === 'function' ? scenario.wanStatus(args)
+					: (scenario.wanStatus || (typeof scenario.exec === 'function' ? scenario.exec(['/usr/libexec/sk-wan-switch', args[0] ? ['status', args[0]] : ['status']]) : (scenario.exec || JSON.stringify(wanStatus))));
+				return typeof raw === 'string' ? JSON.parse(raw) : raw;
+			}
+			return scenario.pon;
+		}
 		if (object === 'luci.skd840n-system') return scenario.system;
 		if (object === 'system') return {};
 		if (object === 'file' && method === 'exec') {
@@ -108,7 +115,7 @@ function fixture(scenario) {
 }
 
 // The answer of the privileged command that moves the second WAN around.
-const wanStatus = {wan1: {device: 'eth0', proto: 'dhcp', metric: '10', up: true},
+const wanStatus = {ok: true, wan1: {device: 'eth0', proto: 'dhcp', metric: '10', up: true},
 	wan2: {device: 'lan2', proto: 'dhcp', metric: '20', up: false, disabled: ''},
 	bridge: ['lan1', 'lan3', 'lan4'], primary: 'wan',
 	adaptive: {auto: '1', exclude: ''}, npu: {wan_ports: '', wan_type: 'N'},
@@ -175,6 +182,18 @@ assert.equal(views.length, 9);
 	assert.ok(!ui.diagnostics(sensitive).includes('SECRET'), 'recursive diagnostic field allowlists');
 	assert.match(ui.diagnostics(sensitive), /SK-D840N/);
 
+	// P1-9: opticalCard must render '未提供' (never fabricated 0.0) when debugfs fallback leaves temp/vcc/bias null,
+	// and modeLabel must recognize '10gepon' alias as 10G-EPON 非对称.
+	const statusMod = test.load('skd840n/status');
+	assert.match(statusMod.modeLabel('10gepon'), /10G-EPON 非对称/);
+	const optNullDom = statusMod.opticalCard({
+		pon: {optical: {present: true, chip: 'UX3361', temp_mc: null, vcc_mv: null, bias_ua: null, tx_01uw: null, rx_01uw: null, tx_disabled: true, rx_los: true}},
+		serdes: {profile: 'xgpon', pll_lock: true, cdr_lock: false, rx_los: true, diff_words: 0}
+	});
+	const optNullText = content(optNullDom);
+	assert.ok(!/0\.0 ℃|0\.00 V|0\.00 mA/.test(optNullText), 'opticalCard must not fabricate 0.0 for null telemetry: ' + optNullText);
+	assert.match(optNullText, /未提供 \/ 未提供/);
+
 	// Interactive cpufreq control test: active cpufreq renders controls and invokes /usr/libexec/sk-cpu-freq
 	const cpuSystem = {
 		cpu: {
@@ -218,6 +237,7 @@ assert.equal(views.length, 9);
 	const roCpuDom = await roCpuPage.render(await roCpuPage.load());
 	assert.match(content(roCpuDom), /只读/);
 	assert.equal(findButton(roCpuDom, '应用调频').disabled, true);
+	assert.equal(roCpuTest.execCalls.length, 0, 'P1-18: read-only cpu page must not invoke file.exec');
 
 	// CSS regression checks: guard against Argon 3 header::after overlay and inline tile gluing
 	const statusCss = fs.readFileSync(path.join(resources, 'skd840n/status.css'), 'utf8');
@@ -371,9 +391,14 @@ assert.equal(views.length, 9);
 					...wpCurrentStatus,
 					wan2: {...wpCurrentStatus.wan2, device: dev === 'none' ? '' : dev, proto},
 					primary,
-					pending: true
+					adaptive: {
+						auto: argv.includes('--auto') ? argv[argv.indexOf('--auto') + 1] : wpCurrentStatus.adaptive.auto,
+						exclude: argv.includes('--exclude') ? argv[argv.indexOf('--exclude') + 1] : wpCurrentStatus.adaptive.exclude
+					},
+					pending: true,
+					confirmed: false
 				};
-				return JSON.stringify({ok: true});
+				return JSON.stringify({ok: true, changed: true});
 			}
 			if (sub === 'confirm') {
 				wpCurrentStatus = {...wpCurrentStatus, pending: false, confirmed: true};
@@ -437,15 +462,10 @@ assert.equal(views.length, 9);
 	const wpApplyBtn = findButton(wpDom, '保存并应用');
 	wpApplyBtn.handlers.click();
 	await new Promise(r => setTimeout(r, 20));
-	assert.deepEqual(wpTest.uciCalls, [
-		['set', 'sk_wan', 'wan', 'auto', '1'],
-		['set', 'sk_wan', 'wan', 'exclude', 'lan1 lan4'],
-		['save'],
-		['commit', 'sk_wan']
-	], 'savePolicy must persist auto=1 and exclude="lan1 lan4" (mgmt + explicit LAN)');
+	assert.equal(wpTest.uciCalls.length, 0, 'P2-34: apply must pass --auto/--exclude atomically to sk-wan-switch without pre-mutating sk_wan');
 	const applyCall = wpTest.execCalls.find(c => c[0] === '/usr/libexec/sk-wan-switch' && c[1][0] === 'apply-wan2');
 	assert.ok(applyCall, 'apply-wan2 must be invoked');
-	assert.deepEqual(Array.from(applyCall[1]), ['apply-wan2', '--device', 'lan3', '--proto', 'dhcp', '--primary', 'wan2']);
+	assert.deepEqual(Array.from(applyCall[1]), ['apply-wan2', '--device', 'lan3', '--proto', 'dhcp', '--primary', 'wan2', '--auto', '1', '--exclude', 'lan1 lan4']);
 
 	// 5. After apply, confirm button enters 90s countdown and clicking invokes confirm
 	const wpConfirmBtn = findButton(wpDom, '确认保留');
@@ -501,6 +521,40 @@ assert.equal(views.length, 9);
 		assert.ok(b, `footer button ${label} must exist`);
 		assert.equal(b.disabled, true, `read-only must disable footer button ${label}`);
 	}
+	assert.equal(roWpTest.execCalls.length, 0, 'P1-18: read-only wanport page must use wan_status RPC and never call file.exec');
+
+	// 9. P1-17: apply-wan2 returning changed=false must NOT arm 90s pending countdown
+	const noopWpTest = fixture({
+		pon: wpPonLive,
+		skWan: {wan: {auto: '1', primary: 'wan', exclude: ''}},
+		wanStatus: JSON.stringify(wpInitialStatus),
+		exec: () => JSON.stringify({ok: true, changed: false})
+	});
+	const noopWpPage = noopWpTest.load('view/skd840n/wanport');
+	const noopWpDom = await noopWpPage.render(await noopWpPage.load());
+	findButton(noopWpDom, '保存并应用').handlers.click();
+	await new Promise(r => setTimeout(r, 20));
+	const noopConfirmBtn = findButton(noopWpDom, '确认保留');
+	assert.equal(noopConfirmBtn.disabled, true, 'P1-17: changed=false must not enable confirm button');
+	assert.match(content(noopWpDom), /配置未发生变化/);
+
+	// 10. P2-32: confirmed=true must not render stale pending banner even if pending=true
+	const confWpTest = fixture({
+		pon: wpPonLive,
+		skWan: {wan: {auto: '1', primary: 'wan', exclude: ''}},
+		wanStatus: JSON.stringify({...wpInitialStatus, pending: true, confirmed: true})
+	});
+	const confWpPage = confWpTest.load('view/skd840n/wanport');
+	const confWpDom = await confWpPage.render(await confWpPage.load());
+	assert.equal(findButton(confWpDom, '确认保留').disabled, true, 'P2-32: confirmed state must not enable confirm button');
+	assert.ok(!/待确认的配置变更/.test(content(confWpDom)), 'P2-32: confirmed state must not show pending banner');
+
+	// 11. P2-33: every L.url('admin/onu/...') link in wanport.js must match an actual menu.d route
+	const menuRoutes = new Set(Object.keys(menu));
+	for (const m of wanportSrc.matchAll(/L\.url\(\s*['"](admin\/onu\/[^'"]+)['"]\s*\)/g)) {
+		assert.ok(menuRoutes.has(m[1]), `P2-33: wanport.js references nonexistent menu route ${m[1]}`);
+	}
+	assert.ok(wanportSrc.includes("L.url('admin/onu/status')"), 'P2-33: wanport.js header button must link to admin/onu/status');
 
 	console.log(`PASS: ${renders} view renders, menu routes, refresh, protocol discovery, cpufreq control, wanport tri-state UI, read-only and credential redaction`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

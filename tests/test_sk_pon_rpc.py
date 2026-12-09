@@ -29,21 +29,31 @@ def run_tests(ucode):
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_text(value, encoding="utf-8")
 
-        def call(name, method="status"):
+        def call(name, method="status", req_args=None):
             source = (RPC / name).read_text(encoding="utf-8").split("\n", 1)[1]
             source = source.replace("import { readfile } from 'fs';", "")
             source = source.replace("import { readfile, stat } from 'fs';", "")
+            source = source.replace("import { readfile, stat, popen } from 'fs';", "")
             source = source.replace("import { readfile, glob } from 'fs';", "")
             program = fixture / "rpc.uc"
+            req_js = json.dumps({"args": req_args or {}})
             program.write_text(
                 "import { readfile as read_fixture, glob as glob_fixture, stat as stat_fixture } from 'fs';\n"
                 + "const FIXTURE = " + json.dumps(str(fixture)) + ";\n"
                 + "function readfile(p) { return substr(p, 0, length(FIXTURE)) == FIXTURE ? read_fixture(p) : read_fixture(FIXTURE + p); }\n"
                 + "function glob(p) { return glob_fixture(FIXTURE + p); }\n"
                 + "function stat(p) { return stat_fixture(FIXTURE + p); }\n"
+                + "function popen(cmd, mode) {\n"
+                + "  let stub = read_fixture(FIXTURE + '/_mock_popen.json');\n"
+                + "  if (stub == null) return null;\n"
+                + "  let cfg = json(stub);\n"
+                + "  let out = cfg[cmd];\n"
+                + "  if (out == null) return { read: () => '', close: () => 1 };\n"
+                + "  return { read: () => out.stdout, close: () => out.rc };\n"
+                + "}\n"
                 + "let api = (function() {\n"
                 + source
-                + "\n})();\nprint(sprintf('%J', api[" + json.dumps(name) + "][" + json.dumps(method) + "].call()));\n",
+                + "\n})();\nprint(sprintf('%J', api[" + json.dumps(name) + "][" + json.dumps(method) + "].call(" + req_js + ")));\n",
                 encoding="utf-8",
             )
             return json.loads(subprocess.check_output([ucode, str(program)], text=True))
@@ -57,29 +67,29 @@ def run_tests(ucode):
 
         write("/proc/uptime", "100.25 200.00\n")
         write("/proc/stat", "cpu 0 0 0 1\ncpu0 0 0 0 1\ncpu1 0 0 0 1\n")
-        write("/proc/123/stat", "123 (zxpond (test)) " + " ".join(["S"] + ["0"] * 18 + ["12345"] + ["0"] * 10))
+        write("/proc/123/stat", "123 (zte-pond (test)) " + " ".join(["S"] + ["0"] * 18 + ["12345"] + ["0"] * 10))
         marker = {"schema": 1, "pid": 123, "process_start": "12345", "updated_s": 99,
                   "enabled": True, "configuration_valid": True, "identity_configured": True,
                   "engine_ready": True, "transport_ready": True, "error": -95,
                   "registration_id": "SECRET", "password": "SECRET", "psk": "SECRET"}
-        write("/var/run/zxpond-status.json", json.dumps(marker))
+        write("/var/run/zte-pond-status.json", json.dumps(marker))
         for key, value in {"ifindex": "2", "carrier": "1", "speed": "2500", "statistics/rx_packets": "0"}.items():
             write("/sys/class/net/lan1/" + key, value + "\n")
         write("/sbin/fw4", "#!/bin/sh\n")
         current = call("luci.skd840n-pon")
         assert current["service"]["engine_ready"] is True
-        assert current["service"]["transport_ready"] is False  # No trust in a stale/forged marker capability.
+        assert current["service"]["transport_ready"] is False  # No trust in a marker claim without kernel pon-hw.
         assert "SECRET" not in json.dumps(current)
         assert current["ports"][0]["rx_packets"] == 0 and current["ports"][0]["tx_packets"] is None
         assert current["ports"][0]["speed_mbps"] == 2500
         assert current["acceleration"]["firewall4"] is True
         for field, bad in [("updated_s", 80), ("updated_s", 101), ("pid", "123"), ("schema", 2), ("process_start", "999")]:
-            write("/var/run/zxpond-status.json", json.dumps({**marker, field: bad}))
+            write("/var/run/zte-pond-status.json", json.dumps({**marker, field: bad}))
             assert call("luci.skd840n-pon")["service"] is None, field
-        write("/var/run/zxpond-status.json", json.dumps(marker))
-        write("/proc/123/stat", "123 (zxpond) Z " + " ".join(["0"] * 18 + ["12345"]))
+        write("/var/run/zte-pond-status.json", json.dumps(marker))
+        write("/proc/123/stat", "123 (zte-pond) Z " + " ".join(["0"] * 18 + ["12345"]))
         assert call("luci.skd840n-pon")["service"] is None
-        write("/var/run/zxpond-status.json", "{broken")
+        write("/var/run/zte-pond-status.json", "{broken")
         assert call("luci.skd840n-pon")["service"] is None
         write("/sys/class/net/lan1/speed", "-1\n")
         assert call("luci.skd840n-pon")["ports"][0]["speed_mbps"] is None
@@ -122,14 +132,14 @@ def run_tests(ucode):
         write("/sys/class/net/eth0/pon_serdes", "profile=10gepon_asym mode=5 pll_lock=1 cdr_lock=0 rx_los=1 pll_reg=0x00000001 rx_reg=0x00000001 diff=0\n")
         write("/sys/class/net/eth0/pon_bosa", "present=1 chip=GN28L95 pn=GN28L95 id=0xa0 caps=0x24 temp_mc=41250 vcc_mv=3310 bias_ua=0 tx_01uw=0 rx_01uw=0 tx_disable=1 rx_los=1\n")
         write("/sys/class/net/eth0/oam_transport", "implemented=1 ready=0 rx_ready=0 submitted=0 completed=0 error=-67\n")
-        write("/var/run/zxpond-status.json", json.dumps({
+        write("/var/run/zte-pond-status.json", json.dumps({
             **marker,
             "pon_mode": "10gepon_asym", "active_mode": "10gepon_asym",
             "omci_engine_ready": False, "oam_engine_ready": True,
             "oam_operator": "ctc", "oam_discovery": "passive-wait", "oam_ctc_version": 48,
             "oam_auth": "not-requested", "oam_rx_frames": 0, "oam_tx_frames": 0,
         }))
-        write("/proc/123/stat", "123 (zxpond) S " + " ".join(["0"] * 18 + ["12345"]))
+        write("/proc/123/stat", "123 (zte-pond) S " + " ".join(["0"] * 18 + ["12345"]))
         proto = call("luci.skd840n-pon")
         assert proto["pon"]["configured_mode"] == "10gepon_asym"
         assert proto["pon"]["chip_supported_modes"] == ["gpon", "xgpon", "xgspon", "epon", "10gepon_asym", "10gepon_sym"]
@@ -230,7 +240,7 @@ def run_tests(ucode):
             "/sys/class/net/eth0/oam_transport",
             "/sys/class/net/eth0/omci_transport",
             "/sys/class/net/eth0/pon_state",
-            "/var/run/zxpond-status.json",
+            "/var/run/zte-pond-status.json",
         ):
             p = fixture / legacy_path.lstrip("/")
             if p.exists():
@@ -263,8 +273,50 @@ def run_tests(ucode):
         assert hw_res["serdes"]["diff_words"] == 0
         assert hw_res["transport"]["implemented"] is True and hw_res["transport"]["submitted"] == 7
         assert hw_res["oam"]["transport"]["submitted"] == 1
+        assert hw_res["pon"]["chip_supported_modes"] == ["gpon", "xgpon", "xgspon", "epon", "10gepon_asym", "10gepon_sym"]
         assert "SECRET" not in json.dumps(hw_res)
-        print("PASS: real ucode RPCs, all-protocol PON/BOSA/SerDes/OAM fields, zx279133-pon-hw debugfs fallback, offload_status/ACL164/RX-hash, POSIX-ERE check, missing nodes, PID reuse/zombie/stale state, null values, temperature, no credentials")
+
+        # P1-9: 10gepon mode name normalization, pon-hw precedence over stale eth0/pon_serdes, and pon_bosa caps fallback
+        write("/sys/class/net/eth0/pon_serdes", "profile=none mode=0 pll_lock=0 cdr_lock=0 rx_los=1 pll_reg=0x0 rx_reg=0x0 diff=0\n")
+        write("/sys/class/net/eth0/pon_bosa", "present=1 chip=GN28L95 pn=GN28L95 id=0xa0 caps=0x24 temp_mc=41250 vcc_mv=3310 bias_ua=0 tx_01uw=0 rx_01uw=0 tx_disable=1 rx_los=1\n")
+        write(
+            "/sys/kernel/debug/zx279133-pon-hw/status",
+            "driver=zx279133-pon-hw\n"
+            "initialized=1\n"
+            "mode=1 (10gepon)\n"
+            "init_errno=0\n"
+            "bosa_present=1 bosa_chip=GN28L95 bosa_tx_disabled=1 bosa_rx_los=0\n"
+            "pll_locked=1 rx_los=0 cdr_locked=1 serdes_diff_words=0\n"
+            "onu_state=O5\n"
+            "service_ready=1\n",
+        )
+        epon_hw = call("luci.skd840n-pon")
+        assert epon_hw["pon"]["active_mode"] == "10gepon_asym"
+        assert epon_hw["pon"]["family"] == "ieee"
+        assert epon_hw["pon"]["bosa_supported_modes"] == ["xgpon", "10gepon_asym"]
+        assert epon_hw["pon"]["mode_compatible"] is True
+        assert epon_hw["serdes"]["profile"] == "10gepon_asym"
+        assert epon_hw["serdes"]["pll_lock"] is True and epon_hw["serdes"]["rx_los"] is False
+
+        # P1-18: bounded read-only wan_status RPC validates client IP and rejects shell metacharacters
+        write("/_mock_popen.json", json.dumps({
+            "/usr/libexec/sk-wan-switch status": {
+                "rc": 0,
+                "stdout": json.dumps({"ok": True, "mgmt_port": "", "pending": False, "confirmed": False}),
+            },
+            "/usr/libexec/sk-wan-switch status 192.168.9.25": {
+                "rc": 0,
+                "stdout": json.dumps({"ok": True, "mgmt_port": "lan1", "pending": False, "confirmed": True}),
+            },
+        }))
+        ws_bare = call("luci.skd840n-pon", "wan_status")
+        assert ws_bare["ok"] is True and ws_bare["mgmt_port"] == ""
+        ws_ip = call("luci.skd840n-pon", "wan_status", {"client": "192.168.9.25"})
+        assert ws_ip["ok"] is True and ws_ip["mgmt_port"] == "lan1"
+        for bad_client in ("192.168.9.25;id", "$(id)", "lan1 --device", "-x", "1.2.3.4\nid"):
+            ws_bad = call("luci.skd840n-pon", "wan_status", {"client": bad_client})
+            assert ws_bad["ok"] is False, (bad_client, ws_bad)
+        print("PASS: real ucode RPCs, all-protocol PON/BOSA/SerDes/OAM fields, zx279133-pon-hw debugfs fallback, wan_status read-only RPC, offload_status/ACL164/RX-hash, POSIX-ERE check, missing nodes, PID reuse/zombie/stale state, null values, temperature, no credentials")
 
 
 if __name__ == "__main__":

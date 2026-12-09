@@ -40,13 +40,9 @@ class PublishConditionTests(unittest.TestCase):
                 if "upload-artifact" in step.get("uses", ""):
                     self.assertNotIn("inputs.publish_release", step.get("if", ""))
         self.assertEqual(published, 2)
-        # The 6.18 line publishes nothing, so it has no switch either.
-        legacy = yaml.load((ROOT / ".github/workflows/build-sk-d840n.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-        dispatch = (legacy.get("on") or {}).get("workflow_dispatch") or {}
-        self.assertNotIn("publish_release", dispatch.get("inputs") or {})
-        self.assertEqual([s for job in legacy["jobs"].values()
-                          for s in job.get("steps", [])
-                          if "action-gh-release" in s.get("uses", "")], [])
+        # The retired 6.18 workflows have been removed; only the 7.3 line remains.
+        self.assertFalse((ROOT / ".github/workflows/build-sk-d840n.yml").exists())
+        self.assertFalse((ROOT / ".github/workflows/diagnose-config.yml").exists())
 
     def test_disabled_publication_keeps_validated_firmware_downloadable(self):
         doc = yaml.load((ROOT / ".github/workflows/build-sk-d840n-73.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)

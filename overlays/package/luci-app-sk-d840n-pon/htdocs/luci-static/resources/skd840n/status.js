@@ -9,6 +9,7 @@ var MODE_LABELS = {
 	xgpon: 'XG-PON (10G/2.5G)',
 	xgspon: 'XGS-PON (10G/10G)',
 	epon: 'EPON (1.25G/1.25G)',
+	'10gepon': '10G-EPON 非对称 (10G/1.25G)',
 	'10gepon_asym': '10G-EPON 非对称 (10G/1.25G)',
 	'10gepon_sym': '10G-EPON 对称 (10G/10G)'
 };
@@ -48,8 +49,8 @@ function opticalCard(data) {
 		ui.tile('芯片支持制式', modeList(pon.chip_supported_modes) || 'GPON / XG-PON / XGS-PON / EPON / 10G-EPON'),
 		ui.tile('BOSA 物理支持制式', opt ? (modeList(opt.supported_modes) || '未知（通用 SFF-8472）') : '未检测到 BOSA'),
 		ui.tile('BOSA 型号 / PN', opt ? (opt.chip + (opt.part_number ? ' / ' + opt.part_number : '')) : '未检测到'),
-		ui.tile('模块温度 / 电压', opt ? ((opt.temp_mc / 1000).toFixed(1) + ' ℃ / ' + (opt.vcc_mv / 1000).toFixed(2) + ' V') : null),
-		ui.tile('偏置电流 / 激光状态', opt ? ((opt.bias_ua / 1000).toFixed(2) + ' mA / TX ' + (opt.tx_disabled ? '安全关闭' : '开启')) : null),
+		ui.tile('模块温度 / 电压', opt ? ((opt.temp_mc != null ? (opt.temp_mc / 1000).toFixed(1) + ' ℃' : '未提供') + ' / ' + (opt.vcc_mv != null ? (opt.vcc_mv / 1000).toFixed(2) + ' V' : '未提供')) : null),
+		ui.tile('偏置电流 / 激光状态', opt ? ((opt.bias_ua != null ? (opt.bias_ua / 1000).toFixed(2) + ' mA' : '未提供') + ' / TX ' + (opt.tx_disabled ? '安全关闭' : '开启')) : null),
 		ui.tile('光功率 (TX / RX)', opt ? (formatPower(opt.tx_01uw) + ' / ' + formatPower(opt.rx_01uw)) : null),
 		ui.tile('SerDes Profile / Diff', serdes ? (serdes.profile + '（diff ' + (serdes.diff_words == null ? '-' : serdes.diff_words) + '/49）') : null),
 		ui.tile('SerDes PLL / CDR / LOS', serdes ? ((serdes.pll_lock ? 'PLL 锁定' : 'PLL 未锁') + ' · ' + (serdes.cdr_lock ? 'CDR 锁定' : 'CDR 未锁') + ' · ' + (serdes.rx_los ? 'LOS' : '有光')) : null)

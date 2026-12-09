@@ -180,6 +180,82 @@ class SwitchTests(unittest.TestCase):
         self.assertIn("option disabled '1'", net)
         self.assertNotIn("option device 'none'", net)
 
+    def test_changing_proto_on_same_wan2_does_not_readd_port_to_bridge(self):
+        """P1-16: compute_ports must not put old_wan2 back into br-lan when old_wan2 == new_wan2."""
+        self.apply("--device", "lan2", "--proto", "dhcp")
+        proc = self.apply("--device", "lan2", "--proto", "pppoe", "--username", "user1", "--password", "pass1")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        reply = json.loads(proc.stdout)
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["changed"])
+        self.assertNotIn("lan2", reply["bridge"])
+        net = self.board.config_text("network")
+        self.assertNotIn("list ports 'lan2'", net)
+        self.assertIn("option device 'lan2'", net)
+        self.assertIn("option proto 'pppoe'", net)
+
+    def test_changing_primary_or_credentials_or_policy_on_same_port_is_not_dropped(self):
+        """P1-17: idempotence must check primary, credentials, static fields, and adaptive policy."""
+        self.apply("--device", "lan2", "--proto", "pppoe", "--username", "u1", "--password", "p1", "--primary", "wan")
+        proc = self.apply("--device", "lan2", "--proto", "pppoe", "--primary", "wan2")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(json.loads(proc.stdout)["changed"])
+        self.assertEqual(self.board.uci_get("sk_wan.wan.primary"), "wan2")
+        self.assertEqual(self.board.uci_get("network.wan.metric"), "20")
+        self.assertEqual(self.board.uci_get("network.wan2.metric"), "10")
+
+        proc2 = self.apply("--device", "lan2", "--proto", "pppoe", "--username", "u2", "--password", "p1", "--primary", "wan2")
+        self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+        self.assertTrue(json.loads(proc2.stdout)["changed"])
+        self.assertEqual(self.board.uci_get("network.wan2.username"), "u2")
+
+        proc3 = self.apply("--device", "lan2", "--proto", "pppoe", "--username", "u2", "--password", "p1", "--primary", "wan2")
+        self.assertEqual(proc3.returncode, 0, proc3.stdout + proc3.stderr)
+        self.assertFalse(json.loads(proc3.stdout)["changed"])
+
+    def test_confirm_clears_pending_in_status(self):
+        """P2-32: status must report pending=false, confirmed=true after confirm."""
+        self.apply("--device", "lan2", "--proto", "dhcp")
+        st_before = self.status()
+        self.assertTrue(st_before["pending"])
+        self.assertFalse(st_before["confirmed"])
+        proc = self.board.run(fx.SWITCH, ["confirm"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        st_after = self.status()
+        self.assertFalse(st_after["pending"])
+        self.assertTrue(st_after["confirmed"])
+
+    def test_policy_auto_and_exclude_are_atomic_and_rolled_back(self):
+        """P2-34: --auto and --exclude are persisted atomically and restored on rollback."""
+        self.apply("--device", "lan2", "--proto", "dhcp", "--auto", "1", "--exclude", "lan1")
+        self.board.run(fx.SWITCH, ["confirm"])
+        self.assertEqual(self.board.uci_get("sk_wan.wan.auto"), "1")
+        self.assertEqual(self.board.uci_get("sk_wan.wan.exclude"), "lan1")
+
+        proc = self.apply("--device", "lan3", "--proto", "dhcp", "--auto", "0", "--exclude", "lan1 lan4")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.board.uci_get("sk_wan.wan.auto"), "0")
+        self.assertEqual(self.board.uci_get("sk_wan.wan.exclude"), "lan1 lan4")
+
+        rb = self.board.run(fx.SWITCH, ["rollback"])
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        self.assertEqual(self.board.uci_get("sk_wan.wan.auto"), "1")
+        self.assertEqual(self.board.uci_get("sk_wan.wan.exclude"), "lan1")
+
+    def test_missing_option_value_and_die_json_escape(self):
+        """P2-34: missing flag value must exit cleanly with valid escaped JSON."""
+        proc = self.apply("--device")
+        self.assertNotEqual(proc.returncode, 0)
+        parsed = json.loads(proc.stdout)
+        self.assertIs(parsed["ok"], False)
+        self.assertIn("missing value", parsed["error"])
+
+        proc2 = self.apply("--device", 'bad "port"\\x')
+        self.assertNotEqual(proc2.returncode, 0)
+        parsed2 = json.loads(proc2.stdout)
+        self.assertIs(parsed2["ok"], False)
+        self.assertIn('bad "port"\\x', parsed2["error"])
+
     # ---- the management port ----
 
     def test_the_management_port_is_found(self):

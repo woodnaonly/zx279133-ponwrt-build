@@ -41,7 +41,7 @@ return view.extend({
 
 		o = s.taboption('identity', form.Flag, 'enabled', '启用本地协议服务');
 		o.rmempty = false;
-		o.description = '启动 zxpond 并切换 PON SerDes 制式、加载 OMCI/OAM 引擎；不代表设备已向 OLT 注册。';
+		o.description = '启动 zte-pond 并切换 PON SerDes 制式、加载 OMCI/OAM 引擎；不代表设备已向 OLT 注册。';
 
 		o = s.taboption('identity', form.ListValue, 'pon_mode', 'PON 协议制式');
 		o.value('xgpon', 'XG-PON（G.987，10G/2.5G，1577/1270 nm）');
@@ -96,7 +96,7 @@ return view.extend({
 			if (dev) uci.unset('network', dev['.name'], 'macaddr');
 			uci.unset('pon', section, 'mac_address');
 		};
-		o.description = '持久化写入 /etc/config/network（eth0 设备），同步生效于 eth0、oam 网卡、EPON/10G-EPON OAM 源地址及 SN 自动推导。';
+		o.description = '持久化写入 /etc/config/network（eth0 设备），同步生效于 eth0、EPON/10G-EPON OAM 源地址及 SN 自动推导。';
 
 		o = s.taboption('identity', form.Value, 'gpon_password', 'GPON 认证密码（10 字节）');
 		o.password = true;

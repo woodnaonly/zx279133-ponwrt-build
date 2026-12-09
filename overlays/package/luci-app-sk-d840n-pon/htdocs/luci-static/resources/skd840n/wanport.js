@@ -23,6 +23,14 @@
 // constructor" before it shows anything.  Every other module in this
 // package exports `baseclass.extend(...)` for the same reason.
 
+var callWanStatus = rpc.declare({
+	object: 'luci.skd840n-pon',
+	method: 'wan_status',
+	params: ['client'],
+	expect: { '': {} },
+	reject: true
+});
+
 var exec = rpc.declare({
 	object: 'file',
 	method: 'exec',
@@ -66,9 +74,13 @@ function run(args) {
 }
 
 function status(client) {
-	var args = ['status'];
-	if (client) args.push(client);
-	return run(args);
+	return callWanStatus(client || undefined).then(function(parsed) {
+		if (!parsed || parsed.ok !== true) {
+			var why = (parsed && parsed.error) ? parsed.error : 'the command failed';
+			return Promise.reject(new Error(String(why).trim() || 'the command failed'));
+		}
+		return parsed;
+	});
 }
 
 function applyWan2(opts) {
@@ -86,6 +98,10 @@ function applyWan2(opts) {
 		}
 	}
 	if (opts.primary) args.push('--primary', opts.primary);
+	if (opts.auto !== undefined && opts.auto !== null)
+		args.push('--auto', (opts.auto === true || opts.auto === '1' || opts.auto === 1) ? '1' : '0');
+	if (opts.exclude !== undefined && opts.exclude !== null)
+		args.push('--exclude', String(opts.exclude));
 	return run(args);
 }
 

@@ -251,7 +251,7 @@ return view.extend({
 		var userEdited = false;
 		var selectedPort = null;
 
-		var pending = !!(liveStatus && liveStatus.pending === true);
+		var pending = !!(liveStatus && liveStatus.pending === true && liveStatus.confirmed !== true);
 		var remaining = 0;
 		var streak = 0;
 		var probeTimer = null;
@@ -707,21 +707,29 @@ return view.extend({
 			var excludeStr = buildExcludeString(draft, mgmt);
 			setBusy(true);
 			banner.textContent = '正在保存策略并应用端口角色…';
-			wanport.savePolicy(draft.auto, excludeStr).then(function() {
-				return wanport.applyWan2({
-					device: device,
-					proto: proto,
-					username: userBox.value,
-					password: passBox.value,
-					ipaddr: ipBox.value,
-					netmask: maskBox.value,
-					gateway: gwBox.value,
-					primary: draft.primary
-				});
-			}).then(function() {
+			wanport.applyWan2({
+				device: device,
+				proto: proto,
+				username: userBox.value,
+				password: passBox.value,
+				ipaddr: ipBox.value,
+				netmask: maskBox.value,
+				gateway: gwBox.value,
+				primary: draft.primary,
+				auto: draft.auto,
+				exclude: excludeStr
+			}).then(function(res) {
 				serverCfg = cloneConfig(draft);
 				userEdited = false;
-				armPending();
+				if (res && res.changed === true) {
+					armPending();
+				} else {
+					pending = false;
+					remaining = 0;
+					clearPendingTimers();
+					updateConfirmButton();
+					banner.textContent = '配置未发生变化，无需重新应用。';
+				}
 				renderConfigPill();
 				reloadStatus(false);
 			}).catch(function(err) {
@@ -797,6 +805,16 @@ return view.extend({
 						syncControlsFromDraft();
 					}
 					hasSyncedServer = true;
+					var srvPending = (nextStatus.pending === true && nextStatus.confirmed !== true);
+					if (!srvPending && pending) {
+						pending = false;
+						remaining = 0;
+						clearPendingTimers();
+						updateConfirmButton();
+					} else if (srvPending && !pending) {
+						pending = true;
+						updateConfirmButton();
+					}
 				}
 
 				updated.textContent = (nextStatus || nextPon) ? '已读取当前快照' : '读取失败';
@@ -922,7 +940,7 @@ return view.extend({
 				E('div', { class: 'skd-refresh-controls' }, [
 					updated,
 					refreshBtn,
-					E('a', { class: 'cbi-button skd-wp-head-btn', href: L.url('admin/onu/overview') }, '运行状态')
+					E('a', { class: 'cbi-button skd-wp-head-btn', href: L.url('admin/onu/status') }, '运行状态')
 				])
 			]),
 			E('p', { class: 'cbi-map-descr skd-page-descr' }, '管理光口主 WAN 与面板电口备用 WAN / 智能盲插角色。光口恒作为主入口，当前管理口自动防断网保护。'),

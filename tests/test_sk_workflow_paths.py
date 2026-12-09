@@ -33,7 +33,6 @@ ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "tools/check-sk-workflow-paths.py"
 
 DEFAULT_WORKFLOWS = [
-    ".github/workflows/build-sk-d840n.yml",
     ".github/workflows/build-sk-d840n-73.yml",
 ]
 

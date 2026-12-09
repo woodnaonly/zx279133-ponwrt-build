@@ -2,10 +2,8 @@ name: ZX279133 SK-D840N Build (Linux 7.3 line)
 
 # The 7.3 bring-up line.
 #
-# It builds the same board on the kernel generation the reference firmware
-# runs (Linux 7.3.6), with cnjn's rewritten ZX279133 NPU driver, and it is
-# the release line: the 6.18 line (build-sk-d840n.yml) only builds and
-# uploads its artifacts, and this workflow publishes the release.
+# It builds the board on Linux 7.3.6 with cnjn's rewritten ZX279133 NPU
+# driver, and it is the sole SK-D840N release line.
 #
 # The kernel is not a submodule and not a fork here.  cnjn ships the driver
 # as a patch series (target/linux/zte/patches-7.3) that is applied to a
@@ -54,14 +52,6 @@ on:
   push:
     paths:
       - .github/workflows/build-sk-d840n-73.yml
-      # This line's paths gate reads the 6.18 line's workflow as well - the
-      # two lines share one gate, and the verdict for the 6.18 line is part
-      # of what this line checks.  So a change to that file is a change to
-      # what this line checks, and it has to start a build here.  It did not
-      # list it, and the same hole in the other direction - the 6.18 line's
-      # gate reads this line's workflow - is why a broken publish
-      # condition survived a commit without anything noticing.
-      - .github/workflows/build-sk-d840n.yml
       # The release line gate reads every workflow file in the repository,
       # because it has to know which of them publish.  So a change to any
       # of them changes what that gate says, and it has to start a build.
@@ -256,14 +246,10 @@ on:
       # controls that say whether it still notices when that changes.
       - tools/check-sk-release-line.py
       - tests/test_sk_release_line.py
-      # The OMCI engine is a copy of six upstream files with our own
-      # changes on top of them, and the lock file is what says so.  A
-      # change to the lock, to the gate that reads it, or to the control
-      # that says whether the gate still notices, changes what the build
-      # checks, so it has to start a build.
-      - tools/check-omci-upstream-lock.py
-      - tools/refresh-omci-upstream.py
-      - tests/test_sk_omci_upstream_lock.py
+      # Unified C11 PON userspace tools and IPsec live-MMIO diagnostic tools.
+      - tools/zte-pon-tools/**
+      - tools/ipsec-live-mmio/**
+      - overlays/package/utils/zte-pon-tools/**
       - tools/check-sk-workflow-paths.py
       - tests/test_sk_workflow_paths.py
       # The judge that turns the trial's read-out table into a verdict, and
@@ -413,13 +399,6 @@ jobs:
           python3 tests/test_gatecheck.py
           python3 tests/test_ctl_payload.py
           python3 tests/test_sk_image_drivers.py
-          # The OMCI engine in this repository is a copy of six upstream
-          # files with our own changes on top of them.  The lock file says
-          # which upstream the copy was taken from and what we changed in
-          # each of them, and this gate says the copy is still that copy -
-          # the same answer every time, with no way out needed to get it.
-          python3 tools/check-omci-upstream-lock.py --tree "$GITHUB_WORKSPACE"
-          python3 tests/test_sk_omci_upstream_lock.py --tree "$GITHUB_WORKSPACE"
           # The switch engine's table set: the controls say whether the gate
           # still notices when a table goes missing, when a table is declared
           # with another width, or when a base is written down again.  It
@@ -451,8 +430,7 @@ jobs:
           # moment it is edited.  This line had ten such files, and the
           # release line had two.
           python3 tools/check-sk-workflow-paths.py \
-            --workflow .github/workflows/build-sk-d840n-73.yml \
-            --workflow .github/workflows/build-sk-d840n.yml
+            --workflow .github/workflows/build-sk-d840n-73.yml
           python3 tests/test_sk_workflow_paths.py
           # The LAN bridge on the first boot of a fresh rootfs.  The network
           # config is generated in the preinit stage, before the 9132's DSA
@@ -597,47 +575,9 @@ jobs:
           grep -qx "SKD840N_HOST_PYTHON=$PY" "$GITHUB_ENV" || {
             echo "::error::SKD840N_HOST_PYTHON did not reach the build"; exit 1; }
 
-      # The OMCI engine is a Rust package: overlays/package/libs/libzxpon-omci
-      # builds it with cargo for aarch64-unknown-linux-musl.  The 6.18 line
-      # installs the toolchain in its own step; this line had none, so
-      # ZX_CARGO stayed empty, the package's Build/Compile ran "cargo build"
-      # with no cargo to run it, and the whole build died at the end of the
-      # Compile step with
-      #   ERROR: package/libs/libzxpon-omci failed to build.
-      # That is what runs 1 to 13 of this line reported, and the kernel was
-      # never the thing that failed.
-      #
-      # The assertions are the point of the step: without them the missing
-      # toolchain is only noticed fifty minutes later, in a package log
-      # nobody can read.
-      - name: Rust 1.100.1 for the OMCI engine
-        run: |
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup target add --toolchain 1.100.1 aarch64-unknown-linux-musl
-          ZX_CARGO="$(rustup which --toolchain 1.100.1 cargo)"
-          if [ ! -x "$ZX_CARGO" ]; then
-            echo "::error::no cargo at $ZX_CARGO"; exit 1
-          fi
-          if [ ! -x "$(dirname "$ZX_CARGO")/rustc" ]; then
-            echo "::error::no rustc next to $ZX_CARGO"; exit 1
-          fi
-          if ! rustup target list --toolchain 1.100.1 --installed \
-              | grep -qx aarch64-unknown-linux-musl; then
-            echo "::error::the aarch64-unknown-linux-musl target is not installed"; exit 1
-          fi
-          "$ZX_CARGO" --version
-          echo "ZX_CARGO=$ZX_CARGO" >> "$GITHUB_ENV"
-
-      # The user-space regression tests the retired 6.18 line ran in its own
-      # build job.  They were shared between the two lines, and with the
-      # 6.18 line retired this line runs them - otherwise they would stop
-      # running at all, and a gate that nobody runs is not a gate.
-      #
-      # They run here and not in the gates job because two of them need
-      # what this job has: the firmware interpreter (the sysupgrade test
-      # unpacks an image the kernel compressed with zopfli) and the Rust
-      # engine the OMCI package compiles.
-      - name: The user-space regression tests of the retired 6.18 line
+      # User-space regression tests that require the firmware venv python
+      # (zopfli sysupgrade unpacking) or host C11 compiler (zte-pon-tools / ucode).
+      - name: The user-space regression tests
         run: |
           set -e
           "$SKD840N_HOST_PYTHON" tests/test_sysupgrade.py
@@ -731,14 +671,12 @@ jobs:
           python3 tools/check-sk-switch-api.py \
             --tree "$KERNEL_TREE" --repo "$GITHUB_WORKSPACE"
 
-      # The PON / OMCI stack is this repository's own code in the 7.3 tree
-      # as well, and it cannot be compiled here either.  What is checked
-      # instead: the protocol core is closed, every kernel name the stack
-      # calls is visible in the file's own include closure, the tree's eth
-      # structure carries the fields the stack uses, the four hooks - the
-      # attach, the stop, the carrier kick and the management queue's
-      # prepare - are where the tree expects them, the three objects are in
-      # the NPU module, and the LED class the new code needs is on.
+      # The unified hardware PON stack is this repository's own code in the 7.3
+      # tree (zx279133-pon-hw.c + UAPI v2 /dev/zte-pon + kernel bridge header),
+      # verified statically here against the tree before the build: every kernel
+      # symbol it calls is in its include closure, struct zx279133_eth carries
+      # the unified OMCI/OAM/LED fields, Conflict #1/#2 eye-safety and SerDes
+      # hw_owned invariants hold, and retired legacy stubs remain absent.
       - name: Check the PON / OMCI stack against the 7.3 tree
         run: |
           python3 tools/check-sk-pon-api.py \
@@ -791,9 +729,15 @@ jobs:
       - name: Apply the OpenWrt-side overlays
         run: |
           cp -a overlays/. openwrt/
-          # overlays-73/ holds the files that differ between the kernel
-          # lines on the OpenWrt side: the zte target itself and the
-          # subtarget defaults.
+          # Sync single-source C11 zte-pon-tools sources and UAPI header into
+          # the OpenWrt package directory so the package compiles the exact
+          # authoritative sources from tools/zte-pon-tools/src and
+          # kernel-overlays-73/include/uapi/linux/zte_pon.h.
+          cp -a tools/zte-pon-tools/src openwrt/package/utils/zte-pon-tools/src
+          mkdir -p openwrt/package/utils/zte-pon-tools/uapi/linux
+          cp -a kernel-overlays-73/include/uapi/linux/zte_pon.h \
+            openwrt/package/utils/zte-pon-tools/uapi/linux/zte_pon.h
+          # overlays-73/ holds the 7.3 target definition and subtarget defaults.
           cp -a overlays-73/. openwrt/
           test -f openwrt/target/linux/zte/image/Makefile
           grep -q 'Device/skyworth_sk-d840n' openwrt/target/linux/zte/image/Makefile
@@ -1847,12 +1791,12 @@ jobs:
           # thing that tells a ring that was quarantined from a ring that
           # never had a problem.  An image without ethtool builds green and
           # leaves the trial blind, so the image has to carry it.
-          for package in zxpond libzxpon-omci luci-app-sk-d840n-pon \
+          for package in zte-pon-tools luci-app-sk-d840n-pon \
                          luci-mod-system firewall4 nftables tc-tiny \
                          luci-app-firewall rpcd-mod-ucode ucode-mod-fs ethtool; do
             grep -q "^$package " "$MANIFEST" || {
               echo "::error::the image manifest is missing $package"
-              grep -E '^(zxpond|libzxpon-omci|luci-|firewall4|nftables|tc-|rpcd-|ucode-|ethtool)' "$MANIFEST" || true
+              grep -E '^(zte-pon-tools|luci-|firewall4|nftables|tc-|rpcd-|ucode-|ethtool)' "$MANIFEST" || true
               exit 1; }
           done
           echo "the image carries the packages the board needs"

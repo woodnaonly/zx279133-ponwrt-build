@@ -41,20 +41,15 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 TESTS = ROOT / "tests"
 
-# The workflow of the 6.18 line and the one of the 7.3 release line.
-LEGACY = "build-sk-d840n.yml"
+# Retired 6.18 workflows that must stay deleted; only the 7.3 release line remains.
+RETIRED_WORKFLOWS = ("build-sk-d840n.yml", "diagnose-config.yml")
 PUBLISH = "build-sk-d840n-73.yml"
 
-# The steps the retired 6.18 line keeps: the retired marker and the
-# gate job.  It has no build job and no bootweb job any more - the 7.3
-# line builds the firmware and carries the bootweb candidate.
-LEGACY_JOBS = {"retired", "check-led-gates"}
 PUBLISH_JOBS = {"check-gates", "build", "bootweb"}
 
 # The steps of the 7.3 release line that carry the whole point of the line.
 PUBLISH_STEPS = [
     "The firmware tools",
-    "Rust 1.100.1 for the OMCI engine",
     "Prepare the Linux 7.3.6 tree",
     "Check the board layer against the 7.3 tree",
     "Apply the board layer",
@@ -188,11 +183,14 @@ PUBLISH_TRIGGERS = [
     "configs/sk-d840n-73.json",
     # The gate that says which of the two lines publishes, and the
     # controls that say whether it still notices when that changes.
+    # Unified C11 PON userspace tools and IPsec live-MMIO tools.
+    "tools/zte-pon-tools/**",
+    "tools/ipsec-live-mmio/**",
     "tools/check-sk-release-line.py",
     "tests/test_sk_release_line.py",
 ]
 
-# The gates both lines run before they build anything.
+# Core repository gates run in check-gates before any build.
 SHARED_GATES = [
     "tests/test_sk_led_dts_gate.py",
     "tests/test_sk_layout.py",
@@ -202,8 +200,6 @@ SHARED_GATES = [
     "tests/test_ctl_payload.py",
     "tools/check-sk-release-line.py",
     "tests/test_sk_release_line.py",
-    "tools/check-omci-upstream-lock.py",
-    "tests/test_sk_omci_upstream_lock.py",
 ]
 
 # The gates only the 7.3 release line runs, because they are about the 7.3 release line: the
@@ -409,47 +405,14 @@ def main():
     if failures.items:
         return failures.report("workflows")
 
-    legacy = docs.get(LEGACY)
     publish = docs.get(PUBLISH)
-    failures.check(legacy is not None, f"{LEGACY} is present")
+    for retired in RETIRED_WORKFLOWS:
+        failures.check(retired not in docs, f"retired 6.18 workflow {retired} is absent")
     failures.check(publish is not None, f"{PUBLISH} is present")
-    if legacy is None or publish is None:
+    if publish is None:
         return failures.report("workflows")
-
-    print("\nthe retired 6.18 line")
-    release_jobs = set((legacy.get("jobs") or {}).keys())
-    for job in sorted(LEGACY_JOBS):
-        failures.check(job in release_jobs, f"{LEGACY} has the job {job}")
-    failures.check(
-        str(((legacy.get("jobs") or {}).get("check-led-gates") or {}).get("name", ""))
-        == "LED CI regression",
-        f"{LEGACY} names its gate job")
-    release_gate = run_text(legacy, "check-led-gates")
-    for gate in SHARED_GATES:
-        failures.check(gate in release_gate,
-                       f"the 6.18 line runs {gate}")
-
-    # The retirement itself is checked here, because "the 6.18 line is
-    # retired" is a statement about this file and not about the code.  A
-    # push trigger put back into it would start a build on every change to
-    # the repository - which is the thing the retirement is for - and a
-    # publish step put back into it would put a second line's build on the
-    # Releases page.
-    failures.check(not has_push_trigger(legacy),
-                   f"{LEGACY} is not started by a push")
-    failures.check("workflow_dispatch" in (legacy.get("on", legacy.get(True)) or {}),
-                   f"{LEGACY} can still be run by hand")
-    legacy_release = any(
-        "softprops/action-gh-release" in str(step.get("uses") or "")
-        for job in (legacy.get("jobs") or {}).values()
-        for step in (job.get("steps") or []))
-    failures.check(not legacy_release,
-                   f"{LEGACY} publishes nothing")
-    pushing = [name for name in (LEGACY, PUBLISH)
-               if has_push_trigger(docs[name])]
-    failures.check(pushing == [PUBLISH],
-                   "the 7.3 line is the only SK-D840N line a push starts "
-                   f"({pushing})")
+    failures.check(has_push_trigger(publish),
+                   f"{PUBLISH} is started by a push")
 
     print("\nthe 7.3 release line")
     bringup_jobs = set((publish.get("jobs") or {}).keys())
@@ -498,8 +461,6 @@ def main():
     failures.check(not any("softprops/action-gh-release" in str(step.get("uses") or "")
                             for step in bootweb_steps),
                    "the bootweb candidate is uploaded, not published")
-    failures.check("bootweb" not in release_jobs,
-                   f"{LEGACY} has no bootweb job any more")
 
     print("\nthe path filter of the 7.3 release line")
     triggers = triggers_of(publish)
@@ -548,15 +509,14 @@ def main():
                    run_text(publish, "check-gates"),
                    "the 7.3 release line runs the release version controls")
 
-    print("\nthe OMCI engine's toolchain is installed on the release line")
-    for workflow, doc in ((PUBLISH, publish),):
-        text = run_text(doc, "build")
-        failures.check("rustup toolchain install" in text,
-                       f"{workflow} installs the Rust toolchain")
-        failures.check("aarch64-unknown-linux-musl" in text,
-                       f"{workflow} adds the aarch64 musl target")
-        failures.check("ZX_CARGO=" in text,
-                       f"{workflow} hands ZX_CARGO to the build")
+    # Single-track C11 PON userspace (zte-pon-tools) replaces Rust libzxpon-omci,
+    # so the release line no longer installs a Rust toolchain or passes ZX_CARGO.
+    print("\nthe release line uses pure C11 zte-pon-tools with no Rust toolchain")
+    publish_build_text = run_text(publish, "build")
+    failures.check("rustup toolchain install" not in publish_build_text,
+                   f"{PUBLISH} does not install an unused Rust toolchain")
+    failures.check("ZX_CARGO=" not in publish_build_text,
+                   f"{PUBLISH} does not pass unused ZX_CARGO")
 
     # The image's kernel is compressed by zopfli, not gzip: mkgzip.py does
     # "import zopfli.gzip" with no fallback, because gzip -9 cannot fit the
@@ -574,7 +534,7 @@ def main():
                    "the 7.3 release line checks that the image's own script imports")
 
     print("\nthe gate jobs only name tests that exist")
-    for workflow, job in ((LEGACY, "check-led-gates"), (PUBLISH, "check-gates")):
+    for workflow, job in ((PUBLISH, "check-gates"),):
         for test in referenced_tests(run_text(docs[workflow], job)):
             failures.check((ROOT / test).is_file(),
                            f"{workflow} runs {test}, which exists")
@@ -734,29 +694,18 @@ def main():
     if loop:
         listed = loop.group(1).split()
     failures.check(bool(listed), "the package gate has a package list")
-    for package in ("zxpond", "libzxpon-omci", "firewall4", "nftables"):
+    for package in ("zte-pon-tools", "firewall4", "nftables"):
         failures.check(package in listed,
                        f"the package gate requires {package} in the image")
 
-    # The 7.3 line had no download cache, and that is not only a speed
-    # question: one of the packages it needs is fetched with git, and run
-    # #14 (head 0af2270) failed on exactly that while the 6.18 line's
-    # run #364 at the same commit succeeded.  The two lines clone the same
-    # OpenWrt tree, so the same cache serves both - which only works if
-    # the key is the same.
-    print("\nthe 7.3 release line caches the downloads the way the 6.18 line does")
+    print("\nthe 7.3 release line caches the downloads")
     bringup_cache = [step for step in steps_of(publish, "build")
                       if str(step.get("name") or "") == "Cache dl/"]
-    release_cache = [step for step in steps_of(legacy, "build")
-                     if str(step.get("name") or "") == "Cache dl/"]
     failures.check(bool(bringup_cache), "the 7.3 release line has a download cache")
-    if bringup_cache and release_cache:
+    if bringup_cache:
         bringup_with = bringup_cache[0].get("with") or {}
-        release_with = release_cache[0].get("with") or {}
-        failures.check(bringup_with.get("path") == release_with.get("path"),
-                       "both lines cache the same directory")
-        failures.check(bringup_with.get("key") == release_with.get("key"),
-                       "both lines use the same cache key, so they share it")
+        failures.check(bringup_with.get("path") == "openwrt/dl",
+                       "the download cache targets openwrt/dl")
 
     # The Compile step has to say which package failed.  It used to look for
     # the package's own log under logs/ and for the words a failed download
@@ -1043,19 +992,12 @@ def main():
         failures.check("logs/$(basename" not in body,
                        "the step does not read a log that is never written")
 
-    # The two lines clone the same repository but not the same commit, so the
-    # shared dl/ cache is a cache and not a copy of one build's downloads.
-    # The check is on the two commits themselves and not on a phrase in a
-    # comment.
-    print("\nthe two lines build different trees")
-    release_env = (legacy or {}).get("env") or {}
+    print("\nthe 7.3 release line pins its OpenWrt source")
     bringup_env = (publish or {}).get("env") or {}
-    failures.check(bool(release_env.get("IW_URL")) and
-                   release_env.get("IW_URL") == bringup_env.get("IW_URL"),
-                   "both lines clone the same repository")
-    failures.check(bool(release_env.get("IW_SHA")) and
-                   release_env.get("IW_SHA") != bringup_env.get("IW_SHA"),
-                   "the two lines build different trees")
+    failures.check(bool(bringup_env.get("IW_URL")),
+                   "the 7.3 workflow pins IW_URL")
+    failures.check(bool(bringup_env.get("IW_SHA")),
+                   "the 7.3 workflow pins IW_SHA")
     failures.check("the same IW_URL and IW_SHA" not in
                    (WORKFLOWS / PUBLISH).read_text(encoding="utf-8"),
                    "the 7.3 workflow does not claim the two lines share a commit")
@@ -1355,7 +1297,7 @@ def main():
         failures.check(bool(probes), "the probe list is not empty")
         labels = [str(p.get("label", "")) for p in probes or []]
         slices = set(re.findall(r"slice (\d+)", " ".join(labels)))
-        failures.check(slices == {"3", "4", "5", "7", "10", "11", "12", "13", "14"},
+        failures.check(slices == {"3", "4", "5", "7", "10", "11", "12", "13", "14", "15"},
                        "the probe list covers the slices that moved code into "
                        "the tree")
         failures.check(any("conduit" in label for label in labels),

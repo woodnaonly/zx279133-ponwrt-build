@@ -1,21 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check that one line publishes, and that it is the 7.3 one.
+"""Check that the single 7.3 release line publishes cleanly and has no legacy 6.18 drift.
 
-One line builds this board and publishes it: the 7.3 line
-(build-sk-d840n-73.yml).  The 6.18 line (build-sk-d840n.yml) is retired -
-it is run by hand only, it builds nothing and it publishes nothing - and
-this gate says so, so that a publish step put back into it is noticed.
-
-That split is a decision, and a decision nobody wrote down is a decision
-that can be undone by accident.  A publish step added to the 6.18 line
-puts two lines' builds on the same Releases page; the 7.3 line's tag
-changed to look like the 6.18 one makes the two indistinguishable,
-because the two lines count their runs separately - "skd840n_flash_98_..."
-does not say which of the two built it, and both lines have a run 98.
-
-So the split is checked, and the check reads the workflow files as YAML and
-compares what they say, not what the comment above them says.
+Only one SK-D840N release line exists in this repository: the 7.3 line
+(build-sk-d840n-73.yml).  The retired 6.18 workflows (build-sk-d840n.yml and
+diagnose-config.yml) have been removed so only the 7.x line remains.
 
 The files a release ships are compared with the files the 7.3 build
 actually produced.  That listing is not written here: it is the measured
@@ -46,9 +35,9 @@ except ImportError:                                    # pragma: no cover
     sys.exit(2)
 
 
-# The line that builds and uploads, and publishes nothing.
-LEGACY = "build-sk-d840n.yml"
-# The release line.
+# Retired 6.18 workflow filenames that must stay deleted.
+RETIRED_WORKFLOWS = ("build-sk-d840n.yml", "diagnose-config.yml")
+# The sole SK-D840N release line.
 PUBLISH = "build-sk-d840n-73.yml"
 
 RELEASE_ACTION = "softprops/action-gh-release"
@@ -296,21 +285,6 @@ def locked_version(root, relative, report):
     return version or None
 
 
-def retired_kernel_version(doc):
-    """The retired line's kernel version, out of its own workflow file.
-
-    The version is not written here.  A version written into a decision is
-    right for one line and wrong for every other one, and the lint over
-    this repository says so.  The retired line names its own version in
-    its own env block, and that is where this gate reads it from - the
-    check that the 7.3 release body does not mention the other line's
-    kernel needs the other line's kernel, and the file that knows it is
-    the file that was building it.
-    """
-    env = doc.get("env") or {}
-    return str(env.get("KVER") or "")
-
-
 def analyse(texts, fixture_text, root):
     """Everything the gate has to say about these workflow files."""
     report = Report()
@@ -320,10 +294,13 @@ def analyse(texts, fixture_text, root):
             docs[name] = yaml.safe_load(text)
         except yaml.YAMLError as error:
             report.require(False, f"{name} parses", str(error))
-    legacy = docs.get(LEGACY)
+    for retired in RETIRED_WORKFLOWS:
+        report.require(retired not in docs,
+                       f"retired 6.18 workflow {retired} is absent",
+                       f"{retired} must stay deleted; only the 7.x line remains")
     publish = docs.get(PUBLISH)
-    if legacy is None or publish is None:
-        report.require(False, "the two SK-D840N workflows are present")
+    if publish is None:
+        report.require(False, "the 7.3 SK-D840N workflow is present")
         return report
 
     produced = parse_fixture(fixture_text)
@@ -332,20 +309,13 @@ def analyse(texts, fixture_text, root):
                    f"the listing has these sections: {sorted(produced)}")
 
     version = locked_version(root, LOCK_SEVEN, report)
-    other = retired_kernel_version(legacy)
-    report.require(bool(other),
-                   "the retired line says which kernel version it was",
-                   "its own workflow file has no KVER in its env block")
-    if version is None or not other:
+    if version is None:
         return report
 
     publishing = sorted(name for name, doc in docs.items() if publish_steps(doc))
     report.require(publishing == [PUBLISH],
                    "the 7.3 line is the only line that publishes",
                    f"these workflows publish: {publishing}")
-    report.require(not publish_steps(legacy),
-                   "the 6.18 line publishes nothing",
-                   "the release line is the 7.3 one")
 
     steps = publish_steps(publish)
     report.require(bool(steps), "the 7.3 line publishes a release")
@@ -389,9 +359,9 @@ def analyse(texts, fixture_text, root):
         report.require(version in body,
                        "the 7.3 release body names the kernel it ships",
                        f"the body does not say {version}")
-        report.require(other not in body,
-                       "the 7.3 release body does not name the other line's kernel",
-                       f"the body mentions {other}")
+        report.require(not re.search(r"\b6\.18(?:\.\d+)?\b", body),
+                       "the 7.3 release body does not name the retired 6.18 kernel",
+                       "the body mentions 6.18")
 
         if mode == "flash":
             report.require("immortalwrt-sk-d840n-sysupgrade.bin" in names,
@@ -404,9 +374,6 @@ def analyse(texts, fixture_text, root):
 
     report.require("publish_release" in dispatch_inputs(publish),
                    "the 7.3 line offers the publish switch")
-    report.require("publish_release" not in dispatch_inputs(legacy),
-                   "the 6.18 line has no publish switch",
-                   "it publishes nothing, so a switch would be a lie")
 
     export_text = step_run_text(publish, "build", "Validate and export the partitions")
     exported = [name for name in FLASH_FILES if name in export_text]

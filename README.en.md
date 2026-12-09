@@ -51,8 +51,7 @@ See the [#337 acceptance report](bootweb/reports/2026-11-05-native241-337-accept
 
 | Line | Workflow | Kernel | Publication | Outputs |
 | --- | --- | --- | --- | --- |
-| 7.3 line (the only maintained and release line) | `ZX279133 SK-D840N Build (Linux 7.3 line)`, `build-sk-d840n-73.yml` | vanilla linux-7.3.4 + `kernel-patches/7.3/` | Publishes Releases tagged `skd840n_73_flash_<run_number>_<run_id>` and `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifacts `sk-d840n-73-images-flash`, `sk-d840n-73-images-initramfs`, `sk-d840n-73-logs` on failure, and the Bootweb candidate `sk-d840n-bootweb-native241` (a candidate only, never published as a Release) |
-| 6.18 line (retired) | `ZX279133 SK-D840N Build`, `build-sk-d840n.yml` (kept only as a retirement marker) | 6.18.38 with official stable patches through 6.18.60; this line no longer builds | Archived: no longer publishes; the batch of 6.18 releases already on the Releases page is kept as an archive | No artifacts any more: this line no longer builds |
+| 7.3 line (the only maintained and release line) | `ZX279133 SK-D840N Build (Linux 7.3 line)`, `build-sk-d840n-73.yml` | vanilla linux-7.3.6 + `kernel-patches/7.3/` | Publishes Releases tagged `skd840n_73_flash_<run_number>_<run_id>` and `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifacts `sk-d840n-73-images-flash`, `sk-d840n-73-images-initramfs`, `sk-d840n-73-logs` on failure, and the Bootweb candidate `sk-d840n-bootweb-native241` (a candidate only, never published as a Release) |
 
 Things that are easy to get wrong:
 
@@ -325,21 +324,18 @@ System firmware builds on GitHub Actions Ubuntu runners; Bootweb uses an indepen
 - `publish_release` defaults to `true`. Disable it to skip Release publication; successful jobs still provide Artifacts. It can be disabled for comparative RAM testing.
 - The 7.3 line's artifacts are kept for 14 days.
 
-6.18 line: retired, no longer a build line.
+6.18 line: removed; only the 7.x build line remains.
 
-- The workflow file `build-sk-d840n.yml` is still in the repository, but it is only a retirement marker now: it keeps `workflow_dispatch` (it can be run by hand), no change in this repository starts it any more, and it no longer builds, no longer publishes Releases and no longer uploads Actions artifacts.
-- The two jobs left in the file are `retired` (which prints the retirement notice and runs the three gates that still apply) and `check-led-gates` (the LED gate regression).
-- Its env block is kept on purpose and `KVER` still reads `6.18.60`: that is the version number the release line's gate reads to know the other generation's, not evidence that this line still builds.
-- The source tree and the gates that belonged to this line are gone: the kernel lock file `configs/sk-d840n-stable.json`, that line's kernel patches, the tree preparation script and the driver overlay directory `kernel-overlays/`. What is left is `reference/6.18/zx279133-np.c` — a frozen reference file the 7.3 line's switch table set gate compares against; it is not compiled.
-- The retirement decision, the disposal, the migration mapping, the list of deleted files and the rollback are in [docs/112](docs/112-the-6-18-line-is-retired-20261129.md).
+- The retired 6.18 workflows (`build-sk-d840n.yml`, `diagnose-config.yml`) and 6.18-only kernel lock, patches, and driver overlay directory have been removed from the repository. Only `reference/6.18/zx279133-np.c` remains as a frozen reference file for the 7.3 switch table set gate; it is not compiled.
+- See [docs/112](docs/112-the-6-18-line-is-retired-20261129.md) for the historical retirement record.
 
 Notes:
 
 - Release publication requires repository permission for the workflow to write contents. Check Actions settings and logs if publication fails; a failed packaging step does not provide usable firmware.
 - Download from your fork's Releases or that run's Actions Artifacts after success. For failures, use logs for diagnosis, not incomplete images. Pushes affecting certain paths also trigger builds; a change to a `.md` file such as this README triggers a full 7.3 line build.
-- There is only one line left, so there is only one set of run numbers and one tag prefix (`skd840n_73_…`); the old `skd840n_…` tags are the previous generation's historical releases, so do not mix the run numbers of the two generations.
+- Only the 7.3 line remains, with tag prefix `skd840n_73_…`; older `skd840n_…` tags on the Releases page are historical archives.
 
-The [7.3 line workflow](.github/workflows/build-sk-d840n-73.yml) defines pinned sources and dependencies, overlays, checks and packaging; the [retired line's workflow](.github/workflows/build-sk-d840n.yml) is archived and holds only the retirement marker and the gates that still apply. The 7.3 line uses vanilla `linux-7.3.4`. Consult the version configuration and release provenance manifest.
+The [7.3 line workflow](.github/workflows/build-sk-d840n-73.yml) defines pinned sources and dependencies, overlays, checks and packaging. Consult `configs/sk-d840n-73.json` and `kernel-patches/7.3-local/MANIFEST.json` for the pinned 7.3 kernel version and patch manifest.
 
 <a id="faq"></a>
 
@@ -378,7 +374,6 @@ The included `kmod-mtd-rw` is not auto-loaded. It unlocks read-only partitions i
 | [U-Boot compatibility](docs/UBOOT-COMPAT.md) | FIT validation, session binding and layout restrictions |
 | [Test notes](tests/README.md) | Historical local rehearsal suites and fixture requirements; contains old paths and outdated counts, not a complete current CI inventory |
 | [The 7.3 line workflow](.github/workflows/build-sk-d840n-73.yml) | The steps, gates and publication rules of the current release line |
-| [The 6.18 line workflow (archived)](.github/workflows/build-sk-d840n.yml) | The retirement marker and the gates that still apply to the 6.18 line; it no longer builds and no longer publishes |
 | [Historical handoff](docs/HANDOFF.md) | An early snapshot; check its status, port conclusions and old commands against later records |
 
 `overlays/` contains OpenWrt packages and board configuration (including the second-WAN feature), `kernel-patches/` contains the kernel support (`kernel-patches/7.3/` is the 7.3 line's patch series), `overlays-73/` and `kernel-overlays-73/` are what the 7.3 line adds on top, `scripts/` configures the build tree, while `tools/` contains validation and experimental utilities. Some tools change device state or erase/write NAND; do not run them in bulk as a "self-test."

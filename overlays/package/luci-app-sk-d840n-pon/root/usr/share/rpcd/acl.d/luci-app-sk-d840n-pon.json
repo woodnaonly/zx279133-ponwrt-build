@@ -3,15 +3,13 @@
     "description": "Manage SK-D840N ONU configuration and read bounded status",
     "read": {
       "ubus": {
-        "luci.skd840n-pon": ["status", "offload_status"],
+        "luci.skd840n-pon": ["status", "offload_status", "wan_status"],
         "system": ["board"],
         "luci-rpc": ["getBoardJSON", "getHostHints", "getNetworkDevices"],
         "network": ["get_proto_handlers"],
         "network.device": ["status"],
-        "network.interface": ["dump"],
-        "file": ["exec"]
+        "network.interface": ["dump"]
       },
-      "file": { "/usr/libexec/sk-wan-switch": ["exec"] },
       "uci": ["pon", "network", "firewall", "sk_wan"]
     },
     "write": {
@@ -27,10 +25,8 @@
     "description": "Read SK-D840N CPU and thermal state and apply bounded cpufreq policy",
     "read": {
       "ubus": {
-        "luci.skd840n-system": ["status"],
-        "file": ["exec"]
+        "luci.skd840n-system": ["status"]
       },
-      "file": { "/usr/libexec/sk-cpu-freq": ["exec"] },
       "uci": ["sk_cpu"]
     },
     "write": {

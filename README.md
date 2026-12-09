@@ -51,8 +51,7 @@
 
 | 线 | 工作流 | 内核 | 发布 | 产物 |
 | --- | --- | --- | --- | --- |
-| 7.3 线（唯一的维护线与发布线） | `ZX279133 SK-D840N Build (Linux 7.3 line)`，`build-sk-d840n-73.yml` | vanilla linux-7.3.4 + `kernel-patches/7.3/` | 发 Release，标签 `skd840n_73_flash_<run_number>_<run_id>` 与 `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifact `sk-d840n-73-images-flash`、`sk-d840n-73-images-initramfs`、失败时的 `sk-d840n-73-logs`，以及 Bootweb 候选包 `sk-d840n-bootweb-native241`（只是候选包，不发布成 Release） |
-| 6.18 线（已退役） | `ZX279133 SK-D840N Build`，`build-sk-d840n.yml`（只保留为退役标记） | 6.18.38 + 官方稳定补丁到 6.18.60；这条线不再构建 | 已归档：不再发布；Releases 页上已有的一批 6.18 发布作为存档保留 | 不再出 artifact：该线已停建 |
+| 7.3 线（唯一的维护线与发布线） | `ZX279133 SK-D840N Build (Linux 7.3 line)`，`build-sk-d840n-73.yml` | vanilla linux-7.3.6 + `kernel-patches/7.3/` | 发 Release，标签 `skd840n_73_flash_<run_number>_<run_id>` 与 `skd840n_73_initramfs_<run_number>_<run_id>` | Actions artifact `sk-d840n-73-images-flash`、`sk-d840n-73-images-initramfs`、失败时的 `sk-d840n-73-logs`，以及 Bootweb 候选包 `sk-d840n-bootweb-native241`（只是候选包，不发布成 Release） |
 
 几条容易踩的地方：
 
@@ -325,21 +324,18 @@ RAM 镜像包含 `zrec`，启动并确认该次 RAM 系统可达后，可打开 
 - `publish_release` 默认 `true`；关闭后不发 Release，仍可从成功 job 下载 Artifacts。RAM 对照测试可关闭发布。
 - 7.3 线的 artifact 只保留 14 天。
 
-6.18 线：已退役，不再是构建线。
+6.18 线：已彻底移除，仓库仅保留 7.x 构建线。
 
-- 工作流文件 `build-sk-d840n.yml` 还留在仓库里，但它现在只是一份退役标记：只保留 `workflow_dispatch`（可手动跑），仓库里任何改动都不会触发它，它不再构建、不再发布 Release，也不再上传 Actions artifact。
-- 文件里剩下的两个作业是 `retired`（打印退役说明并跑三个仍然适用的门禁）和 `check-led-gates`（LED 门禁回归）。
-- 它的 env 块是刻意留着的，`KVER` 仍写 `6.18.60`：那是发布线的门禁用来读「另一代的版本号」的，不是这条线还在构建的证据。
-- 这条线专属的源码树与门禁已删除：内核锁文件 `configs/sk-d840n-stable.json`、那条线的内核补丁、树准备脚本，以及驱动覆盖目录 `kernel-overlays/`。留下来的只有 `reference/6.18/zx279133-np.c`，一份冻结参照件，供 7.3 线的开关表集门禁对照，不参与编译。
-- 退役决定、处置、迁移映射表、被删文件清单与回滚办法见 [docs/112](docs/112-the-6-18-line-is-retired-20261129.md)。
+- 退役的 6.18 工作流（`build-sk-d840n.yml`、`diagnose-config.yml`）以及 6.18 专属内核锁、补丁与驱动覆盖目录均已从仓库删除；仅保留 `reference/6.18/zx279133-np.c` 作为冻结参照件供 7.3 线的开关表集门禁对照，不参与编译。
+- 历史退役记录见 [docs/112](docs/112-the-6-18-line-is-retired-20261129.md)。
 
 注意事项：
 
 - 发布 Release 需要仓库允许工作流写入内容；权限错误请检查 Actions 设置和日志，不要把失败的出包当成固件。
 - 构建成功后，从自己 Fork 的 Releases 或该次 Actions Artifacts 下载；失败时只取日志诊断，不使用不完整产物。工作流对部分路径的 push 也会自动触发构建；README 之类的 `.md` 改动会触发 7.3 线的一次完整构建。
-- 只剩一条线，run 号只有一套，标签前缀只有 `skd840n_73_…`；旧的 `skd840n_…` 标签来自上一代线的历史发布，不要把两代的编号混着看。
+- 仓库仅保留 7.3 单线，标签前缀统一为 `skd840n_73_…`；Releases 页上更早的 `skd840n_…` 标签为历史归档发布。
 
-固定源码与依赖、应用覆盖、检查和打包流程以 [7.3 线工作流](.github/workflows/build-sk-d840n-73.yml) 为准；[退役线的工作流](.github/workflows/build-sk-d840n.yml) 已归档，只剩退役标记与仍然适用的门禁。7.3 线用的是 vanilla `linux-7.3.4`；以版本配置和发布溯源清单为准。
+固定源码与依赖、应用覆盖、检查和打包流程以 [7.3 线工作流](.github/workflows/build-sk-d840n-73.yml) 为准。7.3 线内核版本与补丁清单以 `configs/sk-d840n-73.json` 和 `kernel-patches/7.3-local/MANIFEST.json` 为准。
 
 <a id="faq"></a>
 
@@ -379,7 +375,6 @@ RAM 镜像包含 `zrec`，启动并确认该次 RAM 系统可达后，可打开 
 | [U-Boot 兼容性](docs/UBOOT-COMPAT.md) | FIT 校验、会话绑定及布局限制 |
 | [测试说明](tests/README.md) | 早期本地排演套件及夹具要求；有历史路径和过时统计，不是当前 CI 总清单 |
 | [7.3 线工作流](.github/workflows/build-sk-d840n-73.yml) | 当前发布线的构建步骤、门禁与发布规则 |
-| [6.18 线工作流（已归档）](.github/workflows/build-sk-d840n.yml) | 6.18 线的退役标记与仍然适用的门禁；不再构建、不再发布 |
 | [历史交接](docs/HANDOFF.md) | 早期交接快照；其中状态、端口结论与旧命令需结合后续记录核对 |
 
 `overlays/` 保存 OpenWrt 包和板级配置（含面板口当第二条 WAN 那套），`kernel-patches/` 保存内核适配（`kernel-patches/7.3/` 是 7.3 线的补丁系列），`overlays-73/` 与 `kernel-overlays-73/` 是 7.3 线专有的那部分，`scripts/` 用于配置构建树，`tools/` 包含检查和实验工具。工具目录中有会改变设备状态甚至擦写 NAND 的脚本，不要批量执行来"自检"。
@@ -388,7 +383,7 @@ RAM 镜像包含 `zrec`，启动并确认该次 RAM 系统可达后，可打开 
 
 - [cnjn/ImmortalWrt](https://github.com/cnjn/ImmortalWrt)：ImmortalWrt 基底及 ZX279133 构建目标。
 - [cnjn/linux-mainline-zte-zxslc-sr1010](https://github.com/cnjn/linux-mainline-zte-zxslc-sr1010)：ZX279133 外部内核与驱动基底。
-- [pbs05/ponwrt](https://github.com/pbs05/ponwrt) 及 [openwrt-pon-userspace](https://github.com/pbs05/openwrt-pon-userspace)：构建模式与 PON 用户态参考；本仓库的 OMCI 引擎取自后者，其上游版本与本地改动由 `overlays/package/libs/libzxpon-omci/omci/UPSTREAM.lock.json` 钉住；其他平台的驱动不能直接视为 SK-D840N 可用。
+- [pbs05/ponwrt](https://github.com/pbs05/ponwrt) 及 [openwrt-pon-userspace](https://github.com/pbs05/openwrt-pon-userspace)：构建模式与 PON 用户态参考；其他平台的驱动不能直接视为 SK-D840N 可用。
 - [huxiangjs/SK-D840N-OpenWRT](https://github.com/huxiangjs/SK-D840N-OpenWRT)：社区固件、引导程序和布局参考。
 
 各组件按其随附许可证与来源声明使用；完整 NAND 备份、个人凭据、校准数据和设备身份不作为公共固件分发。

@@ -82,8 +82,6 @@ class BootwebWorkflowTests(unittest.TestCase):
         cls.doc = yaml.load(cls.text, Loader=yaml.BaseLoader)
         cls.jobs = cls.doc["jobs"]
         cls.job = cls.jobs["bootweb"]
-        cls.archived = yaml.load((ROOT / ARCHIVED_WORKFLOW).read_text(encoding="utf-8"),
-                                  Loader=yaml.BaseLoader)
 
     def test_the_bootweb_job_runs_on_a_push_and_only_by_hand_when_it_is_asked_for(self):
         inputs = self.doc["on"]["workflow_dispatch"]["inputs"]
@@ -122,13 +120,14 @@ class BootwebWorkflowTests(unittest.TestCase):
         self.assertEqual(matrix_modes(matrix, False), ["initramfs", "flash"])
         self.assertEqual(matrix_modes(matrix, True), ["initramfs"])
 
-    def test_the_retired_line_does_not_carry_the_bootweb_job(self):
-        # The job moved to the 7.3 line.  The retired line builds nothing,
-        # and it must not build the candidate either: the candidate would
-        # then be built from two lines, and the two builds would not be
-        # the same bytes.
-        self.assertNotIn("bootweb", self.archived["jobs"])
-        self.assertEqual(set(self.archived["jobs"]), {"retired", "check-led-gates"})
+    def test_the_retired_line_is_removed_and_only_73_carries_bootweb(self):
+        # The retired 6.18 workflow is deleted; only the 7.3 line carries bootweb.
+        self.assertFalse((ROOT / ARCHIVED_WORKFLOW).exists())
+        for wf in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            if wf.name == Path(WORKFLOW).name:
+                continue
+            other = yaml.load(wf.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+            self.assertNotIn("bootweb", other.get("jobs") or {}, wf.name)
 
     def test_the_bootweb_tree_and_this_test_trigger_a_push(self):
         paths = self.doc["on"]["push"]["paths"]

@@ -1,7 +1,7 @@
 #!/usr/bin/env ucode
 // SPDX-License-Identifier: GPL-2.0-or-later
 'use strict';
-import { readfile, stat } from 'fs';
+import { readfile, stat, popen } from 'fs';
 
 const MODE_BITS = [
 	[1, 'gpon'],
@@ -76,6 +76,7 @@ function pon_hw_status() {
 		}
 	}
 	if (fields.driver != 'zx279133-pon-hw') return null;
+	if (mode_name == '10gepon') mode_name = '10gepon_asym';
 	let family = null;
 	if (mode_name == 'epon' || mode_name == '10gepon_asym' || mode_name == '10gepon_sym')
 		family = 'ieee';
@@ -108,9 +109,7 @@ function pon_hw_status() {
 	};
 }
 function serdes_info(hw) {
-	let fields = kv(text('/sys/class/net/eth0/pon_serdes'));
-	if (fields == null) {
-		if (hw == null) return null;
+	if (hw != null) {
 		return {
 			profile: hw.mode_name || 'unknown',
 			mode: hw.mode_id,
@@ -122,6 +121,8 @@ function serdes_info(hw) {
 			diff_words: hw.serdes_diff_words
 		};
 	}
+	let fields = kv(text('/sys/class/net/eth0/pon_serdes'));
+	if (fields == null || fields.profile == 'pon-hw-owned') return null;
 	return {
 		profile: fields.profile || 'unknown',
 		mode: int_val(fields.mode),
@@ -170,8 +171,8 @@ function bosa_info(hw) {
 		rx_los: int_val(fields.rx_los) == 1
 	};
 }
-function service(now) {
-	let raw = readfile('/var/run/zxpond-status.json'), state;
+function service(now, hw) {
+	let raw = readfile('/var/run/zte-pond-status.json'), state;
 	try { state = raw == null ? null : json(raw); } catch (error) { return null; }
 	if (type(state) != 'object' || state.schema != 1 || type(state.pid) != 'int' || state.pid <= 0 ||
 		type(state.updated_s) != 'int' || now == null || state.updated_s > now || now - state.updated_s > 12)
@@ -191,7 +192,9 @@ function service(now) {
 		engine_ready: state.engine_ready == true,
 		omci_engine_ready: state.omci_engine_ready == true,
 		oam_engine_ready: state.oam_engine_ready == true,
-		transport_ready: false,
+		transport_ready: hw != null && state.transport_ready == true,
+		service_ready: hw != null && state.service_ready == true,
+		backend_state: type(state.backend_state) == 'string' ? state.backend_state : null,
 		pon_mode: type(state.pon_mode) == 'string' ? state.pon_mode : null,
 		active_mode: type(state.active_mode) == 'string' ? state.active_mode : null,
 		mode_error: type(state.mode_error) == 'int' ? state.mode_error : null,
@@ -201,6 +204,8 @@ function service(now) {
 		oam_auth: type(state.oam_auth) == 'string' ? state.oam_auth : null,
 		oam_rx_frames: type(state.oam_rx_frames) == 'int' ? state.oam_rx_frames : null,
 		oam_tx_frames: type(state.oam_tx_frames) == 'int' ? state.oam_tx_frames : null,
+		omci_rx_frames: type(state.omci_rx_frames) == 'int' ? state.omci_rx_frames : null,
+		omci_tx_frames: type(state.omci_tx_frames) == 'int' ? state.omci_tx_frames : null,
 		error: type(state.error) == 'int' ? state.error : null,
 		kernel_identity_error: type(state.kernel_identity_error) == 'int' ? state.kernel_identity_error : null
 	};
@@ -358,13 +363,17 @@ function status() {
 			tx_packets: number(root + 'statistics/tx_packets'), rx_errors: number(root + 'statistics/rx_errors'),
 			rx_dropped: number(root + 'statistics/rx_dropped') });
 	}
-	let svc = service(now);
 	let hw = pon_hw_status();
+	let svc = service(now, hw);
 	let mode_kv = kv(text('/sys/class/net/eth0/pon_mode'));
 	let caps_kv = kv(text('/sys/class/net/eth0/pon_caps'));
-	let chip_mask = caps_kv ? int_val(caps_kv.chip) : null;
-	let bosa_mask = caps_kv ? int_val(caps_kv.bosa) : null;
 	let optical = bosa_info(hw);
+	let chip_mask = caps_kv ? int_val(caps_kv.chip) : (hw != null ? 0x7e : null);
+	let bosa_mask = caps_kv ? int_val(caps_kv.bosa) : (optical && optical.caps_mask != null ? optical.caps_mask : null);
+	let bosa_modes = decode_caps(bosa_mask);
+	let active_mode = mode_kv ? mode_kv.active : (hw ? hw.mode_name : (svc ? svc.active_mode : null));
+	let mode_compat = caps_kv ? int_val(caps_kv.compatible) == 1
+		: (bosa_modes != null && active_mode != null ? index(bosa_modes, active_mode) >= 0 : null);
 	let omci_tx = transport_file('/sys/class/net/eth0/omci_transport');
 	if (omci_tx == null && hw != null) {
 		omci_tx = {
@@ -421,12 +430,12 @@ function status() {
 		serdes: serdes_info(hw),
 		pon: {
 			software_state: text('/sys/class/net/eth0/pon_state') || (hw ? hw.onu_state : null),
-			configured_mode: mode_kv ? mode_kv.configured : (hw ? hw.mode_name : (svc ? svc.pon_mode : null)),
-			active_mode: mode_kv ? mode_kv.active : (hw ? hw.mode_name : (svc ? svc.active_mode : null)),
+			configured_mode: mode_kv ? mode_kv.configured : (svc && svc.pon_mode ? svc.pon_mode : (hw ? hw.mode_name : null)),
+			active_mode: active_mode,
 			family: mode_kv ? mode_kv.family : (hw ? hw.family : null),
 			chip_supported_modes: decode_caps(chip_mask),
-			bosa_supported_modes: decode_caps(bosa_mask),
-			mode_compatible: caps_kv ? int_val(caps_kv.compatible) == 1 : null,
+			bosa_supported_modes: bosa_modes,
+			mode_compatible: mode_compat,
 			transport_ready: false,
 			optical: optical,
 			registered: null
@@ -435,4 +444,32 @@ function status() {
 		ports
 	};
 }
-return { 'luci.skd840n-pon': { status: { call: status }, offload_status: { call: offload_status } } };
+function wan_status(req) {
+	let client = req && req.args && type(req.args.client) == 'string' ? trim(req.args.client) : '';
+	if (client != '') {
+		let is_v4 = match(client, /^[0-9]{1,3}[.][0-9]{1,3}[.][0-9]{1,3}[.][0-9]{1,3}$/);
+		let is_v6 = index(client, ':') >= 0 && match(client, /^[0-9a-fA-F:.]{2,45}$/);
+		if (!is_v4 && !is_v6)
+			return { ok: false, error: 'invalid client address' };
+	}
+	let cmd = client != ''
+		? '/usr/libexec/sk-wan-switch status ' + client
+		: '/usr/libexec/sk-wan-switch status';
+	let proc = popen(cmd, 'r');
+	if (proc == null)
+		return { ok: false, error: 'unable to execute sk-wan-switch status' };
+	let raw = proc.read('all');
+	let rc = proc.close();
+	let parsed = null;
+	try { parsed = raw == null ? null : json(raw); } catch (e) { parsed = null; }
+	if (rc != 0 || type(parsed) != 'object' || parsed.ok != true)
+		return { ok: false, error: (parsed && type(parsed.error) == 'string') ? parsed.error : 'sk-wan-switch status failed' };
+	return parsed;
+}
+return {
+	'luci.skd840n-pon': {
+		status: { call: status },
+		offload_status: { call: offload_status },
+		wan_status: { args: { client: '' }, call: wan_status }
+	}
+};

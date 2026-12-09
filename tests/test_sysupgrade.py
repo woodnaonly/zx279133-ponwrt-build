@@ -574,7 +574,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("SKD840N_HOST_PYTHON=$PY", prepare)
         # The regression tests are their own step on this line, and they
         # run under the interpreter the image stage is pinned to.
-        regression = self.steps["The user-space regression tests of the retired 6.18 line"]["run"]
+        regression = self.steps["The user-space regression tests"]["run"]
         self.assertIn("tests/test_sysupgrade.py", regression)
         self.assertIn('"$SKD840N_HOST_PYTHON" tests/test_sysupgrade.py', regression)
 
@@ -642,14 +642,9 @@ class WorkflowTests(unittest.TestCase):
                         initramfs_names)
         self.assertTrue(any(name.endswith("rootfs.cpio.gz")
                             for name in initramfs_names), initramfs_names)
-        # The retired 6.18 line is kept as an archive, and it publishes
-        # nothing: exactly one line publishes a release.
-        archived = yaml.safe_load((REPO / ".github/workflows/build-sk-d840n.yml").read_text(encoding="utf-8"))
-        self.assertNotIn("build", archived["jobs"])
-        for job in archived["jobs"].values():
-            for step in job.get("steps", []):
-                self.assertNotIn("action-gh-release", step.get("uses") or "")
-                self.assertNotIn("publish_release", yaml.safe_dump(step))
+        # The retired 6.18 workflow has been deleted; only the 7.3 line remains.
+        self.assertFalse((REPO / ".github/workflows/build-sk-d840n.yml").exists())
+        self.assertFalse((REPO / ".github/workflows/diagnose-config.yml").exists())
         triggers = self.workflow.get("on", self.workflow.get(True))
         self.assertIn("tests/test_sysupgrade.py", triggers["push"]["paths"])
 

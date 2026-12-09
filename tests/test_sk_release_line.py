@@ -96,14 +96,19 @@ class ReleaseLineControl(unittest.TestCase):
     def test_the_repository_passes_its_own_gate(self):
         self.assertEqual(self.run_gate(self.texts), [])
 
-    def test_a_publish_step_in_the_6_18_line_is_noticed(self):
+    def test_reintroducing_the_6_18_workflow_is_noticed(self):
         texts = dict(self.texts)
-        self.assertIn("\n      - uses: actions/checkout@v4\n", texts[LEGACY])
-        texts[LEGACY] = texts[LEGACY].replace(
-            "\n      - uses: actions/checkout@v4\n",
-            "\n" + PUBLISH_STEP + "      - uses: actions/checkout@v4\n", 1)
+        texts[LEGACY] = "name: legacy\non:\n  workflow_dispatch:\njobs:\n  retired:\n    runs-on: ubuntu-22.04\n    steps:\n      - uses: actions/checkout@v4\n"
         failures = self.run_gate(texts)
-        self.assertIn("the 6.18 line publishes nothing", failures)
+        self.assertIn(f"retired 6.18 workflow {LEGACY} is absent", failures)
+
+    def test_a_second_publishing_workflow_is_noticed(self):
+        texts = dict(self.texts)
+        texts["build-other.yml"] = (
+            "name: other\non:\n  workflow_dispatch:\njobs:\n  pub:\n"
+            "    runs-on: ubuntu-22.04\n    steps:\n" + PUBLISH_STEP
+        )
+        failures = self.run_gate(texts)
         self.assertIn("the 7.3 line is the only line that publishes", failures)
 
     def test_the_7_3_tag_without_the_line_in_it_is_noticed(self):
@@ -137,19 +142,8 @@ class ReleaseLineControl(unittest.TestCase):
         self.assertNotEqual(texts[PUBLISH], self.texts[PUBLISH], "the breaking did not happen")
         failures = self.run_gate(texts)
         self.assertIn("the 7.3 release body names the kernel it ships", failures)
-        self.assertIn("the 7.3 release body does not name the other line's kernel",
+        self.assertIn("the 7.3 release body does not name the retired 6.18 kernel",
                       failures)
-
-    def test_a_publish_switch_in_the_6_18_line_is_noticed(self):
-        # The retired line publishes nothing, so a switch on it would be a
-        # lie - and a lie that looks like the release line's own switch.
-        texts = dict(self.texts)
-        self.assertIn("\n  workflow_dispatch:\n", texts[LEGACY])
-        texts[LEGACY] = texts[LEGACY].replace(
-            "\n  workflow_dispatch:\n",
-            "\n  workflow_dispatch:\n    inputs:\n" + PUBLISH_INPUT, 1)
-        self.assertIn("the 6.18 line has no publish switch",
-                      self.run_gate(texts))
 
     def test_a_gate_called_with_an_option_it_does_not_take_is_noticed(self):
         # The run that found this: the workflow called this control with

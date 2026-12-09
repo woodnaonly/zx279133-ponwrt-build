@@ -25,7 +25,7 @@ names the number of invocations it found, so a reader can tell the difference
 between "there is nothing to check" and "this tool looked at all of them".
 
 Usage:
-  check-sk-workflow-paths.py --workflow .github/workflows/build-sk-d840n.yml
+  check-sk-workflow-paths.py --workflow .github/workflows/build-sk-d840n-73.yml
                              [--workflow ...] [--root ROOT]
 """
 import argparse
