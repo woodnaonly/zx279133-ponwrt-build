@@ -38,8 +38,8 @@ REGID=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233
 EOF
 "$BUILD/zte-pond" --migrate -c "$BUILD/pon.uci" --legacy-identity "$BUILD/legacy.id"
 [ -f "$BUILD/pon.uci" ]
-# A complete legacy identity (valid SN + REGID) migrates to an enabled config.
-grep -q "option enabled '1'" "$BUILD/pon.uci"
+# Migration keeps the identity but never auto-enables the PON (docs/100).
+grep -q "option enabled '0'" "$BUILD/pon.uci"
 grep -q "option serial_number '5445535401020304'" "$BUILD/pon.uci"
 grep -q "option registration_id_format 'hex'" "$BUILD/pon.uci"
 mode=$(stat -c %a "$BUILD/pon.uci" 2>/dev/null || stat -f %Lp "$BUILD/pon.uci")

@@ -3180,7 +3180,7 @@ int zte_migrate_legacy_identity(const char *destination, const char *legacy)
 		    "\toption registration_id '%s'\n"
 		    "\toption omcc_version '0xb0'\n"
 		    "\toption disable_enhanced_security '0'\n",
-		    (serial[0] && registration[0]) ? 1 : 0,
+		    0, /* migration never auto-enables: operator turns the PON on after review */
 		    serial, registration) < 0 ||
 	    fflush(output) != 0 || fsync(descriptor) != 0)
 		result = -EIO;
