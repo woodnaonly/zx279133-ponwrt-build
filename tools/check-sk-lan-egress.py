@@ -143,6 +143,11 @@ def check_tree(tree, report):
     busy = body.find("return NETDEV_TX_BUSY;")
     meta = body.find("desc->metadata[0] = cpu_to_le32(metadata0);")
 
+    strip_start = netdev.find("static int zx279133_lan_strip_transport_vlan(")
+    strip_end = netdev.find("\n}", strip_start) if strip_start >= 0 else -1
+    strip_fn = (netdev[strip_start:strip_end + 2]
+                if strip_start >= 0 and strip_end >= 0 else "")
+
     report.require(
         "static int zx279133_lan_strip_transport_vlan(" in netdev
         and strip >= 0
@@ -153,8 +158,8 @@ def check_tree(tree, report):
         "same jack - 5, which is a MAC with no peer on this board")
 
     report.require(
-        "ZX279133_LAN_TRANSPORT_VID_MIN -" in netdev
-        and "ZX279133_9132_UNI_PPU_FIRST" in netdev
+        "ZX279133_LAN_TRANSPORT_VID_MIN -" in strip_fn
+        and "ZX279133_9132_UNI_PPU_FIRST" in strip_fn
         and "ZX279133_LAN_TRANSPORT_VID_MIN +" in idm
         and "ZX279133_9132_UNI_PPU_FIRST" in idm,
         "the chip port the VID names is the one the receive path names",

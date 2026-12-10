@@ -204,14 +204,18 @@ def check_tree(tree, report):
         "port, so the two directions disagree about a frame from the "
         "2.5G jack")
 
+    start = netdev.find("static int zx279133_lan_strip_transport_vlan(")
+    end = netdev.find("\n}", start) if start >= 0 else -1
+    strip = netdev[start:end + 2] if start >= 0 and end >= 0 else ""
+
     chip_port = None
     if None not in (vid_min, vid_max, uni_first, outer_ppu):
         chip_port = vid_max - (vid_min - uni_first)
     report.require(
         chip_port is not None
         and chip_port == outer_ppu
-        and "vid - (ZX279133_LAN_TRANSPORT_VID_MIN -" in netdev
-        and "ZX279133_9132_UNI_PPU_FIRST" in netdev,
+        and "vid - (ZX279133_LAN_TRANSPORT_VID_MIN -" in strip
+        and "ZX279133_9132_UNI_PPU_FIRST" in strip,
         "the chip port the VID names is the 2.5G jack's port",
         "the transport VID does not name the outerphy's chip port, so the "
         "frame leaves by a port that has no cable in it")
@@ -251,8 +255,6 @@ def check_tree(tree, report):
         "without the assertion a fifth port can arrive without a fifth "
         "entry, and the table is read past its end")
 
-    start = netdev.find("static int zx279133_lan_strip_transport_vlan(")
-    strip = netdev[start:] if start >= 0 else ""
     report.require(
         "vid < ZX279133_LAN_TRANSPORT_VID_MIN ||" in strip
         and "vid > ZX279133_LAN_TRANSPORT_VID_MAX" in strip,
