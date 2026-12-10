@@ -722,8 +722,8 @@ def check_tree(tree: Path, report: Report):
     )
     c24_parser_ok = (
         parser_fn is not None
-        and "0x004f0000U" in parser_fn
-        and "0x002f0000U" in parser_fn
+        and "0x005f0000U" in parser_fn
+        and "0x003f0000U" in parser_fn
         and "0x0fff00ffU" in parser_fn
         and "ZX279133_ACL164_SUBTBL_V4_VLAN_CFG_CMD" in parser_fn
         and "ZX279133_ACL164_SUBTBL_V6_VLAN_CFG_CMD" in parser_fn
@@ -767,8 +767,8 @@ def check_tree(tree: Path, report: Report):
     rule_add_fn = extract_function(acl164, "zx279133_acl164_rule_add_locked")
     c26_parser_ok = (
         parser_fn is not None
-        and "0x004f0fffU" in parser_fn
-        and "0x002f0fffU" in parser_fn
+        and "0x005f0fffU" in parser_fn
+        and "0x003f0fffU" in parser_fn
         and "ZX279133_ACL164_SUBTBL_V4_QINQ_CFG_CMD" in parser_fn
         and "ZX279133_ACL164_SUBTBL_V6_QINQ_CFG_CMD" in parser_fn
         and subkey_fn is not None
@@ -857,6 +857,45 @@ def check_tree(tree: Path, report: Report):
         f"acl_mac50={c28_acl_ok} switch_fdb={c28_sw_ok}",
     )
 
+    # C-29: Phase 4A DSCP/ECN fidelity (r32.8), DUP 1 hardware port mirroring, and DS-Lite encap/decap safety
+    mangle_cls_fn = extract_function(offload, "zx279133_flow_mangle_class")
+    wan_alloc_fn = extract_function(acl164, "zx279133_acl164_wan_idx_alloc")
+    sw_mir_add_fn = extract_function(switch_c, "zx279133_switch_port_mirror_add")
+    np_mir_fn = extract_function(np_c, "zx279133_9132_port_mirror_set_locked")
+    c29_dscp_ok = (
+        mangle_cls_fn is not None
+        and "ZX279133_MCODE_FEAT_ACL164_DSCP_ECN" in mangle_cls_fn
+        and "traffic_class_ecn" in mangle_cls_fn
+        and entry_fn is not None
+        and "spec->dscp_ecn_en ? BIT(8)" in entry_fn
+    )
+    c29_dslite_ok = (
+        subkey_fn is not None
+        and "spec->dslite_decap" in subkey_fn
+        and "ZX279133_ACL164_KEY_INNER_IP" in subkey_fn
+        and wan_alloc_fn is not None
+        and "ZX279133_ACL164_WAN_TUN_DEPTH" in wan_alloc_fn
+        and entry_fn is not None
+        and "spec->mtu_en ? BIT(11)" in entry_fn
+        and parse_fn is not None
+        and "FLOW_ACTION_TUNNEL_ENCAP" in parse_fn
+        and "FLOW_ACTION_TUNNEL_DECAP" in parse_fn
+    )
+    c29_mirror_ok = (
+        ".port_mirror_add" in switch_code
+        and ".port_mirror_del" in switch_code
+        and sw_mir_add_fn is not None
+        and "to_port == port" in sw_mir_add_fn
+        and "zx279133_lan_service_port_mirror_set(" in sw_mir_add_fn
+        and np_mir_fn is not None
+        and "dst_ppu == src_ppu" in np_mir_fn
+    )
+    report.require(
+        c29_dscp_ok and c29_dslite_ok and c29_mirror_ok,
+        "C-29: Phase 4A DSCP/ECN (r32.8), DS-Lite (#116..#119 + INNER_IP key + MTU), and DUP 1 port mirroring enforce hardware bounds",
+        f"dscp={c29_dscp_ok} dslite={c29_dslite_ok} mirror={c29_mirror_ok}",
+    )
+
 
 def check_repo(repo: Path, report: Report):
     overlay_dts = repo / OVERLAY_ROOT / BOARD_DTS
@@ -904,7 +943,7 @@ def main(argv=None) -> int:
     if args.repo is not None:
         check_repo(args.repo, report)
 
-    write_summary(report, "ZX279133 NPU hardening invariants (C-01..C-28)",
+    write_summary(report, "ZX279133 NPU hardening invariants (C-01..C-29)",
                   tree_fingerprint(tree, TREE_FILES))
 
     if report.failures:

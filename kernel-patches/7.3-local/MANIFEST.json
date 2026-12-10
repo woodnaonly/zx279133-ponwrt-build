@@ -307,6 +307,12 @@
       "sha256": "5835818bd7e4a277d2e5b3b08cb716f1fb8eeaf9cbf6dd2ce87fa3f8dd2f9b8e",
       "bytes": 18864,
       "what": "Enable hardware L2 UNI<->UNI forwarding across bridged 9132 user ports (paired with baked Phase 3 l2_uni_bridge microcode pass enforcing unconditional ERAM #27 isolation and same-port diagonal drop): split #50 ZCAM ownership between ACL #164 refcounts (users) and DSA bridge FDB ownership (fdb_owned) while guarding zx279133_acl164_has_mac() on entry->users, wire .port_fdb_add/del/dump and an ordered switchdev dynamic FDB notifier with SWITCHDEV_FDB_OFFLOADED in zx279133-switch.c, isolate STP non-forwarding ports in ERAM #27 with FDB flush, and expose #48[0x1b1] lan2lan_pkts / #48[0x196] isolate_drops in debugfs."
+    },
+    {
+      "file": "600-sk-acl164-dscp-mirror-dslite.patch",
+      "sha256": "090b180b62e4d7caded48efa767829221b11fb0218015dd23117b5878d3a6086",
+      "bytes": 36321,
+      "what": "Enable Phase 4A ACL #164 DSCP/ECN fidelity, hardware DUP 1 port mirroring, and DS-Lite IPv4-in-IPv6 encap/decap: pack r32.8 dscp_ecn_en for 6-bit DSCP-only (ECN-preserving) vs full 8-bit ToS/TC pedit in IPv4/IPv6, wire 9132 ERAM #30/#32/#33 + SPA/MF BIT(17) ingress/egress port mirroring through zx279133_lan_service_ops (.port_mirror_set) and DSA .port_mirror_add/del with self-mirror rejection and reset replay, mask k_inner_ip_flag (BIT(4), 0x005f/0x003f) in all 6 SE parser subtables, allocate ERAM #116/#117/#118/#119 DS-Lite encap slots strictly in 1..31 with automatic r32.11 MTU CPU-trap guard, and hook FLOW_ACTION_TUNNEL_ENCAP/DECAP in zx279133-offload.c."
     }
   ]
 }

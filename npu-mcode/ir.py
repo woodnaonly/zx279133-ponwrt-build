@@ -48,6 +48,7 @@ class Insn:
     orig_pc: int | None = None
     comment: str = ""
     origin_pass: str = "baseline"
+    reloc_imm_label: str | None = None
 
 
 @dataclass
@@ -131,6 +132,21 @@ class Program:
         for base in dispatchers:
             referenced_pcs.add(base - 1)
             referenced_pcs.add(base)
+
+        # Stock loopback recirculation headers embed absolute code PCs as 16-bit
+        # movi immediates: orig PC 3184 -> 0xd6f (L3439, dup 1 mirror loopback)
+        # and orig PC 3241 -> 0xd88 (L3464, dup 2 multicast loopback). Track
+        # them symbolically so DCE and relocation keep both targets accurate.
+        reloc_imm_map: dict[int, str] = {}
+        for pc, (fmt, fields) in enumerate(decoded):
+            if fmt is npisa.Movi and fields.get("dst") == 21 * 32 + 16 and fields.get("width") == 16:
+                imm = fields.get("imm")
+                if pc == 3184 and imm == 3439 and imm < first:
+                    referenced_pcs.add(imm)
+                    reloc_imm_map[pc] = f"L{imm}"
+                elif pc == 3241 and imm == 3464 and imm < first:
+                    referenced_pcs.add(imm)
+                    reloc_imm_map[pc] = f"L{imm}"
 
         # Parse the 5,136-byte trailer while keeping exact byte fidelity.
         trailer_bytes = data[16 + inst_num * 8 :]
@@ -244,6 +260,7 @@ class Program:
                     labels=labels,
                     orig_pc=pc,
                     origin_pass="baseline",
+                    reloc_imm_label=reloc_imm_map.get(pc),
                 )
             )
 
@@ -416,12 +433,26 @@ class Program:
         labels = self.label_map()
         words: list[int] = []
         for pc, insn in enumerate(self.insns):
+            text = insn.text
+            if insn.reloc_imm_label is not None:
+                if insn.reloc_imm_label not in labels:
+                    raise ValueError(
+                        f"PC {pc} reloc_imm_label references missing label "
+                        f"{insn.reloc_imm_label!r}"
+                    )
+                target_pc = labels[insn.reloc_imm_label]
+                head, sep, _tail = text.rpartition(", ")
+                if not sep:
+                    raise ValueError(
+                        f"PC {pc} reloc_imm_label cannot patch {text!r}"
+                    )
+                text = f"{head}, {target_pc:#x}"
             try:
-                word = npisa.parse(insn.text, pc, labels)
+                word = npisa.parse(text, pc, labels)
             except Exception as exc:
                 raise ValueError(
                     f"assembly failed at PC {pc} (orig={insn.orig_pc}, "
-                    f"pass={insn.origin_pass}): {insn.text!r}: {exc}"
+                    f"pass={insn.origin_pass}): {text!r}: {exc}"
                 ) from exc
             words.append(word)
         return words, labels

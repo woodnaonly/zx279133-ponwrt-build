@@ -521,6 +521,9 @@ def _prune_unreachable(prog: Program) -> int:
             continue
         for target in npisa.code_targets(fmt, fields):
             stack.append(target)
+        reloc_lbl = prog.insns[pc].reloc_imm_label
+        if reloc_lbl is not None and reloc_lbl in labels:
+            stack.append(labels[reloc_lbl])
         if pc in disp:
             for slot in range(16):
                 stack.append(pc + 6 + slot)

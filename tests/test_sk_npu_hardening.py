@@ -282,8 +282,8 @@ MUTATIONS = [
     (
         "C-26: drop QinQ inner VID mask in zx279133_acl164_program_parser",
         f"{ZTE_ETH}/zx279133-acl164.c",
-        r"0x004f0fffU",
-        "0x004f0000U",
+        r"0x005f0fffU",
+        "0x005f0000U",
         "C-26: ACL #164 QinQ configures 6-subtable SE inner VID masks, CVLAN actions, and PPPoE encap guards",
     ),
     (
@@ -299,6 +299,13 @@ MUTATIONS = [
         r"ether_addr_equal\(entry->mac,\s*mac\)\s*&&\s*entry->users",
         "ether_addr_equal(entry->mac, mac)",
         "C-28: L2 UNI<->UNI hardware bridge isolates #50 FDB ownership from ACL #164 and enforces DSA/STP FDB sync",
+    ),
+    (
+        "C-29: drop DS-Lite INNER_IP key bit in zx279133_acl164_subkey_build",
+        f"{ZTE_ETH}/zx279133-acl164.c",
+        r"sub_key\[18\]\s*\|=\s*ZX279133_ACL164_KEY_INNER_IP;",
+        "/* dslite inner-ip bit dropped */",
+        "C-29: Phase 4A DSCP/ECN (r32.8), DS-Lite (#116..#119 + INNER_IP key + MTU), and DUP 1 port mirroring enforce hardware bounds",
     ),
 ]
 

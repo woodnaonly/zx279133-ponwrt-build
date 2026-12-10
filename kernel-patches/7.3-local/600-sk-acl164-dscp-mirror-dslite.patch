@@ -1,0 +1,1082 @@
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -794,6 +794,11 @@
+ 	 */
+ 	u8 isolated_ppu_mask;
+ 	u8 br_isolated_ppu_mask;
++	/* Per-PPU hardware port-mirroring state (ports 1..5, datapath_lock). */
++	u8 ing_mirror_mask;
++	u8 egr_mirror_mask;
++	u8 ing_mirror_dst[8];
++	u8 egr_mirror_dst[8];
+ 	struct zte_nppt *flow_offload;
+ 	struct zx279133_acl164_state *acl164;
+ 	struct zx279133_lan_service lan_service;
+@@ -1096,6 +1101,12 @@
+ 				   bool isolated);
+ int zx279133_9132_port_br_isolate_set(struct zx279133_eth *eth, u16 vid,
+ 				      bool isolated);
++int zx279133_9132_port_mirror_set_locked(struct zx279133_eth *eth,
++					 u8 src_ppu, u8 dst_ppu,
++					 bool ingress, bool enable);
++int zx279133_9132_port_mirror_set(struct zx279133_eth *eth,
++				  u8 src_ppu, u8 dst_ppu,
++				  bool ingress, bool enable);
+ void zx279133_rx_mode_work(struct work_struct *work);
+ void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth,
+ 				  const unsigned char *addr);
+--- a/drivers/net/ethernet/zte/zx279133-lan.h
++++ b/drivers/net/ethernet/zte/zx279133-lan.h
+@@ -87,6 +87,9 @@
+ 			     int (*cb)(const unsigned char *addr, u16 vid,
+ 				       bool is_static, void *data),
+ 			     void *data);
++	int (*port_mirror_set)(struct zx279133_lan_service *service,
++			       u16 src_vid, u16 dst_vid, bool to_cpu,
++			       bool ingress, bool enable);
+ };
+ 
+ struct zx279133_lan_service {
+@@ -331,6 +334,17 @@
+ 	return service->ops->port_fdb_dump(service, vid, cb, data);
+ }
+ 
++static inline int
++zx279133_lan_service_port_mirror_set(struct zx279133_lan_service *service,
++				     u16 src_vid, u16 dst_vid, bool to_cpu,
++				     bool ingress, bool enable)
++{
++	if (!service->ops->port_mirror_set)
++		return -EOPNOTSUPP;
++	return service->ops->port_mirror_set(service, src_vid, dst_vid,
++					     to_cpu, ingress, enable);
++}
++
+ static inline void
+ zx279133_fill_netdev_stats64(struct net_device *ndev,
+ 			     const struct zx279133_netdev_stats *sw_stats,
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -4938,11 +4938,16 @@
+  *         setup: zxic_api_sw_vlan_set_port_vlancfg(port, 0, 0, 0xfff).
+  */
+ #define ZX279133_ISOLATE_ERAM_SDT_ID	0x1b
++#define ZX279133_ING_MIRROR_ERAM_SDT_ID	0x1e
++#define ZX279133_EGR_MIRROR_EN_SDT_ID	0x20
++#define ZX279133_EGR_MIRROR_ERAM_SDT_ID	0x21
+ #define ZX279133_OUTVLAN_ERAM_SDT_ID	0x23
+ #define ZX279133_PORTBIND_ERAM_SDT_ID	0x24
+ #define ZX279133_PVID_ERAM_SDT_ID	0x25
+ #define ZX279133_9132_PON0_PPU		0
+ #define ZX279133_9132_PORT_ISOLATE_EN	BIT(27)
++#define ZX279133_9132_PORT_MIRROR_EN	BIT(17)
++#define ZX279133_MIRROR_OTHERS_EN	BIT(16)
+ 
+ static int zx279133_9132_port_isolate_en_set(struct zx279133_eth *eth, u32 ppu,
+ 					     bool enable)
+@@ -5100,6 +5105,25 @@
+ 			 "9132 isolation matrix written: the diagonal only, %u ports\n",
+ 			 64);
+ 	}
++	if (eth->ing_mirror_mask | eth->egr_mirror_mask) {
++		u8 ppu;
++
++		for (ppu = ZX279133_9132_UNI_PPU_FIRST;
++		     ppu <= ZX279133_9132_OUTERPHY_PPU; ppu++) {
++			if (eth->ing_mirror_mask & BIT(ppu)) {
++				ret = zx279133_9132_port_mirror_set_locked(eth, ppu,
++						eth->ing_mirror_dst[ppu], true, true);
++				if (ret)
++					return ret;
++			}
++			if (eth->egr_mirror_mask & BIT(ppu)) {
++				ret = zx279133_9132_port_mirror_set_locked(eth, ppu,
++						eth->egr_mirror_dst[ppu], false, true);
++				if (ret)
++					return ret;
++			}
++		}
++	}
+ 
+ 	return 0;
+ }
+@@ -5169,6 +5193,134 @@
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+ }
++
++static int zx279133_9132_port_ing_mirror_en_set(struct zx279133_eth *eth,
++						u32 ppu, bool enable)
++{
++	u32 attr;
++	int ret;
++
++	mutex_lock(&eth->np_ind_lock);
++	ret = __zx279133_spa_indirect_read(eth, ppu, ZX279133_PPU_ATTR_REG,
++					   &attr);
++	if (!ret) {
++		if (enable)
++			attr |= ZX279133_9132_PORT_MIRROR_EN;
++		else
++			attr &= ~ZX279133_9132_PORT_MIRROR_EN;
++		ret = __zx279133_spa_indirect_write(eth, ppu,
++						    ZX279133_PPU_ATTR_REG,
++						    attr);
++	}
++	mutex_unlock(&eth->np_ind_lock);
++	if (ret)
++		return ret;
++
++	return zx279133_eram_window_patch(eth, ZX279133_MF_ERAM_SDT_ID, ppu, 0,
++					  ZX279133_9132_PORT_MIRROR_EN,
++					  enable ? ZX279133_9132_PORT_MIRROR_EN : 0);
++}
++
++static int zx279133_9132_port_mirror_hw_apply(struct zx279133_eth *eth,
++					      u8 src_ppu, u8 dst_ppu,
++					      bool ingress, bool enable)
++{
++	int ret;
++
++	if (ingress) {
++		if (enable) {
++			ret = zx279133_eram_write64(eth,
++					ZX279133_ING_MIRROR_ERAM_SDT_ID,
++					src_ppu, ZX279133_MIRROR_OTHERS_EN,
++					dst_ppu & 0x3fU);
++			if (ret)
++				return ret;
++			return zx279133_9132_port_ing_mirror_en_set(eth, src_ppu,
++								   true);
++		}
++		ret = zx279133_9132_port_ing_mirror_en_set(eth, src_ppu, false);
++		if (ret)
++			return ret;
++		return zx279133_eram_write64(eth,
++				ZX279133_ING_MIRROR_ERAM_SDT_ID,
++				src_ppu, 0, 0);
++	}
++
++	if (enable) {
++		ret = zx279133_eram_write64(eth,
++				ZX279133_EGR_MIRROR_ERAM_SDT_ID,
++				src_ppu, ZX279133_MIRROR_OTHERS_EN,
++				dst_ppu & 0x3fU);
++		if (ret)
++			return ret;
++		return zx279133_eram_table_set_bits(eth,
++				ZX279133_EGR_MIRROR_EN_SDT_ID,
++				src_ppu, 1, 1);
++	}
++
++	ret = zx279133_eram_table_set_bits(eth,
++			ZX279133_EGR_MIRROR_EN_SDT_ID, src_ppu, 1, 0);
++	if (ret)
++		return ret;
++	return zx279133_eram_write64(eth, ZX279133_EGR_MIRROR_ERAM_SDT_ID,
++				     src_ppu, 0, 0);
++}
++
++/* Caller holds eth->datapath_lock. */
++int zx279133_9132_port_mirror_set_locked(struct zx279133_eth *eth,
++					 u8 src_ppu, u8 dst_ppu,
++					 bool ingress, bool enable)
++{
++	u8 *mask;
++	u8 *dsts;
++	int ret = 0;
++
++	if (!eth || src_ppu < ZX279133_9132_UNI_PPU_FIRST ||
++	    src_ppu > ZX279133_9132_OUTERPHY_PPU)
++		return -EINVAL;
++	if (enable) {
++		if (dst_ppu == src_ppu)
++			return -EINVAL;
++		if (dst_ppu != ZX279133_9132_CONDUIT_PPU &&
++		    (dst_ppu < ZX279133_9132_UNI_PPU_FIRST ||
++		     dst_ppu > ZX279133_9132_OUTERPHY_PPU))
++			return -EINVAL;
++	}
++
++	if (eth->hardware_prepared &&
++	    zx279133_eram_base_of(ZX279133_ING_MIRROR_ERAM_SDT_ID) &&
++	    zx279133_eram_base_of(ZX279133_EGR_MIRROR_EN_SDT_ID) &&
++	    zx279133_eram_base_of(ZX279133_EGR_MIRROR_ERAM_SDT_ID)) {
++		ret = zx279133_9132_port_mirror_hw_apply(eth, src_ppu, dst_ppu,
++							 ingress, enable);
++		if (ret)
++			return ret;
++	}
++
++	mask = ingress ? &eth->ing_mirror_mask : &eth->egr_mirror_mask;
++	dsts = ingress ? eth->ing_mirror_dst : eth->egr_mirror_dst;
++	if (enable) {
++		*mask |= BIT(src_ppu);
++		dsts[src_ppu] = dst_ppu;
++	} else {
++		*mask &= ~BIT(src_ppu);
++		dsts[src_ppu] = 0;
++	}
++	return 0;
++}
++
++int zx279133_9132_port_mirror_set(struct zx279133_eth *eth,
++				  u8 src_ppu, u8 dst_ppu,
++				  bool ingress, bool enable)
++{
++	int ret;
++
++	mutex_lock(&eth->datapath_lock);
++	ret = zx279133_9132_port_mirror_set_locked(eth, src_ppu, dst_ppu,
++						   ingress, enable);
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
+ 
+ static int zx279133_9132_switch_tables_init(struct zx279133_eth *eth)
+ {
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -2917,6 +2917,30 @@
+ 	return zx279133_acl164_mac50_fdb_dump(eth, ppu, cb, data);
+ }
+ 
++static int zx279133_lan_port_mirror_set(struct zx279133_lan_service *service,
++					u16 src_vid, u16 dst_vid, bool to_cpu,
++					bool ingress, bool enable)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++	u8 src_ppu, dst_ppu = 0;
++	int ret;
++
++	ret = zx279133_lan_vid_to_ppu(src_vid, &src_ppu);
++	if (ret)
++		return ret;
++	if (enable) {
++		if (to_cpu) {
++			dst_ppu = ZX279133_9132_CONDUIT_PPU;
++		} else {
++			ret = zx279133_lan_vid_to_ppu(dst_vid, &dst_ppu);
++			if (ret)
++				return ret;
++		}
++	}
++	return zx279133_9132_port_mirror_set(eth, src_ppu, dst_ppu,
++					     ingress, enable);
++}
++
+ const struct zx279133_lan_service_ops zx279133_lan_service_ops = {
+ 	.control_begin = zx279133_lan_control_begin,
+ 	.control_end = zx279133_lan_control_end,
+@@ -2950,4 +2974,5 @@
+ 	.port_fdb_del = zx279133_lan_port_fdb_del,
+ 	.port_fdb_flush = zx279133_lan_port_fdb_flush,
+ 	.port_fdb_dump = zx279133_lan_port_fdb_dump,
++	.port_mirror_set = zx279133_lan_port_mirror_set,
+ };
+--- a/drivers/net/ethernet/zte/zx279133-acl164.h
++++ b/drivers/net/ethernet/zte/zx279133-acl164.h
+@@ -22,6 +22,9 @@
+ #define ZX279133_ACL164_SDT_NH			0x71
+ #define ZX279133_ACL164_SDT_V6MAC		0x72
+ #define ZX279133_ACL164_SDT_PPPOE		0x74
++#define ZX279133_ACL164_SDT_IP_ENCAP		0x75
++#define ZX279133_ACL164_SDT_LOCAL_V6		0x76
++#define ZX279133_ACL164_SDT_REMOTE_V6		0x77
+ #define ZX279133_ACL164_SDT_HGU			0xa4
+ 
+ /* Verified STAT RAM bases (128-bit blocks) and depths */
+@@ -41,6 +44,7 @@
+ #define ZX279133_ACL164_NH_DEPTH		512U
+ #define ZX279133_ACL164_V6MAC_DEPTH		512U
+ #define ZX279133_ACL164_PPPOE_DEPTH		64U
++#define ZX279133_ACL164_WAN_TUN_DEPTH		32U
+ 
+ /* SE parser commands & metadata for #164 (multi-hash slot 0, 16-slot block 0..15) */
+ #define ZX279133_ACL164_SUBTBL_V4_CFG_CMD	0x8800U
+@@ -98,13 +102,16 @@
+ #define ZX279133_ACL164_VLAN_TAG_CNT_NONE	0U
+ #define ZX279133_ACL164_VLAN_TAG_CNT_SINGLE	2U
+ #define ZX279133_ACL164_VLAN_TAG_CNT_QINQ	3U
+-/* mcode_133.bin PC 725/977: r8.25 -> HGU_KEY byte 13 bit 3 -> sub_key[18] BIT(3) */
++/* mcode_133.bin PC 725/977/1217: r11.1 -> BIT(4) inner-IP, r11.0 -> BIT(3) PPPoE */
++#define ZX279133_ACL164_KEY_INNER_IP		BIT(4)
+ #define ZX279133_ACL164_KEY_PPPOE		BIT(3)
+ /* mcode_133.bin PC 753/2294-2306/2325-2330: ERAM #116 (SDT 0x74, 64x64b) r40 */
+ #define ZX279133_ACL164_PPPOE_R40_ENCAP_EN	BIT(31)
+ #define ZX279133_ACL164_PPPOE_R40_ENCAP_PPPOE	BIT(30)
++#define ZX279133_ACL164_WAN_R40_ENCAP_DSLITE	BIT(29)
+ #define ZX279133_ACL164_PPPOE_R40_DECAP_EN	BIT(23)
+ #define ZX279133_ACL164_PPPOE_R40_DECAP_PPPOE	BIT(22)
++#define ZX279133_ACL164_WAN_R40_DECAP_DSLITE	BIT(21)
+ 
+ struct zx279133_acl164_rule_spec {
+ 	bool ipv6;
+@@ -152,12 +159,21 @@
+ 	u8 vlan_inner_en;
+ 
+ 	bool dscp_en;
++	bool dscp_ecn_en;
+ 	u8 dscp;
++	bool mtu_en;
++	u16 mtu_val;
+ 	bool meter_en;
+ 	u8 meter_id;
+ 	bool pppoe_encap;
+ 	bool pppoe_decap;
+ 	u16 pppoe_sid;
++	bool dslite_encap;
++	bool dslite_decap;
++	struct in6_addr dslite_local_v6;
++	struct in6_addr dslite_remote_v6;
++	u8 dslite_tc;
++	u8 dslite_hlim;
+ 	bool use_stat;
+ };
+ 
+--- a/drivers/net/ethernet/zte/zx279133-acl164.c
++++ b/drivers/net/ethernet/zte/zx279133-acl164.c
+@@ -154,6 +154,12 @@
+ 	bool encap;
+ 	bool decap;
+ 	u16 sid;
++	bool dslite_encap;
++	bool dslite_decap;
++	struct in6_addr dslite_local_v6;
++	struct in6_addr dslite_remote_v6;
++	u8 dslite_tc;
++	u8 dslite_hlim;
+ };
+ 
+ struct zx279133_acl164_pppoe_slot {
+@@ -1016,6 +1022,8 @@
+ 	}
+ 	if (spec->pppoe_decap)
+ 		sub_key[18] |= ZX279133_ACL164_KEY_PPPOE;
++	if (spec->dslite_decap)
++		sub_key[18] |= ZX279133_ACL164_KEY_INNER_IP;
+ }
+ 
+ static void zx279133_acl164_entry_build(const struct zx279133_acl164_rule *rule,
+@@ -1044,7 +1052,9 @@
+ 	       (spec->rewrite_smac ? BIT(14) : 0) |
+ 	       (spec->dnat_ip ? BIT(13) : 0) |
+ 	       (spec->rewrite_dmac ? BIT(12) : 0) |
+-	       (rule->pppoe_idx ? BIT(10) : 0);
++	       (spec->mtu_en ? BIT(11) : 0) |
++	       (rule->pppoe_idx ? BIT(10) : 0) |
++	       (spec->dscp_en && spec->dscp_ecn_en ? BIT(8) : 0);
+ 
+ 	r[1] = (((u32)(rule->pppoe_idx & 0x3fU)) << 26) |
+ 	       (((u32)(spec->vlan_action & 0x0fU)) << 14) |
+@@ -1059,7 +1069,8 @@
+ 	       (((u32)(spec->qos_que_en ? (spec->qos_que & 0x1fU) : 0)) << 1);
+ 
+ 	r[4] = (((u32)(rule->stat_idx & 0xfffU)) << 20) |
+-	       (((u32)(spec->meter_en ? (spec->meter_id & 0x3fU) : 0)) << 14);
++	       (((u32)(spec->meter_en ? (spec->meter_id & 0x3fU) : 0)) << 14) |
++	       (((u32)(spec->mtu_en ? (spec->mtu_val & 0xfffU) : 0)) << 2);
+ 
+ 	r[5] = (((u32)(spec->out_que & 0x1ffU)) << 23) |
+ 	       (((u32)(spec->out_port & 0x3fU)) << 17);
+@@ -1157,7 +1168,15 @@
+ {
+ 	return a->encap == b->encap &&
+ 	       a->decap == b->decap &&
+-	       a->sid == b->sid;
++	       a->sid == b->sid &&
++	       a->dslite_encap == b->dslite_encap &&
++	       a->dslite_decap == b->dslite_decap &&
++	       a->dslite_tc == b->dslite_tc &&
++	       a->dslite_hlim == b->dslite_hlim &&
++	       !memcmp(&a->dslite_local_v6, &b->dslite_local_v6,
++		       sizeof(a->dslite_local_v6)) &&
++	       !memcmp(&a->dslite_remote_v6, &b->dslite_remote_v6,
++		       sizeof(a->dslite_remote_v6));
+ }
+ 
+ static int zx279133_acl164_src_get(struct zx279133_acl164_state *st,
+@@ -1485,6 +1504,31 @@
+ 	clear_bit(idx, st->vlan_used);
+ }
+ 
++static int zx279133_acl164_wan_idx_alloc(unsigned long *bm, bool need_tun,
++					 u16 *out)
++{
++	unsigned long bit;
++
++	if (need_tun) {
++		/* ERAM #117..#119 have 32 entries indexed by r33[30:26] (1..31). */
++		bit = find_next_zero_bit(bm, ZX279133_ACL164_WAN_TUN_DEPTH, 1);
++		if (bit >= ZX279133_ACL164_WAN_TUN_DEPTH)
++			return -ENOSPC;
++	} else {
++		/* Prefer upper slots 32..63 so plain PPPoE/decap never starves #117..#119. */
++		bit = find_next_zero_bit(bm, ZX279133_ACL164_PPPOE_DEPTH,
++					 ZX279133_ACL164_WAN_TUN_DEPTH);
++		if (bit >= ZX279133_ACL164_PPPOE_DEPTH)
++			bit = find_next_zero_bit(bm,
++						 ZX279133_ACL164_WAN_TUN_DEPTH, 1);
++		if (bit >= ZX279133_ACL164_PPPOE_DEPTH)
++			return -ENOSPC;
++	}
++	set_bit(bit, bm);
++	*out = (u16)bit;
++	return 0;
++}
++
+ static int zx279133_acl164_pppoe_get(struct zx279133_acl164_state *st,
+ 				     const struct zx279133_acl164_rule_spec *spec,
+ 				     u16 *out)
+@@ -1493,12 +1537,22 @@
+ 		.encap = spec->pppoe_encap,
+ 		.decap = spec->pppoe_decap,
+ 		.sid = spec->pppoe_encap ? spec->pppoe_sid : 0,
++		.dslite_encap = spec->dslite_encap,
++		.dslite_decap = spec->dslite_decap,
++		.dslite_tc = spec->dslite_encap ? spec->dslite_tc : 0,
++		.dslite_hlim = spec->dslite_encap ?
++			       (spec->dslite_hlim ? spec->dslite_hlim : 64U) : 0,
+ 	};
+ 	unsigned long bit;
+ 	u32 r40 = 0;
+ 	u16 idx;
+ 	int ret;
+ 
++	if (key.dslite_encap) {
++		key.dslite_local_v6 = spec->dslite_local_v6;
++		key.dslite_remote_v6 = spec->dslite_remote_v6;
++	}
++
+ 	bit = 1;
+ 	for_each_set_bit_from(bit, st->pppoe_used, ZX279133_ACL164_PPPOE_DEPTH) {
+ 		if (!st->pppoe_slots[bit].refcount)
+@@ -1513,15 +1567,51 @@
+ 		return 0;
+ 	}
+ 
+-	ret = zx279133_acl164_idx_alloc(st->pppoe_used,
+-					ZX279133_ACL164_PPPOE_DEPTH, &idx);
++	ret = zx279133_acl164_wan_idx_alloc(st->pppoe_used, key.dslite_encap,
++					    &idx);
+ 	if (ret)
+ 		return ret;
+ 
++	if (key.dslite_encap) {
++		u32 hdr[4] = { 0, 0,
++			       ((u32)IPPROTO_IPIP << 24) |
++			       ((u32)key.dslite_hlim << 16),
++			       (6U << 28) | ((u32)key.dslite_tc << 20) };
++		u32 lv6[4] = {
++			be32_to_cpu(key.dslite_local_v6.s6_addr32[3]),
++			be32_to_cpu(key.dslite_local_v6.s6_addr32[2]),
++			be32_to_cpu(key.dslite_local_v6.s6_addr32[1]),
++			be32_to_cpu(key.dslite_local_v6.s6_addr32[0]),
++		};
++		u32 rv6[4] = {
++			be32_to_cpu(key.dslite_remote_v6.s6_addr32[3]),
++			be32_to_cpu(key.dslite_remote_v6.s6_addr32[2]),
++			be32_to_cpu(key.dslite_remote_v6.s6_addr32[1]),
++			be32_to_cpu(key.dslite_remote_v6.s6_addr32[0]),
++		};
++
++		ret = zx279133_acl164_eram_write128(st->eth,
++				ZX279133_ACL164_SDT_IP_ENCAP, idx, hdr);
++		if (!ret)
++			ret = zx279133_acl164_eram_write128(st->eth,
++				ZX279133_ACL164_SDT_LOCAL_V6, idx, lv6);
++		if (!ret)
++			ret = zx279133_acl164_eram_write128(st->eth,
++				ZX279133_ACL164_SDT_REMOTE_V6, idx, rv6);
++		if (ret) {
++			clear_bit(idx, st->pppoe_used);
++			return ret;
++		}
++		r40 |= ZX279133_ACL164_PPPOE_R40_ENCAP_EN |
++		       ZX279133_ACL164_WAN_R40_ENCAP_DSLITE;
++	}
+ 	if (key.encap)
+ 		r40 |= ZX279133_ACL164_PPPOE_R40_ENCAP_EN |
+ 		       ZX279133_ACL164_PPPOE_R40_ENCAP_PPPOE |
+ 		       (u32)key.sid;
++	if (key.dslite_decap)
++		r40 |= ZX279133_ACL164_PPPOE_R40_DECAP_EN |
++		       ZX279133_ACL164_WAN_R40_DECAP_DSLITE;
+ 	if (key.decap)
+ 		r40 |= ZX279133_ACL164_PPPOE_R40_DECAP_EN |
+ 		       ZX279133_ACL164_PPPOE_R40_DECAP_PPPOE;
+@@ -1529,6 +1619,16 @@
+ 	ret = zx279133_eram_write64(st->eth, ZX279133_ACL164_SDT_PPPOE,
+ 				    idx, r40, 0);
+ 	if (ret) {
++		if (key.dslite_encap) {
++			static const u32 zeros[4] = {};
++
++			zx279133_acl164_eram_write128(st->eth,
++				ZX279133_ACL164_SDT_IP_ENCAP, idx, zeros);
++			zx279133_acl164_eram_write128(st->eth,
++				ZX279133_ACL164_SDT_LOCAL_V6, idx, zeros);
++			zx279133_acl164_eram_write128(st->eth,
++				ZX279133_ACL164_SDT_REMOTE_V6, idx, zeros);
++		}
+ 		clear_bit(idx, st->pppoe_used);
+ 		return ret;
+ 	}
+@@ -1548,9 +1648,21 @@
+ 		return;
+ 	if (--st->pppoe_slots[idx].refcount)
+ 		return;
+-	if (clear_hw)
++	if (clear_hw) {
+ 		zx279133_eram_write64(st->eth, ZX279133_ACL164_SDT_PPPOE,
+ 				      idx, 0, 0);
++		if (st->pppoe_slots[idx].key.dslite_encap &&
++		    idx < ZX279133_ACL164_WAN_TUN_DEPTH) {
++			static const u32 zeros[4] = {};
++
++			zx279133_acl164_eram_write128(st->eth,
++				ZX279133_ACL164_SDT_IP_ENCAP, idx, zeros);
++			zx279133_acl164_eram_write128(st->eth,
++				ZX279133_ACL164_SDT_LOCAL_V6, idx, zeros);
++			zx279133_acl164_eram_write128(st->eth,
++				ZX279133_ACL164_SDT_REMOTE_V6, idx, zeros);
++		}
++	}
+ 	memset(&st->pppoe_slots[idx], 0, sizeof(st->pppoe_slots[idx]));
+ 	clear_bit(idx, st->pppoe_used);
+ }
+@@ -1657,6 +1769,18 @@
+ 	if ((spec->pppoe_encap && spec->pppoe_decap) ||
+ 	    (spec->pppoe_encap && !spec->pppoe_sid))
+ 		return -EINVAL;
++	if ((spec->dslite_encap || spec->dslite_decap) && spec->ipv6)
++		return -EINVAL;
++	if (spec->dslite_encap && spec->dslite_decap)
++		return -EINVAL;
++	if (spec->dslite_encap &&
++	    (!memchr_inv(&spec->dslite_local_v6, 0,
++			 sizeof(spec->dslite_local_v6)) ||
++	     !memchr_inv(&spec->dslite_remote_v6, 0,
++			 sizeof(spec->dslite_remote_v6))))
++		return -EINVAL;
++	if (spec->mtu_en && (!spec->mtu_val || spec->mtu_val > 4095))
++		return -EINVAL;
+ 	/*
+ 	 * Stock mcode_133.bin PC 2440-2442 (PUSH2) adds +4 instead of +8 to PPPoE
+ 	 * L3/L4 offsets, and PC 2469 (PUSH1_MOD_INNER) / PC 2545
+@@ -1695,7 +1819,8 @@
+ 	need_nh = spec->ipv6 ? spec->dnat_ip : (spec->dnat_ip || spec->rewrite_dmac);
+ 	need_v6mac = spec->ipv6 && (spec->rewrite_smac || spec->rewrite_dmac);
+ 	need_vlan = spec->vlan_action >= ZX279133_ACL164_VLAN_PUSH1;
+-	need_pppoe = spec->pppoe_encap || spec->pppoe_decap;
++	need_pppoe = spec->pppoe_encap || spec->pppoe_decap ||
++		     spec->dslite_encap || spec->dslite_decap;
+ 
+ 	/* Acquire/dedup ERAM #111..#114/#116 before publishing the #164 hash row. */
+ 	if (need_src) {
+@@ -2084,34 +2209,35 @@
+ 	 * 12-bit inner_vid. All 6 sub-tables mask k_pppoe_flag so plain IPoE
+ 	 * rules never match PPPoE frames and vice versa.
+ 	 */
++	/* Bit 4 (0x00100000) masks k_inner_ip_flag (r11.1) for DS-Lite/6rd decap. */
+ 	static const u32 cfg_v4[13] = {
+ 		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x000000ffU,
+-		0x004f0000U, 0, 0, 0, 0, 0, 0, 0,
++		0x005f0000U, 0, 0, 0, 0, 0, 0, 0,
+ 		ZX279133_ACL164_SUBTBL_V4_CFG12,
+ 	};
+ 	static const u32 cfg_v6[13] = {
+ 		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x000000ffU,
+-		0x002f0000U, 0, 0, 0, 0, 0, 0, 0,
++		0x003f0000U, 0, 0, 0, 0, 0, 0, 0,
+ 		ZX279133_ACL164_SUBTBL_V6_CFG12,
+ 	};
+ 	static const u32 cfg_v4_vlan[13] = {
+ 		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x0fff00ffU,
+-		0x004f0000U, 0, 0, 0, 0, 0, 0, 0,
++		0x005f0000U, 0, 0, 0, 0, 0, 0, 0,
+ 		ZX279133_ACL164_SUBTBL_V4_VLAN_CFG12,
+ 	};
+ 	static const u32 cfg_v6_vlan[13] = {
+ 		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x0fff00ffU,
+-		0x002f0000U, 0, 0, 0, 0, 0, 0, 0,
++		0x003f0000U, 0, 0, 0, 0, 0, 0, 0,
+ 		ZX279133_ACL164_SUBTBL_V6_VLAN_CFG12,
+ 	};
+ 	static const u32 cfg_v4_qinq[13] = {
+ 		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x0fff00ffU,
+-		0x004f0fffU, 0, 0, 0, 0, 0, 0, 0,
++		0x005f0fffU, 0, 0, 0, 0, 0, 0, 0,
+ 		ZX279133_ACL164_SUBTBL_V4_QINQ_CFG12,
+ 	};
+ 	static const u32 cfg_v6_qinq[13] = {
+ 		0xffffffffU, 0xffffffffU, 0xffffffffU, 0x0fff00ffU,
+-		0x002f0fffU, 0, 0, 0, 0, 0, 0, 0,
++		0x003f0fffU, 0, 0, 0, 0, 0, 0, 0,
+ 		ZX279133_ACL164_SUBTBL_V6_QINQ_CFG12,
+ 	};
+ 	u32 idx_v4 = ZX279133_ACL164_SUBTBL_V4_IDX;
+@@ -2371,7 +2497,7 @@
+ 	seq_printf(s, "onu_active: %d initialized: %d ppu_crc32: 0x%08x\n",
+ 		   zx279133_acl164_eth_active(eth), st->initialized,
+ 		   READ_ONCE(eth->ppu_firmware_crc32));
+-	seq_printf(s, "parser: 0x8800=0x%08x(v4,m4=0x004f0000) 0x8801=0x%08x(v6,m4=0x002f0000) 0x8802=0x%08x(v4v,m3=0x0fff00ff) 0x8803=0x%08x(v6v,m3=0x0fff00ff) 0x8804=0x%08x(v4q,m4=0x004f0fff) 0x8805=0x%08x(v6q,m4=0x002f0fff)\n",
++	seq_printf(s, "parser: 0x8800=0x%08x(v4,m4=0x005f0000) 0x8801=0x%08x(v6,m4=0x003f0000) 0x8802=0x%08x(v4v,m3=0x0fff00ff) 0x8803=0x%08x(v6v,m3=0x0fff00ff) 0x8804=0x%08x(v4q,m4=0x005f0fff) 0x8805=0x%08x(v6q,m4=0x003f0fff)\n",
+ 		   ZX279133_ACL164_SUBTBL_V4_CFG12,
+ 		   ZX279133_ACL164_SUBTBL_V6_CFG12,
+ 		   ZX279133_ACL164_SUBTBL_V4_VLAN_CFG12,
+@@ -2385,12 +2511,15 @@
+ 		   ZX279133_ACL164_SUBTBL_V6_VLAN_IDX,
+ 		   ZX279133_ACL164_SUBTBL_V4_QINQ_IDX,
+ 		   ZX279133_ACL164_SUBTBL_V6_QINQ_IDX);
+-	seq_printf(s, "eram_base: #111=%u #112=%u #113=%u #114=%u #116=%u stat: #48=0x%x #49=0x%x\n",
++	seq_printf(s, "eram_base: #111=%u #112=%u #113=%u #114=%u #116=%u #117=%u #118=%u #119=%u stat: #48=0x%x #49=0x%x\n",
+ 		   zx279133_eram_base_of(ZX279133_ACL164_SDT_VLAN),
+ 		   zx279133_eram_base_of(ZX279133_ACL164_SDT_SRC),
+ 		   zx279133_eram_base_of(ZX279133_ACL164_SDT_NH),
+ 		   zx279133_eram_base_of(ZX279133_ACL164_SDT_V6MAC),
+ 		   zx279133_eram_base_of(ZX279133_ACL164_SDT_PPPOE),
++		   zx279133_eram_base_of(ZX279133_ACL164_SDT_IP_ENCAP),
++		   zx279133_eram_base_of(ZX279133_ACL164_SDT_LOCAL_V6),
++		   zx279133_eram_base_of(ZX279133_ACL164_SDT_REMOTE_V6),
+ 		   ZX279133_ACL164_STAT48_BASE,
+ 		   ZX279133_ACL164_STAT49_BASE);
+ 	seq_printf(s, "usage: zcam=%u acl164_zcam=%u acl164_ddr=%u eram=#111:%u #112:%u #113:%u #114:%u #116:%u mac50_moves=%u\n",
+@@ -2410,6 +2539,10 @@
+ 		zx279133_acl164_stat48_read(eth, 0x196, &iso_drop);
+ 		seq_printf(s, "l2_bridge: feat=%u lan2lan_pkts=%u isolate_drops=%u\n",
+ 			   ZX279133_MCODE_FEAT_L2_UNI_BRIDGE, lan2lan, iso_drop);
++		seq_printf(s, "phase4a: dscp_ecn_feat=%u dup_mirror_feat=%u ing_mirror=0x%02x egr_mirror=0x%02x\n",
++			   ZX279133_MCODE_FEAT_ACL164_DSCP_ECN,
++			   ZX279133_MCODE_FEAT_DUP_MIRROR_SAFE,
++			   eth->ing_mirror_mask, eth->egr_mirror_mask);
+ 	}
+ 
+ 	seq_puts(s, "\n[mac50]\n");
+@@ -2450,6 +2583,20 @@
+ 			seq_printf(s, " pppoe=encap:%u", rule->spec.pppoe_sid);
+ 		else if (rule->spec.pppoe_decap)
+ 			seq_puts(s, " pppoe=decap");
++		if (rule->spec.dslite_encap)
++			seq_printf(s, " dslite=encap([%pI6c]->[%pI6c],tc=%u,hl=%u)",
++				   &rule->spec.dslite_local_v6,
++				   &rule->spec.dslite_remote_v6,
++				   rule->spec.dslite_tc,
++				   rule->spec.dslite_hlim ? rule->spec.dslite_hlim : 64U);
++		else if (rule->spec.dslite_decap)
++			seq_puts(s, " dslite=decap");
++		if (rule->spec.dscp_en)
++			seq_printf(s, " %s=0x%02x",
++				   rule->spec.dscp_ecn_en ? "tos" : "dscp",
++				   rule->spec.dscp);
++		if (rule->spec.mtu_en)
++			seq_printf(s, " mtu=%u", rule->spec.mtu_val);
+ 		if (rule->spec.meter_en)
+ 			seq_printf(s, " meter=%u(plcr=%u)", rule->spec.meter_id,
+ 				   rule->spec.meter_id +
+@@ -2519,7 +2666,7 @@
+ {
+ 	struct zx279133_eth *eth = file_inode(file)->i_private;
+ 	struct zx279133_acl164_state *st = eth->acl164;
+-	char buf[512], *p, *tok[16];
++	char buf[512], *p, *tok[20];
+ 	int ntok = 0;
+ 	int ret = 0;
+ 
+@@ -2584,9 +2731,11 @@
+ 		 */
+ 		if (!st->initialized) {
+ 			ret = -EOPNOTSUPP;
+-		} else if (ntok != 13) {
++		} else if (ntok < 13) {
+ 			ret = -EINVAL;
+ 		} else {
++			int opt;
++
+ 			spec.use_stat = true;
+ 			spec.pri = 1;
+ 			ret = zx279133_acl164_parse_ipv4(tok[1], &spec.sip4);
+@@ -2638,6 +2787,40 @@
+ 					spec.dnat_port = true;
+ 				}
+ 			}
++			for (opt = 13; !ret && opt < ntok; opt++) {
++				if (!strncmp(tok[opt], "dscp=", 5)) {
++					ret = kstrtou8(tok[opt] + 5, 0, &spec.dscp);
++					if (!ret) {
++						spec.dscp_en = true;
++						spec.dscp_ecn_en = false;
++					}
++				} else if (!strncmp(tok[opt], "tos=", 4)) {
++					ret = kstrtou8(tok[opt] + 4, 0, &spec.dscp);
++					if (!ret) {
++						spec.dscp_en = true;
++						spec.dscp_ecn_en = true;
++					}
++				} else if (!strncmp(tok[opt], "mtu=", 4)) {
++					ret = kstrtou16(tok[opt] + 4, 0, &spec.mtu_val);
++					spec.mtu_en = !ret;
++				} else if (!strcmp(tok[opt], "dslite_decap")) {
++					spec.dslite_decap = true;
++				} else if (!strcmp(tok[opt], "dslite_encap") &&
++					   opt + 2 < ntok) {
++					ret = zx279133_acl164_parse_ipv6(tok[opt + 1],
++									 &spec.dslite_local_v6);
++					if (!ret)
++						ret = zx279133_acl164_parse_ipv6(tok[opt + 2],
++										 &spec.dslite_remote_v6);
++					if (!ret) {
++						spec.dslite_encap = true;
++						spec.dslite_hlim = 64;
++					}
++					opt += 2;
++				} else {
++					ret = -EINVAL;
++				}
++			}
+ 			if (!ret)
+ 				ret = zx279133_acl164_rule_add_locked(st, &spec,
+ 								      &rule_id);
+@@ -2672,9 +2855,11 @@
+ 		 */
+ 		if (!st->initialized) {
+ 			ret = -EOPNOTSUPP;
+-		} else if (ntok != 13) {
++		} else if (ntok < 13) {
+ 			ret = -EINVAL;
+ 		} else {
++			int opt;
++
+ 			spec.ipv6 = true;
+ 			spec.use_stat = true;
+ 			spec.pri = 1;
+@@ -2727,6 +2912,26 @@
+ 					spec.dnat_port = true;
+ 				}
+ 			}
++			for (opt = 13; !ret && opt < ntok; opt++) {
++				if (!strncmp(tok[opt], "dscp=", 5)) {
++					ret = kstrtou8(tok[opt] + 5, 0, &spec.dscp);
++					if (!ret) {
++						spec.dscp_en = true;
++						spec.dscp_ecn_en = false;
++					}
++				} else if (!strncmp(tok[opt], "tos=", 4)) {
++					ret = kstrtou8(tok[opt] + 4, 0, &spec.dscp);
++					if (!ret) {
++						spec.dscp_en = true;
++						spec.dscp_ecn_en = true;
++					}
++				} else if (!strncmp(tok[opt], "mtu=", 4)) {
++					ret = kstrtou16(tok[opt] + 4, 0, &spec.mtu_val);
++					spec.mtu_en = !ret;
++				} else {
++					ret = -EINVAL;
++				}
++			}
+ 			if (!ret)
+ 				ret = zx279133_acl164_rule_add_locked(st, &spec,
+ 								      &rule_id);
+@@ -2793,6 +2998,38 @@
+ 				  idx, pkts, bytes);
+ 			dev_info(eth->dev, "ACL164: %s\n", st->last_msg);
+ 		}
++	} else if (!strcmp(tok[0], "mirror")) {
++		u8 src_ppu = 0, dst_ppu = 0;
++		bool ingress;
++
++		if (ntok == 5 && !strcmp(tok[1], "add") &&
++		    (!strcmp(tok[4], "ing") || !strcmp(tok[4], "egr"))) {
++			ingress = !strcmp(tok[4], "ing");
++			if (kstrtou8(tok[2], 0, &src_ppu) ||
++			    kstrtou8(tok[3], 0, &dst_ppu))
++				ret = -EINVAL;
++			else
++				ret = zx279133_9132_port_mirror_set_locked(eth,
++						src_ppu, dst_ppu, ingress, true);
++			if (!ret)
++				scnprintf(st->last_msg, sizeof(st->last_msg),
++					  "mirror add %u->%u %s ok",
++					  src_ppu, dst_ppu, tok[4]);
++		} else if (ntok == 4 && !strcmp(tok[1], "del") &&
++			   (!strcmp(tok[3], "ing") || !strcmp(tok[3], "egr"))) {
++			ingress = !strcmp(tok[3], "ing");
++			if (kstrtou8(tok[2], 0, &src_ppu))
++				ret = -EINVAL;
++			else
++				ret = zx279133_9132_port_mirror_set_locked(eth,
++						src_ppu, 0, ingress, false);
++			if (!ret)
++				scnprintf(st->last_msg, sizeof(st->last_msg),
++					  "mirror del %u %s ok",
++					  src_ppu, tok[3]);
++		} else {
++			ret = -EINVAL;
++		}
+ 	} else if (!strcmp(tok[0], "keylast") && ntok == 1) {
+ 		zx279133_acl164_read_keylast(eth, st->last_msg,
+ 					     sizeof(st->last_msg));
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -24,6 +24,7 @@
+ #include <linux/xarray.h>
+ 
+ #include <net/flow_offload.h>
++#include <net/ip_tunnels.h>
+ #include <net/net_namespace.h>
+ #include <net/pkt_cls.h>
+ 
+@@ -34,6 +35,7 @@
+ #include <linux/zx279133-pon-hw.h>
+ #include <net/dsa_zx279133_rtl8372n.h>
+ #include "zx279133-acl164.h"
++#include "zx279133-mcode-gen.h"
+ #include <linux/zte_nppt_native.h>
+ #include "zx279133-policy.h"
+ 
+@@ -50,6 +52,10 @@
+ module_param(acl164_pppoe_offload, bool, 0644);
+ MODULE_PARM_DESC(acl164_pppoe_offload, "Offload PPPoE IPv4/IPv6 sessions on ONU ACL #164 via ERAM #116");
+ 
++static bool acl164_dslite_offload = true;
++module_param(acl164_dslite_offload, bool, 0644);
++MODULE_PARM_DESC(acl164_dslite_offload, "Offload DS-Lite IPv4-in-IPv6 encap/decap on ONU ACL #164 via ERAM #116..#119");
++
+ static bool acl164_police_offload = true;
+ module_param(acl164_police_offload, bool, 0644);
+ MODULE_PARM_DESC(acl164_police_offload, "Offload byte-rate tc police meters on ONU ACL #164 via PLCR SDT 252 (flows 64..127)");
+@@ -147,7 +153,15 @@
+ 	u8 out_que;
+ 	bool vlan_push;
+ 	bool traffic_class_set;
++	bool traffic_class_ecn;
+ 	bool out_que_set;
++	bool dslite_encap;
++	bool dslite_decap;
++	struct in6_addr dslite_local_v6;
++	struct in6_addr dslite_remote_v6;
++	u8 dslite_tc;
++	u8 dslite_hlim;
++	u16 dslite_mtu;
+ };
+ 
+ /* Parsed rule identity; compare fields, never structure padding. */
+@@ -223,6 +237,7 @@
+ 	bool acl164;
+ 	bool acl164_mac50;
+ 	bool acl164_pppoe_decap;
++	bool acl164_dslite_decap;
+ 	bool acl164_rule_deleted;
+ 	u8 acl164_vlan_tags;
+ 	u32 acl164_rule_id;
+@@ -875,19 +890,32 @@
+ static int
+ zx279133_flow_mangle_class(const struct flow_action_entry *act,
+ 			   struct zx279133_flow_data *data, bool ipv6,
+-			   struct netlink_ext_ack *extack)
++			   bool acl164_on, struct netlink_ext_ack *extack)
+ {
+-	u32 field = ipv6 ? 0x0ff00000 : 0x00ff0000;
++	u32 full_field = ipv6 ? 0x0ff00000U : 0x00ff0000U;
++	u32 dscp_field = ipv6 ? 0x0fc00000U : 0x00fc0000U;
++	u32 shift = ipv6 ? 20U : 16U;
+ 	u32 val = ntohl(act->mangle.val);
+ 
+-	/* Do not silently clear ECN for a DSCP-only pedit. */
+-	if (act->mangle.mask != ~htonl(field) || (val & ~field)) {
+-		NL_SET_ERR_MSG_MOD(extack,
+-				   "NPPT requires a full eight-bit ToS/traffic-class rewrite");
++	if (acl164_on && ZX279133_MCODE_FEAT_ACL164_DSCP_ECN &&
++	    act->mangle.mask == ~htonl(dscp_field) && !(val & ~dscp_field)) {
++		data->traffic_class = (val >> shift) & 0xfcU;
++		data->traffic_class_set = true;
++		data->traffic_class_ecn = false;
++		return 0;
++	}
++	if (act->mangle.mask != ~htonl(full_field) || (val & ~full_field)) {
++		if (acl164_on)
++			NL_SET_ERR_MSG_MOD(extack,
++					   "ONU ACL164 supports 6-bit DSCP (preserve ECN) or full 8-bit ToS/TC rewrite");
++		else
++			NL_SET_ERR_MSG_MOD(extack,
++					   "NPPT requires a full eight-bit ToS/traffic-class rewrite");
+ 		return -EOPNOTSUPP;
+ 	}
+-	data->traffic_class = val >> (ipv6 ? 20 : 16);
++	data->traffic_class = (val >> shift) & 0xffU;
+ 	data->traffic_class_set = true;
++	data->traffic_class_ecn = true;
+ 	return 0;
+ }
+ 
+@@ -1027,7 +1055,11 @@
+ 		BIT_ULL(FLOW_DISSECTOR_KEY_TCP) |
+ 		BIT_ULL(FLOW_DISSECTOR_KEY_META) |
+ 		BIT_ULL(FLOW_DISSECTOR_KEY_VLAN) |
+-		(acl164_on ? BIT_ULL(FLOW_DISSECTOR_KEY_CVLAN) : 0);
++		(acl164_on ? BIT_ULL(FLOW_DISSECTOR_KEY_CVLAN) : 0) |
++		(acl164_on && READ_ONCE(acl164_dslite_offload) ?
++		 (BIT_ULL(FLOW_DISSECTOR_KEY_ENC_CONTROL) |
++		  BIT_ULL(FLOW_DISSECTOR_KEY_ENC_IPV6_ADDRS) |
++		  BIT_ULL(FLOW_DISSECTOR_KEY_ENC_IP)) : 0);
+ 
+ 	*ppp_dev = false;
+ 	*ppp_idev = false;
+@@ -1409,17 +1441,71 @@
+ 			data->out_que = act->priority;
+ 			data->out_que_set = true;
+ 			break;
++		case FLOW_ACTION_TUNNEL_ENCAP: {
++			const struct ip_tunnel_info *tun = act->tunnel;
++
++			if (!acl164_on || !READ_ONCE(acl164_dslite_offload) || *ipv6 ||
++			    data->dslite_encap || data->dslite_decap ||
++			    !tun || !(tun->mode & IP_TUNNEL_INFO_TX) ||
++			    ip_tunnel_info_af(tun) != AF_INET6 ||
++			    tun->key.tp_src || tun->key.tp_dst ||
++			    tun->key.tun_id ||
++			    ipv6_addr_any(&tun->key.u.ipv6.src) ||
++			    ipv6_addr_any(&tun->key.u.ipv6.dst)) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "ONU ACL164 tunnel encap supports DS-Lite IPv4-in-IPv6 only");
++				return -EOPNOTSUPP;
++			}
++			data->dslite_encap = true;
++			data->dslite_local_v6 = tun->key.u.ipv6.src;
++			data->dslite_remote_v6 = tun->key.u.ipv6.dst;
++			data->dslite_tc = tun->key.tos;
++			data->dslite_hlim = tun->key.ttl ? tun->key.ttl : 64U;
++			break;
++		}
++		case FLOW_ACTION_TUNNEL_DECAP:
++			if (!acl164_on || !READ_ONCE(acl164_dslite_offload) || *ipv6 ||
++			    data->dslite_encap || data->dslite_decap) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "ONU ACL164 tunnel decap supports DS-Lite IPv4-in-IPv6 only");
++				return -EOPNOTSUPP;
++			}
++			if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_CONTROL)) {
++				struct flow_match_control enc_ctl;
++
++				flow_rule_match_enc_control(rule, &enc_ctl);
++				if (enc_ctl.key->addr_type != FLOW_DISSECTOR_KEY_IPV6_ADDRS) {
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++							   "ONU ACL164 DS-Lite decap requires IPv6 outer tunnel");
++					return -EOPNOTSUPP;
++				}
++			}
++			data->dslite_decap = true;
++			break;
+ 		default:
+ 			NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported flow action");
+ 			return -EOPNOTSUPP;
+ 		}
+ 	}
+ 
++	if ((flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_CONTROL) ||
++	     flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_IPV6_ADDRS) ||
++	     flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_IP)) &&
++	    !data->dslite_decap) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "outer tunnel match keys require DS-Lite tunnel decap");
++		return -EOPNOTSUPP;
++	}
+ 	if (!odev || !is_valid_ether_addr(data->eth.h_source) ||
+ 	    !is_valid_ether_addr(data->eth.h_dest)) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "missing redirect or Ethernet rewrite");
+ 		return -EOPNOTSUPP;
+ 	}
++	if (data->dslite_encap) {
++		u32 inner_mtu = odev->mtu > 40U ? odev->mtu - 40U : 1460U;
++
++		data->dslite_mtu = min_t(u32, inner_mtu, 4095U);
++	}
+ 	rcu_read_lock();
+ 	if (zx279133_dev_has_ppp_rcu(odev,
+ 				     acl164_on ? zx279133_acl164_out_outer_vid(data) :
+@@ -1491,6 +1577,7 @@
+ 				ret = -EOPNOTSUPP;
+ 			else if (!act->mangle.offset)
+ 				ret = zx279133_flow_mangle_class(act, data, false,
++								 acl164_on,
+ 								 f->common.extack);
+ 			else
+ 				ret = zx279133_flow_mangle_ipv4(act, xlate);
+@@ -1509,6 +1596,7 @@
+ 			}
+ 			ret = *ipv6 && !act->mangle.offset ?
+ 				zx279133_flow_mangle_class(act, data, true,
++							   acl164_on,
+ 							   f->common.extack) :
+ 				-EOPNOTSUPP;
+ 			break;
+@@ -1584,8 +1672,18 @@
+ 	       !memcmp(a->data.vlan_out, b->data.vlan_out, sizeof(a->data.vlan_out)) &&
+ 	       a->data.traffic_class == b->data.traffic_class &&
+ 	       a->data.traffic_class_set == b->data.traffic_class_set &&
++	       a->data.traffic_class_ecn == b->data.traffic_class_ecn &&
+ 	       a->data.out_que == b->data.out_que &&
+ 	       a->data.out_que_set == b->data.out_que_set &&
++	       a->data.dslite_encap == b->data.dslite_encap &&
++	       a->data.dslite_decap == b->data.dslite_decap &&
++	       a->data.dslite_tc == b->data.dslite_tc &&
++	       a->data.dslite_hlim == b->data.dslite_hlim &&
++	       a->data.dslite_mtu == b->data.dslite_mtu &&
++	       !memcmp(&a->data.dslite_local_v6, &b->data.dslite_local_v6,
++		       sizeof(a->data.dslite_local_v6)) &&
++	       !memcmp(&a->data.dslite_remote_v6, &b->data.dslite_remote_v6,
++		       sizeof(a->data.dslite_remote_v6)) &&
+ 	       !memcmp(&a->xlate, &b->xlate, sizeof(a->xlate)) &&
+ 	       a->ingress == b->ingress && a->egress == b->egress &&
+ 	       a->gemport == b->gemport && a->pppoe_sid == b->pppoe_sid &&
+@@ -1610,6 +1708,8 @@
+ 	 */
+ 	if (entry->pppoe && (!entry->acl164 || entry->acl164_pppoe_decap))
+ 		frame += PPPOE_SES_HLEN;
++	if (entry->acl164 && entry->acl164_dslite_decap)
++		frame += sizeof(struct ipv6hdr);
+ 	if (entry->acl164)
+ 		frame += (u64)entry->acl164_vlan_tags * VLAN_HLEN;
+ 	else if (entry->wan_vlan)
+@@ -1838,7 +1938,8 @@
+ 
+ 	unsupported_encap =
+ 		flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PPPOE) ||
+-		flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_CONTROL);
++		(flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_CONTROL) &&
++		 !data->dslite_decap);
+ 	refuse_pppoe = unsupported_encap ||
+ 		       (pppoe_sid && ppp_idev) ||
+ 		       (!pppoe_on && (pppoe_sid || ppp_dev));
+@@ -2134,6 +2235,7 @@
+ 	 */
+ 	install_first = !ppp_idev &&
+ 			(entry->upstream ||
++			 (!block->flowtable && data->dslite_decap) ||
+ 			 (entry->lan_routed &&
+ 			  (ingress_bridge_port ||
+ 			   (!egress_bridge_port &&
+@@ -2249,8 +2351,23 @@
+ 
+ 	if (data->traffic_class_set) {
+ 		spec.dscp_en = true;
++		spec.dscp_ecn_en = data->traffic_class_ecn;
+ 		spec.dscp = data->traffic_class;
+ 	}
++	if (data->dslite_encap) {
++		spec.dslite_encap = true;
++		spec.dslite_local_v6 = data->dslite_local_v6;
++		spec.dslite_remote_v6 = data->dslite_remote_v6;
++		spec.dslite_tc = data->dslite_tc;
++		spec.dslite_hlim = data->dslite_hlim;
++		if (data->dslite_mtu) {
++			spec.mtu_en = true;
++			spec.mtu_val = data->dslite_mtu;
++		}
++	} else if (data->dslite_decap) {
++		spec.dslite_decap = true;
++		entry->acl164_dslite_decap = true;
++	}
+ 	if (data->out_que_set) {
+ 		spec.qos_que_en = true;
+ 		spec.qos_que = data->out_que;

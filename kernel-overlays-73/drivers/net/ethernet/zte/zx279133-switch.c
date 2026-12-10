@@ -647,6 +647,10 @@ struct zx279133_switch {
 	u16 bridged_ports;
 	u16 isolated_ports;
 	u16 stp_blocked_ports;
+	u16 ing_mirror_mask;
+	u16 egr_mirror_mask;
+	u8 ing_mirror_dst[ZX279133_SWITCH_DSA_NUM_PORTS];
+	u8 egr_mirror_dst[ZX279133_SWITCH_DSA_NUM_PORTS];
 	struct notifier_block fdb_nb;
 	struct workqueue_struct *fdb_wq;
 	bool fdb_nb_registered;
@@ -3701,6 +3705,71 @@ static int zx279133_switch_port_fdb_dump(struct dsa_switch *ds, int port,
 						  cb, data);
 }
 
+static int zx279133_switch_port_mirror_add(struct dsa_switch *ds, int port,
+					   struct dsa_mall_mirror_tc_entry *mirror,
+					   bool ingress,
+					   struct netlink_ext_ack *extack)
+{
+	struct zx279133_switch *priv = ds->priv;
+	int to_port = mirror->to_local_port;
+	u16 *mask = ingress ? &priv->ing_mirror_mask : &priv->egr_mirror_mask;
+	u8 *dsts = ingress ? priv->ing_mirror_dst : priv->egr_mirror_dst;
+	bool to_cpu = false;
+	u16 dst_vid = 0;
+	int ret;
+
+	if (!zx279133_switch_is_user_port(port)) {
+		NL_SET_ERR_MSG_MOD(extack, "9132 hardware mirror source must be a user port");
+		return -EOPNOTSUPP;
+	}
+	if (to_port == port) {
+		NL_SET_ERR_MSG_MOD(extack, "cannot mirror a port to itself");
+		return -EINVAL;
+	}
+	if (to_port == ZX279133_SWITCH_DSA_CPU_PORT) {
+		to_cpu = true;
+	} else if (zx279133_switch_is_user_port(to_port)) {
+		dst_vid = ZX279133_RTL8372N_TRANSPORT_VID_BASE + to_port;
+	} else {
+		NL_SET_ERR_MSG_MOD(extack, "9132 hardware mirror destination must be a user or CPU port");
+		return -EOPNOTSUPP;
+	}
+	if ((*mask & BIT(port)) && dsts[port] != to_port) {
+		NL_SET_ERR_MSG_MOD(extack, "9132 hardware supports one mirror destination per port and direction");
+		return -EEXIST;
+	}
+
+	ret = zx279133_lan_service_port_mirror_set(priv->service,
+						   ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
+						   dst_vid, to_cpu, ingress, true);
+	if (ret)
+		return ret;
+
+	*mask |= BIT(port);
+	dsts[port] = to_port;
+	return 0;
+}
+
+static void zx279133_switch_port_mirror_del(struct dsa_switch *ds, int port,
+					    struct dsa_mall_mirror_tc_entry *mirror)
+{
+	struct zx279133_switch *priv = ds->priv;
+	bool ingress = mirror->ingress;
+	u16 *mask = ingress ? &priv->ing_mirror_mask : &priv->egr_mirror_mask;
+	u8 *dsts = ingress ? priv->ing_mirror_dst : priv->egr_mirror_dst;
+
+	if (!zx279133_switch_is_user_port(port))
+		return;
+	if (!(*mask & BIT(port)))
+		return;
+
+	zx279133_lan_service_port_mirror_set(priv->service,
+					     ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
+					     0, false, ingress, false);
+	*mask &= ~BIT(port);
+	dsts[port] = 0;
+}
+
 static void zx279133_switch_fdb_work_fn(struct work_struct *work)
 {
 	struct zx279133_switch_fdb_work *fw =
@@ -4157,6 +4226,8 @@ static const struct dsa_switch_ops zx279133_switch_dsa_ops = {
 	.port_fdb_add = zx279133_switch_port_fdb_add,
 	.port_fdb_del = zx279133_switch_port_fdb_del,
 	.port_fdb_dump = zx279133_switch_port_fdb_dump,
+	.port_mirror_add = zx279133_switch_port_mirror_add,
+	.port_mirror_del = zx279133_switch_port_mirror_del,
 	.phylink_get_caps = zx279133_switch_phylink_get_caps,
 	.phylink_fixed_state = zx279133_switch_phylink_fixed_state,
 };

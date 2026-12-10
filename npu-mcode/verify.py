@@ -168,6 +168,16 @@ def verify_program(
         for target in npisa.code_targets(fmt, fields):
             if not (0 <= target < first):
                 errors.append(f"PC {pc}: branch/call target {target} out of range 0..{first - 1}")
+        reloc_lbl = prog.insns[pc].reloc_imm_label
+        if reloc_lbl is not None:
+            lmap = prog.label_map()
+            if reloc_lbl not in lmap:
+                errors.append(f"PC {pc}: reloc_imm_label {reloc_lbl!r} missing")
+            elif fields.get("imm") != lmap[reloc_lbl]:
+                errors.append(
+                    f"PC {pc}: reloc_imm_label {reloc_lbl!r} imm={fields.get('imm')} "
+                    f"!= label PC {lmap[reloc_lbl]}"
+                )
 
     # Jump-table dispatcher shape integrity.
     dispatchers = npisa.dispatch_bases(words)

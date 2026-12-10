@@ -66,10 +66,12 @@ class NpuMcodeToolchainTest(unittest.TestCase):
                 "trim_woe_fttr_dead",
                 "schedule_hot_paths",
                 "l2_uni_bridge",
+                "acl164_dscp_ecn",
+                "dup_mirror_safe",
                 "version_tag",
             ],
         )
-        self.assertEqual(prog1.version_major, 0x20308)
+        self.assertEqual(prog1.version_major, 0x20408)
         self.assertEqual(res1.stats["explicit_hazards"], [])
         self.assertEqual(res1.stats["disallowed_hazards"], [])
         self.assertEqual(res1.stats["implicit_hazards"], [])
@@ -78,6 +80,8 @@ class NpuMcodeToolchainTest(unittest.TestCase):
         self.assertGreater(prog1.features["dead_words_removed"], 800)
         self.assertEqual(prog1.features["nops_scheduled"], 11)
         self.assertTrue(prog1.features["l2_uni_bridge"])
+        self.assertTrue(prog1.features["acl164_dscp_ecn"])
+        self.assertTrue(prog1.features["dup_mirror_safe"])
 
         # Verify key Phase 1 + Phase 2 + Phase 3 transformations in the IR.
         idx857 = prog1.find_orig_pc(857)
@@ -94,6 +98,20 @@ class NpuMcodeToolchainTest(unittest.TestCase):
         self.assertNotIn("[!r10.27] br L2547", l5144_slice)
         self.assertIn("lkup.idx s1, #27", l5144_slice)
         self.assertIn("[r36.31] br L5157", l5144_slice)
+        # Phase 4A: DSCP/ECN branch on r32.8, DUP 1 CPU queue init, and loopback PC relocation
+        idx2318 = prog1.find_label("L2318")
+        self.assertIn("[r32.8] br L_acl164_dscp_v4_full", [prog1.insns[idx2318 + k].text for k in range(5)])
+        idx2341 = prog1.find_label("L2341")
+        self.assertIn("[r32.8] br L_acl164_dscp_v6_full", [prog1.insns[idx2341 + k].text for k in range(4)])
+        idx3166 = prog1.find_label("L3166")
+        self.assertIn("b.eq r5[31:24], 0xf, L_dup1_cpu", [prog1.insns[idx3166 + k].text for k in range(16)])
+        labels_p4 = prog1.label_map()
+        words_p4 = struct.unpack_from(f">{len(prog1.insns)}Q", blob1, 16)
+        for orig_pc, lbl in ((3184, "L3439"), (3241, "L3464")):
+            rel_idx = prog1.find_orig_pc(orig_pc)
+            fmt, fields = NPISA.decode(words_p4[rel_idx], rel_idx)
+            self.assertIs(fmt, NPISA.Movi)
+            self.assertEqual(fields["imm"], labels_p4[lbl])
 
         # Verify generated C header matches blob CRC32, version, and all Phase 2/3 feature macros.
         hdr = BM.render_c_header(prog1, blob1, res1)
@@ -115,6 +133,8 @@ class NpuMcodeToolchainTest(unittest.TestCase):
             "ZX279133_MCODE_FEAT_ZERO_HAZARDS\t1U",
             "ZX279133_MCODE_FEAT_STRIP_DEBUG_STATS\t0U",
             "ZX279133_MCODE_FEAT_L2_UNI_BRIDGE\t1U",
+            "ZX279133_MCODE_FEAT_ACL164_DSCP_ECN\t1U",
+            "ZX279133_MCODE_FEAT_DUP_MIRROR_SAFE\t1U",
         ):
             self.assertIn(macro, hdr)
 
