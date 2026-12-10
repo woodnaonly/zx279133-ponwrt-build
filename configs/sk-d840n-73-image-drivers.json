@@ -116,9 +116,9 @@
       ]
     },
     {
-      "label": "slice 14: the 9132 guarded ONU RX hash",
-      "needle": "guarded ONU IPv4/IPv6 RX hash installed",
-      "why": "the guarded ONU IPv4/IPv6 2-queue parity RX-hash install message added by patch 310",
+      "label": "slice 14: the 9132 baked ONU RX hash",
+      "needle": "baked SK-D840N ONU IPv4/IPv6 RX hash active",
+      "why": "the baked SK-D840N custom microcode IPv4/IPv6 RX-hash active message added by patch 310",
       "sources": [
         { "root": "tree", "path": "drivers/net/ethernet/zte/zx279133-np.c" },
         { "root": "repo", "path": "kernel-patches/7.3-local/310-sk-9132-onu-rx-hash.patch" }

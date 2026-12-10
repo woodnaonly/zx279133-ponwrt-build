@@ -95,6 +95,8 @@ PUBLISH_TRIGGERS = [
     # them has to start a build.
     ".github/workflows/**",
     "overlays-73/**",
+    "npu-mcode/**",
+    "tests/test_npu_mcode_toolchain.py",
     "tools/prepare-sk-kernel-73.py",
     # The control that says the prepare step's content check still bites.
     # The prepare decides what tree the build compiles, so a change to it

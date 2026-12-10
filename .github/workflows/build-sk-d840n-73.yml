@@ -84,9 +84,10 @@ on:
       - tests/test_sk_mcode.py
       - tools/check-sk-mcode-image.py
       - tests/test_sk_mcode_image.py
-      # The blobs the gate checks, and the fixture that is the other board's
-      # blob: a change to either one changes what the build checks.
-      - overlays-73/target/linux/zte/zx279133/firmware/**
+      # Dynamically assembled PPU microcode source, immutable baseline, passes,
+      # toolchain tests, and the negative-control SR1010 fixture.
+      - npu-mcode/**
+      - tests/test_npu_mcode_toolchain.py
       - tests/fixtures/**
       - tools/check-conduit-netdev-name.py
       - tools/kcheck.py
@@ -376,6 +377,7 @@ jobs:
           # public, and this is what says it.
           trap 'echo "::error::the gate that failed: ${BASH_COMMAND}"' ERR
           python3 tests/test_sk_publish_conditions.py
+          python3 tests/test_npu_mcode_toolchain.py
           python3 tests/test_sk_kcheck.py
           python3 tests/test_sk_led_dts_gate.py
           python3 tests/test_sk_layout.py
@@ -734,6 +736,14 @@ jobs:
             openwrt/package/utils/zte-pon-tools/uapi/linux/zte_pon.h
           # overlays-73/ holds the 7.3 target definition and subtarget defaults.
           cp -a overlays-73/. openwrt/
+          # Dynamically assemble SK-D840N custom PPU microcode into OpenWrt's
+          # CONFIG_EXTRA_FIRMWARE_DIR and verify it matches the kernel tree copy
+          # byte-for-byte (no compiled mcode_intel.bin is committed in Git).
+          python3 npu-mcode/build_mcode.py \
+            --out-bin openwrt/target/linux/zte/zx279133/firmware/zte/zx279133/mcode_intel.bin
+          cmp -s "$KERNEL_TREE/firmware/zte/zx279133/mcode_intel.bin" \
+            openwrt/target/linux/zte/zx279133/firmware/zte/zx279133/mcode_intel.bin || {
+            echo "::error::OpenWrt and kernel-tree mcode_intel.bin differ"; exit 1; }
           test -f openwrt/target/linux/zte/image/Makefile
           grep -q 'Device/skyworth_sk-d840n' openwrt/target/linux/zte/image/Makefile
           grep -q 'KERNEL_PATCHVER:=7.3' openwrt/target/linux/zte/Makefile

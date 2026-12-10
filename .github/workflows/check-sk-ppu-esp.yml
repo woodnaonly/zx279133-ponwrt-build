@@ -45,7 +45,7 @@ on:
       - pon/sk-d840n-9132-console-20261129.txt
       - pon/sk-d840n-flash-9132-console-r3-20261129.txt
       - pon/sk-d840n-flash-kit-run108.txt
-      - overlays-73/target/linux/zte/zx279133/firmware/zte/zx279133/mcode_intel.bin
+      - npu-mcode/baseline/mcode_133.bin
       # where the verdict is written down
       - docs/111-ipsec-port-bringup-notes.md
       - docs/111-sk-d840n-npu-esp-handoff-20261129.md
@@ -73,7 +73,7 @@ jobs:
         run: |
           set -e
           python3 tools/check-sk-ppu-esp-capability.py \
-            overlays-73/target/linux/zte/zx279133/firmware/zte/zx279133/mcode_intel.bin \
+            npu-mcode/baseline/mcode_133.bin \
             --factory-strings pon/np-133-ipsec-strings.txt \
             --board-ports pon/uboot-port-namespace-20261129.txt \
             --register-description pon/np-133-register-description.txt \

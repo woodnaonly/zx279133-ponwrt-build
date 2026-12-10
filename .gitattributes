@@ -169,3 +169,10 @@ kernel-overlays-73/** text eol=lf
 # reference np.c) that the offline gates compare against.  It is never copied
 # into any build tree, and keeping LF line endings ensures identical parsing.
 reference/** text eol=lf
+
+# npu-mcode/ holds the PPU microcode toolchain, modular Pass pipeline, and the
+# immutable stock mcode_133.bin baseline (CRC32 0xc839b946).  Python/text files
+# stay LF, while the binary baseline keeps -text -diff so Windows autocrlf never
+# rewrites its 98 CR instruction bytes.
+npu-mcode/** text eol=lf
+npu-mcode/baseline/*.bin -text -diff

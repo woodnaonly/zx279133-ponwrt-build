@@ -28,7 +28,7 @@ TREE_FILES = [
     f"{ZTE_ETH}/zx279133-np.c",
     f"{ZTE_ETH}/zx279133-acl164.c",
     f"{ZTE_ETH}/zx279133-acl164.h",
-    f"{ZTE_ETH}/zx279133-rx-hash-onu.h",
+    f"{ZTE_ETH}/zx279133-mcode-gen.h",
     f"{ZTE_ETH}/zx279133-lan.h",
     f"{ZTE_ETH}/zx279133-switch.c",
     f"{ZTE_ETH}/zx279133-idm.c",
@@ -264,7 +264,7 @@ def check_tree(tree: Path, report: Report):
     np_c = load(f"{ZTE_ETH}/zx279133-np.c")
     acl164 = load(f"{ZTE_ETH}/zx279133-acl164.c")
     acl164_h = load(f"{ZTE_ETH}/zx279133-acl164.h")
-    onu_hash_h = load(f"{ZTE_ETH}/zx279133-rx-hash-onu.h")
+    mcode_gen_h = load(f"{ZTE_ETH}/zx279133-mcode-gen.h")
     lan_h = load(f"{ZTE_ETH}/zx279133-lan.h")
     switch_c = load(f"{ZTE_ETH}/zx279133-switch.c")
     idm_c = load(f"{ZTE_ETH}/zx279133-idm.c")
@@ -279,7 +279,7 @@ def check_tree(tree: Path, report: Report):
     offload_code = strip_c_comments(offload)
     acl164_code = strip_c_comments(acl164)
     acl164_h_code = strip_c_comments(acl164_h)
-    onu_hash_h_code = strip_c_comments(onu_hash_h)
+    mcode_gen_h_code = strip_c_comments(mcode_gen_h)
     lan_h_code = strip_c_comments(lan_h)
     idm_code = strip_c_comments(idm_c)
     meter_code = strip_c_comments(meter_c)
@@ -676,24 +676,26 @@ def check_tree(tree: Path, report: Report):
         "NAT66 requires zx279133_flow_mangle_ipv6, translated reply_key IPv6, and new_sip6/new_dip6",
     )
 
-    # C-23: Guarded ONU PC 857 L2-isolation bypass patch checks CRC and expected opcode
+    # C-23: Baked SK-D840N custom microcode contract (generated header + driver
+    # validation, no retired cold-load zx279133-rx-hash-onu.h stub)
     mcode_fn = extract_function(np_c, "zx279133_ppu_mcode_prepare")
+    retired_stub_absent = not (tree / f"{ZTE_ETH}/zx279133-rx-hash-onu.h").exists()
     c23_hdr_ok = (
-        re.search(r"#\s*define\s+ZX279133_ACL164_ISO_BYPASS_PC\s+857U?\b", onu_hash_h_code) is not None
-        and re.search(r"#\s*define\s+ZX279133_ACL164_ISO_BYPASS_EXPECTED\s+0x010801ad0a0c0520ULL\b", onu_hash_h_code) is not None
-        and re.search(r"#\s*define\s+ZX279133_ACL164_ISO_BYPASS_PATCHED\s+0x010801ad04f98520ULL\b", onu_hash_h_code) is not None
+        re.search(r"#\s*define\s+ZX279133_MCODE_BOARD_CRC\s+0x[0-9a-fA-F]{8}U?\b", mcode_gen_h_code) is not None
+        and re.search(r"#\s*define\s+ZX279133_MCODE_FEAT_RX_HASH\s+1U?\b", mcode_gen_h_code) is not None
+        and re.search(r"#\s*define\s+ZX279133_MCODE_FEAT_ACL164_ISO_BYPASS\s+1U?\b", mcode_gen_h_code) is not None
     )
     c23_fn_ok = (
         mcode_fn is not None
-        and "ZX279133_ACL164_ISO_BYPASS_PC" in mcode_fn
-        and "ZX279133_ACL164_ISO_BYPASS_EXPECTED" in mcode_fn
-        and "ZX279133_ACL164_ISO_BYPASS_PATCHED" in mcode_fn
         and "ZX279133_MCODE_BOARD_CRC" in mcode_fn
+        and "ZX279133_MCODE_FEAT_RX_HASH" in mcode_fn
+        and "ZX279133_MCODE_FEAT_ACL164_ISO_BYPASS" in mcode_fn
+        and "zx279133_rx_hash_onu_inst" not in mcode_fn
     )
     report.require(
-        c23_hdr_ok and c23_fn_ok,
-        "C-23: ONU PC 857 L2-isolation bypass patch validates board CRC and expected opcode",
-        f"hdr={c23_hdr_ok} fn={c23_fn_ok}",
+        retired_stub_absent and c23_hdr_ok and c23_fn_ok,
+        "C-23: Custom SK-D840N microcode contract binds generated CRC and baked RX-hash/ACL164 bypass without cold-load stub",
+        f"retired_absent={retired_stub_absent} hdr={c23_hdr_ok} fn={c23_fn_ok}",
     )
 
     # C-24: ERAM #111 refcounted deduplication and 4-subtable VLAN SE parser masks

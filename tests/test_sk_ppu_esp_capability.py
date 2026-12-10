@@ -387,8 +387,7 @@ class CapabilityTest(unittest.TestCase):
         result = subprocess.run(
             [sys.executable,
              str(root / "tools/check-sk-ppu-esp-capability.py"),
-             str(root / "overlays-73/target/linux/zte/zx279133/firmware/"
-                      "zte/zx279133/mcode_intel.bin"),
+             str(root / "npu-mcode/baseline/mcode_133.bin"),
              "--factory-strings",
              str(root / "pon/np-133-ipsec-strings.txt"),
              "--board-ports",

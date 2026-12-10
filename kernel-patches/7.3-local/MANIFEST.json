@@ -76,9 +76,9 @@
     },
     {
       "file": "210-sk-ppu-microcode-board-blob.patch",
-      "sha256": "86168a0cf21579453ee91a1af3fe775effe6b7688a8a6e5f30c43a49a1e2526a",
-      "bytes": 7086,
-      "what": "The PPU's microcode has to be this board's own.  The 7.3 driver compared the blob's crc32 against one value, 0xef1d7647, which is the SR1010's - the same SoC on a different board - while this board's own blob is 0xc839b946, the vendor's /etc/mcode/mcode_133.bin read out of this board's flash.  A PPU running the other board's blob does not forward this board's frames: they stall inside the PPU, every netdev's counters stay at zero and the ARP table stays empty (docs/75, measured with a 7500-frame flood).  The port-flow table is in the blob as well and was the other board's too.  The patch gives the driver the two constants the 6.18 generation has - the board's own crc and the crc of the one blob the RX-hash hook may be installed on - installs the hook only for that blob, and says in words which blob it got: a blob that is not this board's own is reported as one the PPU will not forward frames with.  The VID-key calibration belongs to the same blob as the hook and still refuses any other firmware, now with the reason printed."
+      "sha256": "0397357c9b9e8e30bf1c87935e8a252e8168fd15b8120867766b1465a66751ef",
+      "bytes": 6773,
+      "what": "The PPU's microcode has to be this board's own dynamically assembled SK-D840N ONU blob (npu-mcode/build_mcode.py). Include the build-time generated zx279133-mcode-gen.h in zx279133.h to supply ZX279133_MCODE_BOARD_CRC and capability flags, gate legacy SR1010 paths on ZX279133_MCODE_RX_HASH_CRC (0xef1d7647), and warn loudly on any mismatched blob."
     },
     {
       "file": "220-sk-lan-egress-port.patch",
@@ -136,9 +136,9 @@
     },
     {
       "file": "310-sk-9132-onu-rx-hash.patch",
-      "sha256": "2d4cf7dafb7cf5d8f41346df82d61e2058bf2ff3bd6f9cba73e390c78023c375",
-      "bytes": 8683,
-      "what": "Reconcile IDM RX/local IRQ routing masks (+0x0044/+0x0050) with DIRECT_RX_MASK/LOCAL_MASK and install a hazard-free 2-queue IPv4/IPv6 TCP/UDP RX-hash PPU stub for the SK-D840N ONU microcode (0xc839b946) steering flows across queues 1/5 and CPU0/CPU1."
+      "sha256": "71025511e7505455cfff8e158e0d8710b87a73f5bf23efe02efcd944ce7e5426",
+      "bytes": 3640,
+      "what": "Reconcile IDM RX/local IRQ routing masks (+0x0044/+0x0050) with DIRECT_RX_MASK/LOCAL_MASK and wire single-track baked SK-D840N custom microcode feature reporting (RX-hash & ACL #164 L2-isolate bypass via zx279133-mcode-gen.h), retiring the cold-load zx279133-rx-hash-onu.h stub."
     },
     {
       "file": "320-sk-zx279133-wdt-reliable-restart.patch",
@@ -250,9 +250,9 @@
     },
     {
       "file": "500-sk-onu-acl164-bypass-l2-isolate.patch",
-      "sha256": "25ba80f36e942dba75f12cb06bc99a07609365d454a264cb7bc5c86a3a221000",
-      "bytes": 18063,
-      "what": "Add guarded cold-load PPU patch on mcode_133.bin PC 857 (br 5144 -> br 2547, gated by acl164_bypass_isolate=1 and exact opcode match) so ACL #164 L3 hits bypass L2 ERAM 0x1b port isolation while preserving L2 forwarding isolation, break dual-detached port -EAGAIN deadlock via port ordering without weakening C-01b, and sync lan-cpu0/DSA unicast MACs into SPA ONU MAC slots 2..7."
+      "sha256": "a4161593b11a7991cddc3adbce76a28b16df99b9c9b4df6e06b4011aadc15824",
+      "bytes": 13685,
+      "what": "Unlock dual-detached L3 ACL #164 offload (paired with the baked acl164_l2_isolate_bypass pass in npu-mcode): break dual-detached port -EAGAIN deadlock via deterministic port ordering without weakening C-01b, and sync lan-cpu0/DSA unicast MACs into SPA ONU MAC slots 2..7."
     },
     {
       "file": "510-sk-acl164-vlan-routing.patch",

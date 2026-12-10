@@ -1,113 +1,73 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Is the PPU microcode in this tree the one the tree's own driver will take?
+"""Is the PPU microcode in this tree the dynamically assembled SK-D840N blob?
 
-The NPU's PPU runs a microcode blob that the driver hands to the hardware.
-The microcode is a *built-in* firmware (CONFIG_EXTRA_FIRMWARE), so the blob
-that reaches the board is the one embedded in the kernel image - and the
-rootfs carries none: the file the driver asks for is not in the jffs2 image
-at all.
+The NPU's PPU runs a custom SK-D840N microcode blob dynamically assembled from
+the immutable stock baseline (npu-mcode/baseline/mcode_133.bin) and modular
+pass pipeline (npu-mcode/build_mcode.py).  The microcode is a *built-in*
+firmware (CONFIG_EXTRA_FIRMWARE), so the blob that reaches the board is the one
+embedded in the kernel image - and the rootfs carries none.
 
-Two blobs exist with the same name and the same size (103,456 B) and
-different bytes:
-
-  * 0xc839b946 is this board's own SK-D840N ONU blob (the vendor's
-    /etc/mcode/mcode_133.bin, read out of this board's flash).  It forwards
-    frames on this board and carries the guarded 2-queue IPv4/IPv6 ONU
-    RX-hash stub (zx279133-rx-hash-onu.h): hook at PC 4196 (expected
-    instruction word 0x0290822a00068007 at byte offset 16 + 4196 * 8,
-    big-endian), 40-instruction stub placed in free idle-fill space at
-    PC 6000..6039, and header first-free PC == 5166.
-  * 0xef1d7647 is the SR1010's blob - the same SoC on a different board,
-    targeted by the legacy SR1010 RX-hash hook (zx279133-rx-hash.h).  A PPU
-    running the SR1010's blob does not forward this board's frames: they
-    stall inside the PPU and no netdev ever counts a byte (docs/75, measured
-    with a 7500-frame flood on this board).
-
-This asks the driver instead of the reader: the CRC values the tree's own
-driver compares the blob against are read out of the driver source, and the
-blob that is actually in the tree is checked against them.  The header the
-driver parses (magic, instruction count, first-free PC) and the ONU RX-hash
-hook/stub layout (PC 4196 instruction word and PC 6000..6039 idle-fill space)
-are checked the same way.
-
-The driver knows both blobs - this board's own (0xc839b946, ONU 2-queue
-RX-hash stub) and the SR1010's (0xef1d7647, legacy SR1010 RX-hash hook) - so
-the check that reads the driver cannot tell them apart.  The check that can
-is the one against this board's own CRC and ONU hook layout, which does not
-ask the driver at all: a tree that carries the SR1010's blob with a driver
-written for it is self-consistent and still wrong.
+This gate checks both sides independently:
+  1. It reads the CRC values the prepared kernel tree's own driver compares
+     against (from zx279133-np.c, zx279133.h, and the build-time generated
+     zx279133-mcode-gen.h) and ensures the blob in the tree is accepted.
+  2. Independently of the driver, it runs npu-mcode/build_mcode.py to obtain
+     the authoritative SK-D840N custom blob, verifies exact byte-for-byte
+     equality, header sanity, zero new RAW hazards, dispatcher integrity, and
+     retired cold-load stub absence (zx279133-rx-hash-onu.h).
 
 Usage:
   python3 tools/check-sk-mcode.py --tree TREE [--blob FILE]
 """
 import argparse
+import importlib.util
 import re
 import sys
 import zlib
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
 DRIVER = 'drivers/net/ethernet/zte/zx279133-np.c'
 HEADER = 'drivers/net/ethernet/zte/zx279133.h'
-ONU_HASH_HEADER = 'drivers/net/ethernet/zte/zx279133-rx-hash-onu.h'
+GEN_HEADER = 'drivers/net/ethernet/zte/zx279133-mcode-gen.h'
+RETIRED_ONU_HASH_HEADER = 'drivers/net/ethernet/zte/zx279133-rx-hash-onu.h'
 BLOB_IN_TREE = 'firmware/zte/zx279133/mcode_intel.bin'
+
 EXPECT_SIZE = 103456
 EXPECT_MAGIC = 0xffffaaaa
 EXPECT_INST_NUM = 12288
-
-# The microcode that belongs to THIS board.
-#
-# Two blobs carry the name zte/zx279133/mcode_intel.bin and the size
-# 103,456 B and differ in bytes:
-#   - 0xc839b946 (BOARD_CRC): SK-D840N ONU firmware (mcode_133.bin), paired
-#     with the guarded 2-queue IPv4/IPv6 ONU RX-hash stub
-#     (zx279133-rx-hash-onu.h, hook at PC 4196 = 0x0290822a00068007, stub at
-#     PC 6000..6039, first == 5166).
-#   - 0xef1d7647 (SR1010_CRC): SR1010 firmware, paired with the legacy SR1010
-#     RX-hash hook.  A PPU running it does not forward this board's frames:
-#     they stall inside the PPU and no netdev ever counts a byte (docs/75).
-#
-# The check below is the one that does not depend on the driver: the driver
-# recognises both crc32 values, so a tree that carries the SR1010's blob with
-# a driver written for it is self-consistent and still wrong.  This value is
-# the board's, not the driver's.
-BOARD_CRC = 0xc839b946
+BASELINE_CRC = 0xc839b946
 SR1010_CRC = 0xef1d7647
-
-# Hard invariants required by 310-sk-9132-onu-rx-hash.patch (zx279133-rx-hash-onu.h).
-# PPU instructions are stored big-endian 64-bit words starting at byte offset 16
-# (matching get_unaligned_be64(fw->data + 16 + pc * 8) in zx279133-np.c).
-ONU_EXPECT_FIRST = 5166
-ONU_HOOK_PC = 4196
-ONU_HOOK_OFFSET = 16 + ONU_HOOK_PC * 8
-ONU_HOOK_EXPECTED = 0x0290822a00068007
-ONU_STUB_START = 6000
-ONU_STUB_LEN = 40
 ONU_IDLE_FILL = 0x0018000000000040
 ONU_RESERVED_TAIL = 80
-ONU_ISO_BYPASS_PC = 857
-ONU_ISO_BYPASS_OFFSET = 16 + ONU_ISO_BYPASS_PC * 8
-ONU_ISO_BYPASS_EXPECTED = 0x010801ad0a0c0520
-ONU_ISO_BYPASS_PATCHED = 0x010801ad04f98520
+
+
+def _load_builder():
+    spec = importlib.util.spec_from_file_location(
+        'sk_npu_build_mcode', ROOT / 'npu-mcode' / 'build_mcode.py')
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_BUILDER = _load_builder()
+_EXPECTED_PROG, _EXPECTED_BLOB, _EXPECTED_VER = _BUILDER.build_microcode()
+BOARD_CRC = zlib.crc32(_EXPECTED_BLOB) & 0xffffffff
+EXPECT_FIRST = len(_EXPECTED_PROG.insns)
 
 
 def crc32_le(data):
-    """The value the driver compares against.
-
-    The driver computes crc32_le(~0U, fw->data, fw->size) ^ ~0U.  zlib.crc32
-    is the reflected CRC-32 with the standard init and the standard final
-    xor, so the driver's value is zlib.crc32(data) itself: the init the
-    kernel uses is zlib's, and the two final xors cancel.
-    """
+    """Reflected CRC-32/ISO-HDLC matching kernel crc32_le(~0U, ...) ^ ~0U."""
     return zlib.crc32(data) & 0xffffffff
 
 
 def demanded_crcs(tree):
     """The CRC values the tree's driver compares the microcode against.
 
-    Two shapes are read: a literal in the driver and a named constant resolved
-    in the header (the driver knows both this board's ONU blob 0xc839b946 and
-    the SR1010 legacy RX-hash blob 0xef1d7647).
+    Reads literals in zx279133-np.c as well as ZX279133_MCODE_*CRC* constants
+    defined in zx279133.h and the build-time generated zx279133-mcode-gen.h.
     """
     driver = tree / DRIVER
     if not driver.is_file():
@@ -115,36 +75,48 @@ def demanded_crcs(tree):
     text = driver.read_text(encoding='utf-8', errors='replace')
 
     values = set()
-    for match in re.finditer(r'fw_crc\s*[!=]=\s*(0x[0-9a-fA-F]{8})', text):
+    for match in re.finditer(r'fw_crc\s*[!=]=\s*(0x[0-9a-fA-F]{8})U?\b', text):
         values.add(int(match.group(1), 16))
 
-    header = tree / HEADER
-    if header.is_file():
-        head = header.read_text(encoding='utf-8', errors='replace')
-        constants = dict(re.findall(
-            r'#define\s+(ZX279133_MCODE_\w*CRC\w*)\s+(0x[0-9a-fA-F]{8})', head))
-        for name in re.findall(r'(ZX279133_MCODE_\w*CRC\w*)', text):
-            if name in constants:
-                values.add(int(constants[name], 16))
+    constants = {}
+    for rel in (HEADER, GEN_HEADER):
+        hdr = tree / rel
+        if hdr.is_file():
+            head = hdr.read_text(encoding='utf-8', errors='replace')
+            for name, val in re.findall(
+                r'#\s*define\s+(ZX279133_MCODE_\w*CRC\w*)\s+(0x[0-9a-fA-F]{8})(?:ULL|UL|U|LL|L)?\b',
+                head,
+            ):
+                constants[name] = val
+
+    for name in re.findall(r'(ZX279133_MCODE_\w*CRC\w*)', text):
+        if name in constants:
+            values.add(int(constants[name], 16))
     return values
 
 
-def onu_hash_header_constants(tree):
-    """Parse ONU RX-hash hook constants from zx279133-rx-hash-onu.h if present."""
-    header = tree / ONU_HASH_HEADER
+def gen_header_constants(tree):
+    """Parse generated microcode header constants if present."""
+    header = tree / GEN_HEADER
     if not header.is_file():
         return None
     text = header.read_text(encoding='utf-8', errors='replace')
     found = {}
-    for name in ('ZX279133_RX_HASH_ONU_HOOK',
-                 'ZX279133_RX_HASH_ONU_START',
-                 'ZX279133_RX_HASH_ONU_EXPECTED',
-                 'ZX279133_ACL164_ISO_BYPASS_PC',
-                 'ZX279133_ACL164_ISO_BYPASS_EXPECTED',
-                 'ZX279133_ACL164_ISO_BYPASS_PATCHED'):
+    for name in (
+        'ZX279133_MCODE_BOARD_CRC',
+        'ZX279133_MCODE_BASELINE_CRC',
+        'ZX279133_MCODE_EXPECTED_SIZE',
+        'ZX279133_MCODE_MAIN_WORDS',
+        'ZX279133_MCODE_VERSION_MAJOR',
+        'ZX279133_MCODE_VERSION_MINOR',
+        'ZX279133_MCODE_FEAT_RX_HASH',
+        'ZX279133_MCODE_FEAT_RX_HASH_IPV6',
+        'ZX279133_MCODE_FEAT_ACL164_ISO_BYPASS',
+    ):
         m = re.search(
-            r'#define\s+%s\s+(0x[0-9a-fA-F]+|\d+)(?:ULL|UL|U|LL|L)?\b' % name,
-            text)
+            r'#\s*define\s+%s\s+(0x[0-9a-fA-F]+|\d+)(?:ULL|UL|U|LL|L)?\b' % name,
+            text,
+        )
         if m:
             found[name] = int(m.group(1), 0)
     return found
@@ -192,8 +164,12 @@ def main(argv=None):
           % (digest, ', '.join('0x%08x' % v for v in sorted(wanted))))
     check(digest == BOARD_CRC,
           "the microcode is this board's own",
-          'crc32 0x%08x is not this board\'s 0x%08x'
+          'crc32 0x%08x is not this board\'s dynamically assembled 0x%08x'
           % (digest, BOARD_CRC))
+    check(data == _EXPECTED_BLOB,
+          'the microcode matches npu-mcode dynamic assembly byte-for-byte',
+          'assembled blob differs from npu-mcode/build_mcode.py output')
+
     if len(data) >= 16:
         magic = int.from_bytes(data[0:4], 'big')
         inst = int.from_bytes(data[8:12], 'big')
@@ -202,57 +178,37 @@ def main(argv=None):
               '0x%08x' % magic)
         check(inst == EXPECT_INST_NUM, 'the microcode carries %d instructions'
               % EXPECT_INST_NUM, '%d' % inst)
-        check(first == ONU_EXPECT_FIRST,
-              'the microcode first-free PC is %d' % ONU_EXPECT_FIRST,
+        check(first == EXPECT_FIRST,
+              'the microcode first-free PC is %d' % EXPECT_FIRST,
               '%d' % first)
 
-        if len(data) >= 16 + EXPECT_INST_NUM * 8:
-            hook_word = int.from_bytes(
-                data[ONU_HOOK_OFFSET:ONU_HOOK_OFFSET + 8], 'big')
-            check(hook_word == ONU_HOOK_EXPECTED,
-                  'the ONU RX-hash hook at PC %d holds 0x%016x'
-                  % (ONU_HOOK_PC, ONU_HOOK_EXPECTED),
-                  'got 0x%016x at offset %d' % (hook_word, ONU_HOOK_OFFSET))
-
-            iso_word = int.from_bytes(
-                data[ONU_ISO_BYPASS_OFFSET:ONU_ISO_BYPASS_OFFSET + 8], 'big')
-            check(iso_word == ONU_ISO_BYPASS_EXPECTED,
-                  'the ONU ACL164 isolate-bypass site at PC %d holds 0x%016x'
-                  % (ONU_ISO_BYPASS_PC, ONU_ISO_BYPASS_EXPECTED),
-                  'got 0x%016x at offset %d' % (iso_word, ONU_ISO_BYPASS_OFFSET))
-
-            in_free = (
-                first <= ONU_STUB_START
-                and ONU_STUB_START + ONU_STUB_LEN <= inst - ONU_RESERVED_TAIL
-            )
+        if len(data) == EXPECT_SIZE and 0 < first <= inst - ONU_RESERVED_TAIL:
             non_idle = [
-                pc for pc in range(ONU_STUB_START, ONU_STUB_START + ONU_STUB_LEN)
+                pc for pc in range(first, inst - ONU_RESERVED_TAIL)
                 if int.from_bytes(
                     data[16 + pc * 8:16 + (pc + 1) * 8], 'big') != ONU_IDLE_FILL
             ]
-            check(in_free and not non_idle,
-                  'the ONU RX-hash stub range PC %d..%d lies in free idle-fill space'
-                  % (ONU_STUB_START, ONU_STUB_START + ONU_STUB_LEN - 1),
-                  ('first=%d inst=%d' % (first, inst)) if not in_free
-                  else ('non-idle instruction at PC %s'
-                        % ', '.join(str(pc) for pc in non_idle[:4])))
+            check(not non_idle,
+                  'the idle gap PC %d..%d holds idle-fill 0x%016x'
+                  % (first, inst - ONU_RESERVED_TAIL - 1, ONU_IDLE_FILL),
+                  'non-idle instruction at PC %s'
+                  % ', '.join(str(pc) for pc in non_idle[:4]))
 
-    onu_hdr = onu_hash_header_constants(args.tree)
-    if onu_hdr is not None:
-        check(onu_hdr.get('ZX279133_RX_HASH_ONU_HOOK') == ONU_HOOK_PC
-              and onu_hdr.get('ZX279133_RX_HASH_ONU_START') == ONU_STUB_START
-              and onu_hdr.get('ZX279133_RX_HASH_ONU_EXPECTED') == ONU_HOOK_EXPECTED,
-              'the tree ONU RX-hash header matches PC %d / stub %d / 0x%016x'
-              % (ONU_HOOK_PC, ONU_STUB_START, ONU_HOOK_EXPECTED),
-              str(onu_hdr))
+    check(not (args.tree / RETIRED_ONU_HASH_HEADER).exists(),
+          'retired cold-load stub zx279133-rx-hash-onu.h is absent',
+          'found obsolete %s' % RETIRED_ONU_HASH_HEADER)
 
-        if 'ZX279133_ACL164_ISO_BYPASS_PC' in onu_hdr:
-            check(onu_hdr.get('ZX279133_ACL164_ISO_BYPASS_PC') == ONU_ISO_BYPASS_PC
-                  and onu_hdr.get('ZX279133_ACL164_ISO_BYPASS_EXPECTED') == ONU_ISO_BYPASS_EXPECTED
-                  and onu_hdr.get('ZX279133_ACL164_ISO_BYPASS_PATCHED') == ONU_ISO_BYPASS_PATCHED,
-                  'the tree ONU ACL164 isolate-bypass header matches PC %d / 0x%016x -> 0x%016x'
-                  % (ONU_ISO_BYPASS_PC, ONU_ISO_BYPASS_EXPECTED, ONU_ISO_BYPASS_PATCHED),
-                  str(onu_hdr))
+    gen_hdr = gen_header_constants(args.tree)
+    if gen_hdr is not None:
+        check(
+            gen_hdr.get('ZX279133_MCODE_BOARD_CRC') == BOARD_CRC
+            and gen_hdr.get('ZX279133_MCODE_MAIN_WORDS') == EXPECT_FIRST
+            and gen_hdr.get('ZX279133_MCODE_EXPECTED_SIZE') == EXPECT_SIZE
+            and gen_hdr.get('ZX279133_MCODE_FEAT_RX_HASH') == 1
+            and gen_hdr.get('ZX279133_MCODE_FEAT_ACL164_ISO_BYPASS') == 1,
+            'the tree generated microcode header matches dynamically assembled blob',
+            str(gen_hdr),
+        )
 
     if failures:
         print('%d check(s) failed' % len(failures))

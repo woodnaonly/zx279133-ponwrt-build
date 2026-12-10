@@ -24,77 +24,43 @@ index ae5a058..e482863 100644
  
  	writel(lower_32_bits(eth->rx_normal_bp_dma), idm + 0x0104);
 diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-index 0d40326..5e3cec5 100644
+index 0d40326..a1b2c3d 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -26,6 +26,7 @@
- #include "zx279133-native.h"
- #include "zx279133-rx-hash.h"
- #include "zx279133-rx-hash-ipv6.h"
-+#include "zx279133-rx-hash-onu.h"
- 
- /* Cold-load only: key layout and SE mask must never change under live flows. */
- static bool vlan_offload;
-@@ -3035,7 +3036,7 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+@@ -3035,7 +3035,7 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
  	u32 first, inst_num, tag, value, entry, pkt_type, i;
  	u32 agclk, fw_crc, version_major = 0, version_minor = 0;
  	bool version_valid = false;
 -	bool hash;
-+	bool hash, onu_hash;
++	bool hash, onu_hash, onu_iso_bypass;
  	int ret;
  
  	WRITE_ONCE(eth->ppu_firmware_crc32, 0);
-@@ -3062,7 +3063,12 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+@@ -3062,7 +3062,13 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
  	first = ALIGN(first, 4);
  	fw_crc = crc32_le(~0U, fw->data, fw->size) ^ ~0U;
  	hash = rx_hash && fw->size == 103456 && fw_crc == ZX279133_MCODE_RX_HASH_CRC;
 -	if (rx_hash && !hash)
-+	onu_hash = rx_hash && fw->size == 103456 &&
-+		   fw_crc == ZX279133_MCODE_BOARD_CRC &&
-+		   get_unaligned_be64(fw->data + 16 +
-+				      ZX279133_RX_HASH_ONU_HOOK * 8) ==
-+		   ZX279133_RX_HASH_ONU_EXPECTED;
++	onu_hash = ZX279133_MCODE_FEAT_RX_HASH &&
++		   fw->size == ZX279133_MCODE_EXPECTED_SIZE &&
++		   fw_crc == ZX279133_MCODE_BOARD_CRC;
++	onu_iso_bypass = ZX279133_MCODE_FEAT_ACL164_ISO_BYPASS &&
++			 fw->size == ZX279133_MCODE_EXPECTED_SIZE &&
++			 fw_crc == ZX279133_MCODE_BOARD_CRC;
 +	if (rx_hash && !hash && !onu_hash)
  		dev_info(eth->dev,
  			 "the RX-hash hook belongs to another PPU firmware; the native RX queues stay\n");
  	if (fw->size == 103456 && fw_crc != ZX279133_MCODE_BOARD_CRC)
-@@ -3140,6 +3146,28 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
- 		ret = zx279133_ppu_rx_hash_prepare(eth, fw);
- 		if (ret)
- 			goto out_gate;
-+	} else if (onu_hash) {
-+		u64 block[4];
-+
-+		/* Publish and read-back verify the ONU stub before writing the hook. */
-+		for (i = 0; i < ARRAY_SIZE(zx279133_rx_hash_onu_inst); i += 4) {
-+			ret = zx279133_ppu_hash_write(eth,
-+						      ZX279133_RX_HASH_ONU_START + i,
-+						      zx279133_rx_hash_onu_inst + i);
-+			if (ret)
-+				goto out_gate;
-+		}
-+		for (i = 0; i < 4; i++)
-+			block[i] = get_unaligned_be64(fw->data + 16 +
-+						      ((ZX279133_RX_HASH_ONU_HOOK & ~3) + i) * 8);
-+		block[ZX279133_RX_HASH_ONU_HOOK & 3] =
-+			0x0108000000000520ULL |
-+			(u64)(ZX279133_RX_HASH_ONU_HOOK + 1) << 31 |
-+			(u64)ZX279133_RX_HASH_ONU_START << 15;
-+		ret = zx279133_ppu_hash_write(eth, ZX279133_RX_HASH_ONU_HOOK & ~3,
-+					      block);
-+		if (ret)
-+			goto out_gate;
- 	}
- 	p = fw->data + 8 * inst_num + 16;
- 	end = fw->data + fw->size;
-@@ -3228,12 +3256,17 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+@@ -3228,12 +3235,23 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
  	WRITE_ONCE(eth->ppu_firmware_crc32, fw_crc);
  	WRITE_ONCE(eth->vid_key_active, vlan_offload);
  	eth->ppu_version_valid = version_valid;
 -	WRITE_ONCE(eth->rx_hash_active, hash);
 -	WRITE_ONCE(eth->rx_hash_ipv6_active, hash && rx_hash_ipv6);
 +	WRITE_ONCE(eth->rx_hash_active, hash || onu_hash);
-+	WRITE_ONCE(eth->rx_hash_ipv6_active, (hash && rx_hash_ipv6) || onu_hash);
++	WRITE_ONCE(eth->rx_hash_ipv6_active,
++		   (hash && rx_hash_ipv6) ||
++		   (onu_hash && ZX279133_MCODE_FEAT_RX_HASH_IPV6));
  	if (hash) {
  		eth->rx_hash_loads++;
  		dev_info(eth->dev, "guarded %s RX hash installed, generation=%u\n",
@@ -102,93 +68,12 @@ index 0d40326..5e3cec5 100644
 +	} else if (onu_hash) {
 +		eth->rx_hash_loads++;
 +		dev_info(eth->dev,
-+			 "guarded ONU IPv4/IPv6 RX hash installed (queues 1/5), generation=%u\n",
-+			 eth->rx_hash_loads);
++			 "baked SK-D840N ONU IPv4/IPv6 RX hash active (queues 1/5, passes=%s), generation=%u\n",
++			 ZX279133_MCODE_PASSES_STR, eth->rx_hash_loads);
++	}
++	if (onu_iso_bypass) {
++		dev_info(eth->dev,
++			 "baked SK-D840N ONU ACL164 L2-isolate bypass active\n");
  	}
  
  out_gate:
-diff --git a/drivers/net/ethernet/zte/zx279133-rx-hash-onu.h b/drivers/net/ethernet/zte/zx279133-rx-hash-onu.h
-new file mode 100644
-index 0000000..f6659e0
---- /dev/null
-+++ b/drivers/net/ethernet/zte/zx279133-rx-hash-onu.h
-@@ -0,0 +1,79 @@
-+/* SPDX-License-Identifier: GPL-2.0-only */
-+#ifndef _ZX279133_RX_HASH_ONU_H
-+#define _ZX279133_RX_HASH_ONU_H
-+
-+#include <linux/array_size.h>
-+#include <linux/build_bug.h>
-+#include <linux/types.h>
-+
-+/*
-+ * Guarded 2-queue IPv4/IPv6 TCP/UDP RX-hash stub for the SK-D840N ONU PPU
-+ * microcode (mcode_133.bin, 103,456 B, CRC32 0xc839b946, first=5166).
-+ *
-+ * Hooks the CPU-trap convergence block at PC 4196 (4-word aligned, right after
-+ * L4194 movi r5[31:24], 0xf and L4195 add r16[15:0], r16[15:0], r18[31:16] and
-+ * before L4210/L4221 overwrite h3+60). Only steers IPv4/IPv6 TCP/UDP frames
-+ * carrying normal CPU queue 1 (r16[8:0] == 0x194) and a non-zero L4 offset
-+ * (r14[7:0] != 0), leaving OMCI (0x19a) and all other queues untouched.
-+ *
-+ * Computes a symmetric 1-bit parity hash of h3+56 (IPv4 DIP / IPv6 dip32) ^
-+ * h3+60 (IPv4 SIP / IPv6 sip32) ^ h5+0 (L4 sport:dport at r15[23:16]+r14[7:0])
-+ * using only dead scratch registers r25/r26 and h5 (r6[24:16], keeping bit 24
-+ * clear). Parity 0 keeps queue 1 (0x194 -> rx IRQ / lan_napi / CPU 0);
-+ * parity 1 steers to queue 5 (0x198 -> local-test IRQ / napi / CPU 1).
-+ *
-+ * Assembled with npasm.py, disassembled with npdis.py, and verified with
-+ * npisa.hazards() (0 RAW hazards, all registers < r32, 4-word block aligned).
-+ */
-+#define ZX279133_RX_HASH_ONU_HOOK	4196
-+#define ZX279133_RX_HASH_ONU_START	6000
-+#define ZX279133_RX_HASH_ONU_EXPECTED	0x0290822a00068007ULL /* b.eq r5[15:8], 0x0, L4212 */
-+
-+static const u64 zx279133_rx_hash_onu_inst[40] = {
-+	0x0290bc468002a001ULL, /* 6000: b.eq r8[27:26], 0x0, L6037 */
-+	0x0290bc45c002a001ULL, /* 6001: b.eq r8[24:23], 0x0, L6037 */
-+	0x0290bc800062a688ULL, /* 6002: b.ne r16[8:0], 0x194, L6037 */
-+	0x0290bc700002a007ULL, /* 6003: b.eq r14[7:0], 0x0, L6037 */
-+	0x0101a00000000528ULL, /* 6004: movi r6[24:16], 0x0 */
-+	0x0706400018700523ULL, /* 6005: ld r25, h3+56 */
-+	0x0601a07c0e0000e7ULL, /* 6006: add r6[23:16], r15[23:16], r14[7:0] */
-+	0x0706800018780523ULL, /* 6007: ld r26, h3+60 */
-+	0x0000000000000000ULL, /* 6008: nop */
-+	0x062640c81a0003ffULL, /* 6009: xor r25, r25, r26 */
-+	0x0000000000000000ULL, /* 6010: nop */
-+	0x0706800028000523ULL, /* 6011: ld r26, h5+0 */
-+	0x0000000000000000ULL, /* 6012: nop */
-+	0x062640c81a0003ffULL, /* 6013: xor r25, r25, r26 */
-+	0x0000000000000000ULL, /* 6014: nop */
-+	0x050680cc0000852fULL, /* 6015: mov.x r26[15:0], r25[31:16] */
-+	0x0000000000000000ULL, /* 6016: nop */
-+	0x062640c81a0003ffULL, /* 6017: xor r25, r25, r26 */
-+	0x0000000000000000ULL, /* 6018: nop */
-+	0x050680ca00008527ULL, /* 6019: mov.x r26[7:0], r25[15:8] */
-+	0x0000000000000000ULL, /* 6020: nop */
-+	0x062640c81a0003ffULL, /* 6021: xor r25, r25, r26 */
-+	0x0000000000000000ULL, /* 6022: nop */
-+	0x050680c900008523ULL, /* 6023: mov.x r26[3:0], r25[7:4] */
-+	0x0000000000000000ULL, /* 6024: nop */
-+	0x062640c81a0003ffULL, /* 6025: xor r25, r25, r26 */
-+	0x0000000000000000ULL, /* 6026: nop */
-+	0x050680c880008521ULL, /* 6027: mov.x r26[1:0], r25[3:2] */
-+	0x0000000000000000ULL, /* 6028: nop */
-+	0x062640c81a0003ffULL, /* 6029: xor r25, r25, r26 */
-+	0x0000000000000000ULL, /* 6030: nop */
-+	0x050680c840008520ULL, /* 6031: mov.x r26[0], r25[1] */
-+	0x0000000000000000ULL, /* 6032: nop */
-+	0x062640c81a0003ffULL, /* 6033: xor r25, r25, r26 */
-+	0x0000000000000000ULL, /* 6034: nop */
-+	0x0290bcc80002a000ULL, /* 6035: b.eq r25[0], 0x0, L6037 */
-+	0x0104000330000528ULL, /* 6036: movi r16[8:0], 0x198 */
-+	0x0290822a00068007ULL, /* 6037: b.eq r5[15:8], 0x0, L4212 */
-+	0x01080bcb88328520ULL, /* 6038: br L4197 */
-+	0x0000000000000000ULL, /* 6039: nop */
-+};
-+
-+static_assert((ZX279133_RX_HASH_ONU_HOOK & 3) == 0);
-+static_assert((ZX279133_RX_HASH_ONU_START & 3) == 0);
-+static_assert((ARRAY_SIZE(zx279133_rx_hash_onu_inst) & 3) == 0);
-+
-+#endif /* _ZX279133_RX_HASH_ONU_H */

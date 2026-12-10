@@ -39,7 +39,7 @@ REQUIRED_FILES = [
     f"{ZTE_ETH}/zx279133-np.c",
     f"{ZTE_ETH}/zx279133-acl164.c",
     f"{ZTE_ETH}/zx279133-acl164.h",
-    f"{ZTE_ETH}/zx279133-rx-hash-onu.h",
+    f"{ZTE_ETH}/zx279133-mcode-gen.h",
     f"{ZTE_ETH}/zx279133-lan.h",
     f"{ZTE_ETH}/zx279133-switch.c",
     f"{ZTE_ETH}/zx279133-idm.c",
@@ -259,11 +259,11 @@ MUTATIONS = [
         "C-22: ACL #164 NAT66 parses IPv6 mangles and builds translated IPv6 reply keys",
     ),
     (
-        "C-23: drop PC 857 expected-opcode guard in zx279133_ppu_mcode_prepare",
+        "C-23: drop baked ACL164 isolate-bypass check in zx279133_ppu_mcode_prepare",
         f"{ZTE_ETH}/zx279133-np.c",
-        r"ZX279133_ACL164_ISO_BYPASS_EXPECTED",
-        "0ULL",
-        "C-23: ONU PC 857 L2-isolation bypass patch validates board CRC and expected opcode",
+        r"ZX279133_MCODE_FEAT_ACL164_ISO_BYPASS",
+        "0U",
+        "C-23: Custom SK-D840N microcode contract binds generated CRC and baked RX-hash/ACL164 bypass without cold-load stub",
     ),
     (
         "C-24: drop vlan_slots refcount deduplication in zx279133-acl164.c",
@@ -369,6 +369,23 @@ def materialize_real_tree(dest: Path) -> Path:
             dst = dest / src.relative_to(ovl)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, dst)
+
+    # Dynamically assemble the custom microcode header and firmware matching
+    # tools/apply-sk-overlay-73.sh.
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "npu-mcode/build_mcode.py"),
+            "--out-bin",
+            str(dest / "firmware/zte/zx279133/mcode_intel.bin"),
+            "--out-header",
+            str(dest / f"{ZTE_ETH}/zx279133-mcode-gen.h"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        raise SystemExit(f"failed to assemble custom microcode: {res.stderr}")
 
     (dest / "Makefile").write_text("# reconstructed 7.3 tree from repo patches\n",
                                    encoding="utf-8", newline="\n")

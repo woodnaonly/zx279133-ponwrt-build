@@ -109,28 +109,23 @@ diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx27
 index bea2b64..9ba35bc 100644
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -370,6 +370,31 @@ struct led_trigger;
+@@ -370,6 +370,26 @@ struct led_trigger;
  #define ZX279133_MCODE_TAG_VERSION	0xaaaaaaaa
  #define ZX279133_MCODE_TAG_PORT_FLOW	0xbbbbbbbb
  
 +/*
-+ * The CRC32 of this board's own PPU microcode.
-+ * 
-+ * Two blobs carry the name zte/zx279133/mcode_intel.bin and the size
-+ * 103,456 B, and they differ in bytes.  0xc839b946 is this board's own:
-+ * the vendor's /etc/mcode/mcode_133.bin, read out of this board's flash.
-+ * 0xef1d7647 is the SR1010's - the same SoC on a different board.  A PPU
-+ * running the SR1010's blob does not forward this board's frames: they
-+ * stall inside the PPU and no netdev ever counts a byte (docs/75, measured
-+ * with a 7500-frame flood on this board).  Nothing about that failure looks
-+ * like a firmware problem from the outside - the driver loads the blob, the
-+ * PPU reports a version, and the counters simply stop - so the driver
-+ * checks the CRC and says so.
++ * Build-time generated PPU microcode contract (npu-mcode/build_mcode.py).
++ *
++ * Defines ZX279133_MCODE_BOARD_CRC, ZX279133_MCODE_BASELINE_CRC,
++ * ZX279133_MCODE_EXPECTED_SIZE, and ZX279133_MCODE_FEAT_* capability macros
++ * for this board's dynamically assembled SK-D840N ONU microcode.  Running any
++ * other board's blob (such as SR1010 0xef1d7647) stalls frames inside the PPU
++ * (docs/75), so the driver checks the CRC and warns loudly on mismatch.
 + */
-+#define ZX279133_MCODE_BOARD_CRC	0xc839b946
++#include "zx279133-mcode-gen.h"
 +/*
 + * The CRC32 of the one blob the RX-hash hook may be installed on.
-+ * 
++ *
 + * The hook rewrites four instructions at an offset inside the blob's
 + * instruction stream, so it only means anything in the blob it was
 + * written against.  The vendor does not patch this board's blob either:

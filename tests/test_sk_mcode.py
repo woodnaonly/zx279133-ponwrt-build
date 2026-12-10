@@ -1,36 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Negative controls for the PPU microcode gate.
+"""Negative controls for the dynamically assembled PPU microcode gate.
 
-tools/check-sk-mcode.py asks the tree's driver which microcode it will take
-and checks the blob that is in the tree against it, plus the SK-D840N ONU
-2-queue RX-hash stub invariants (PC 4196 = 0x0290822a00068007, PC 6000..6039
-idle-fill free space, first == 5166).  A gate that cannot turn red proves
-nothing, so this does:
-
-  * the microcode the 7.3 line carries has to be accepted;
-  * a microcode with one byte changed in an unrelated instruction has to be
-    refused on the crc32 checks, while the PC 4196 / PC 6000..6039 / first
-    checks stay green;
-  * a microcode that is not the size the driver asks for has to be refused
-    on the size check;
-  * a microcode with PC 4196 (offset 16 + 4196 * 8) mutated has to turn the
-    ONU hook instruction check red;
-  * a microcode with PC 6000..6039 mutated out of idle-fill has to turn the
-    ONU stub free-space check red;
-  * a microcode with header `first` changed from 5166 (e.g. overlapping PC
-    6000..6039) has to turn the first-free PC and stub free-space checks red;
-  * the SR1010's microcode (0xef1d7647, legacy SR1010 RX-hash hook) has to
-    be refused even though the driver knows its crc32 - the board-own check
-    and ONU hook/first checks have to turn red while the driver check stays
-    green.
-
-The driver takes two blobs: this board's own SK-D840N ONU blob (0xc839b946,
-paired with the guarded 2-queue ONU RX-hash stub in zx279133-rx-hash-onu.h)
-and the SR1010's blob (0xef1d7647, paired with the legacy SR1010 RX-hash
-hook).  The two carry the same name and the same size and differ in bytes,
-and the SR1010's is the one that leaves this board with no frames at all
-(docs/75): the frames stall inside the PPU and no netdev ever counts a byte.
+tools/check-sk-mcode.py verifies that the microcode in the prepared kernel tree
+(or OpenWrt firmware dir) is accepted by the tree's driver, matches the exact
+byte output of npu-mcode/build_mcode.py, has a valid header and idle gap, and
+has no retired cold-load stub (zx279133-rx-hash-onu.h).
 
 Usage:
   python3 tests/test_sk_mcode.py --tree TREE
@@ -45,16 +20,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = ROOT / 'tools/check-sk-mcode.py'
-BLOB_73 = ROOT / 'overlays-73/target/linux/zte/zx279133/firmware/zte/zx279133/mcode_intel.bin'
-BLOB_618 = ROOT / 'overlays/target/linux/zte/zx279133/firmware/zte/zx279133/mcode_intel.bin'
+BLOB_BASELINE = ROOT / 'npu-mcode/baseline/mcode_133.bin'
 BLOB_SR1010 = ROOT / 'tests/fixtures/mcode_intel.sr1010.bin'
 
 ACCEPTS = 'the microcode is one the driver accepts'
 OWNS = "the microcode is this board's own"
-ONU_FIRST = 'the microcode first-free PC is 5166'
-ONU_HOOK = 'the ONU RX-hash hook at PC 4196 holds 0x0290822a00068007'
-ONU_ISO_BYPASS = 'the ONU ACL164 isolate-bypass site at PC 857 holds 0x010801ad0a0c0520'
-ONU_STUB = 'the ONU RX-hash stub range PC 6000..6039 lies in free idle-fill space'
+MATCHES_ASM = 'the microcode matches npu-mcode dynamic assembly byte-for-byte'
 
 
 def load(path, name):
@@ -96,137 +67,107 @@ def main(argv=None):
             failures.append(what)
 
     gate = load(CHECK, 'sk_mcode_tree_gate')
+    expect_first_msg = 'the microcode first-free PC is %d' % gate.EXPECT_FIRST
 
-    if not BLOB_73.is_file():
-        print('FAIL: the 7.3 line carries no microcode: %s' % BLOB_73)
+    if not BLOB_BASELINE.is_file():
+        print('FAIL: the stock baseline microcode is missing: %s' % BLOB_BASELINE)
         return 1
     if not BLOB_SR1010.is_file():
         print('FAIL: the SR1010 fixture is missing: %s' % BLOB_SR1010)
         return 1
 
-    rc, output = run_checker(args.tree, BLOB_73)
-    check(rc == 0, 'the microcode the 7.3 line carries is accepted', output)
+    tree_blob = args.tree / gate.BLOB_IN_TREE
+    if not tree_blob.is_file():
+        print('FAIL: the prepared tree has no assembled microcode: %s' % tree_blob)
+        return 1
 
-    # The two blobs have to be really different, or the control below would
-    # be about one file with two names.
-    own_crc = gate.crc32_le(BLOB_73.read_bytes())
+    rc, output = run_checker(args.tree, tree_blob)
+    check(rc == 0, 'the dynamically assembled microcode in the tree is accepted', output)
+
+    own_crc = gate.crc32_le(tree_blob.read_bytes())
+    baseline_crc = gate.crc32_le(BLOB_BASELINE.read_bytes())
     other_crc = gate.crc32_le(BLOB_SR1010.read_bytes())
-    check(own_crc != other_crc,
-          'the SR1010 fixture is a different blob from the one the 7.3 line carries',
+    check(own_crc == gate.BOARD_CRC,
+          'the tree microcode CRC matches npu-mcode dynamic assembly',
+          'got 0x%08x expected 0x%08x' % (own_crc, gate.BOARD_CRC))
+    check(own_crc != baseline_crc,
+          'the custom microcode differs from unpatched stock baseline',
           'both have crc32 0x%08x' % own_crc)
     check(other_crc != gate.BOARD_CRC,
-          'the SR1010 fixture is not this board\'s own blob',
-          'the fixture has crc32 0x%08x, this board\'s is 0x%08x'
-          % (other_crc, gate.BOARD_CRC))
+          "the SR1010 fixture is not this board's own blob",
+          'fixture 0x%08x board 0x%08x' % (other_crc, gate.BOARD_CRC))
 
     with tempfile.TemporaryDirectory(prefix='sk-mcode-') as tmp:
         work = Path(tmp)
+        good_bytes = tree_blob.read_bytes()
 
-        # One byte changed in an unrelated instruction: the size, header,
-        # PC 4196 hook slot and PC 6000..6039 stub space still look right;
-        # only the crc32 checks turn red.
+        # 1. One byte changed in main instruction stream -> CRC + exact match red.
         broken = work / 'one-byte-changed.bin'
-        data = bytearray(BLOB_73.read_bytes())
-        data[len(data) // 2] ^= 0x01
+        data = bytearray(good_bytes)
+        data[len(data) // 4] ^= 0x01
         broken.write_bytes(bytes(data))
         rc, output = run_checker(args.tree, broken)
         reds = red_checks(output)
         check(rc != 0, 'a microcode with one byte changed is refused', output)
-        check(ACCEPTS in reds,
-              'it is the crc32 check that turns red',
+        check(ACCEPTS in reds and OWNS in reds and MATCHES_ASM in reds,
+              'it is the crc32 and byte-match checks that turn red',
               'red checks: %s' % (reds or 'none'))
-        check(ONU_HOOK not in reds and ONU_ISO_BYPASS not in reds
-              and ONU_STUB not in reds and ONU_FIRST not in reds,
-              'unrelated byte change keeps ONU hook/bypass/stub/first checks green',
+        check(expect_first_msg not in reds,
+              'unrelated byte change keeps header first check green',
               'red checks: %s' % (reds or 'none'))
 
-        # Mutate PC 857 instruction word (offset 16 + 857 * 8): the ONU ACL164
-        # isolate-bypass site check must turn red.
-        iso_bad = work / 'iso-pc857-mutated.bin'
-        mut = bytearray(BLOB_73.read_bytes())
-        mut[gate.ONU_ISO_BYPASS_OFFSET] ^= 0x01
-        iso_bad.write_bytes(bytes(mut))
-        rc, output = run_checker(args.tree, iso_bad)
+        # 2. Idle gap mutated -> idle-gap check turns red.
+        gap_bad = work / 'gap-mutated.bin'
+        mut = bytearray(good_bytes)
+        mut[16 + (gate.EXPECT_FIRST + 10) * 8] ^= 0x01
+        gap_bad.write_bytes(bytes(mut))
+        rc, output = run_checker(args.tree, gap_bad)
         reds = red_checks(output)
-        check(rc != 0, 'a microcode with PC 857 mutated is refused', output)
-        check(ONU_ISO_BYPASS in reds,
-              'it is the PC 857 ONU ACL164 isolate-bypass check that turns red',
+        check(rc != 0, 'a microcode with idle-gap corruption is refused', output)
+        check(any('idle gap' in name for name in reds),
+              'it is the idle-gap check that turns red',
               'red checks: %s' % (reds or 'none'))
 
-        # Mutate PC 4196 instruction word (offset 16 + 4196 * 8): the ONU
-        # RX-hash hook check must turn red.
-        hook_bad = work / 'hook-pc4196-mutated.bin'
-        mut = bytearray(BLOB_73.read_bytes())
-        mut[gate.ONU_HOOK_OFFSET] ^= 0x01
-        hook_bad.write_bytes(bytes(mut))
-        rc, output = run_checker(args.tree, hook_bad)
-        reds = red_checks(output)
-        check(rc != 0, 'a microcode with PC 4196 mutated is refused', output)
-        check(ONU_HOOK in reds,
-              'it is the PC 4196 ONU RX-hash hook check that turns red',
-              'red checks: %s' % (reds or 'none'))
-
-        # Mutate an instruction inside PC 6000..6039: the ONU RX-hash stub
-        # free idle-fill check must turn red.
-        stub_bad = work / 'stub-pc6010-mutated.bin'
-        mut = bytearray(BLOB_73.read_bytes())
-        mut[16 + (gate.ONU_STUB_START + 10) * 8] ^= 0x01
-        stub_bad.write_bytes(bytes(mut))
-        rc, output = run_checker(args.tree, stub_bad)
-        reds = red_checks(output)
-        check(rc != 0, 'a microcode with PC 6000..6039 mutated is refused', output)
-        check(ONU_STUB in reds,
-              'it is the PC 6000..6039 idle-fill check that turns red',
-              'red checks: %s' % (reds or 'none'))
-
-        # Mutate header `first` from 5166 to 6004 (overlapping PC 6000..6039):
-        # both the first-free PC check and the stub free-space check turn red.
-        first_bad = work / 'first-pc-mutated.bin'
-        mut = bytearray(BLOB_73.read_bytes())
-        mut[12:16] = struct.pack('>I', 6004)
+        # 3. Header `first` mutated -> first check turns red.
+        first_bad = work / 'first-mutated.bin'
+        mut = bytearray(good_bytes)
+        mut[12:16] = struct.pack('>I', gate.EXPECT_FIRST + 4)
         first_bad.write_bytes(bytes(mut))
         rc, output = run_checker(args.tree, first_bad)
         reds = red_checks(output)
-        check(rc != 0, 'a microcode with header first != 5166 is refused', output)
-        check(ONU_FIRST in reds,
+        check(rc != 0, 'a microcode with mutated header first is refused', output)
+        check(expect_first_msg in reds,
               'it is the first-free PC check that turns red',
               'red checks: %s' % (reds or 'none'))
-        check(ONU_STUB in reds,
-              'overlapping first also turns the stub free-space check red',
+
+        # 4. Truncated blob -> size check turns red.
+        short = work / 'too-short.bin'
+        short.write_bytes(good_bytes[:1000])
+        rc, output = run_checker(args.tree, short)
+        reds = red_checks(output)
+        check(rc != 0, 'a microcode of the wrong size is refused', output)
+        check(any('bytes' in name for name in reds),
+              'it is the size check that turns red',
               'red checks: %s' % (reds or 'none'))
 
-        # Truncated: the size is wrong before the crc32 is even looked at.
-        short = work / 'too-short.bin'
-        short.write_bytes(bytes(data[:1000]))
-        rc, output = run_checker(args.tree, short)
-        check(rc != 0, 'a microcode of the wrong size is refused', output)
-        check(any('bytes' in name for name in red_checks(output)),
-              'it is the size check that turns red',
-              'red checks: %s' % (red_checks(output) or 'none'))
+        # 5. Unpatched stock baseline blob (0xc839b946) -> refused on single-track
+        #    custom build (driver, board-own, and assembly match all turn red).
+        rc, output = run_checker(args.tree, BLOB_BASELINE)
+        reds = red_checks(output)
+        check(rc != 0, 'unpatched stock mcode_133.bin is refused on custom single-track build', output)
+        check(ACCEPTS in reds and OWNS in reds and MATCHES_ASM in reds,
+              'stock baseline fails driver, board-own, and dynamic assembly checks',
+              'red checks: %s' % (reds or 'none'))
 
-        # The other board's blob (SR1010, legacy RX-hash hook).  The driver
-        # knows its crc32, so the driver check stays green while this board's
-        # own CRC check and ONU hook/first checks turn red.
+        # 6. SR1010 blob (0xef1d7647) -> driver knows SR1010 CRC constant for
+        #    gating legacy paths, so board-own and dynamic assembly checks must
+        #    still turn red.
         rc, output = run_checker(args.tree, BLOB_SR1010)
         reds = red_checks(output)
         check(rc != 0, "the SR1010's microcode is refused", output)
-        check(ACCEPTS not in reds,
-              'the driver takes that crc32, so the driver check stays green',
+        check(OWNS in reds and MATCHES_ASM in reds,
+              "SR1010 blob turns board's-own and dynamic-assembly checks red",
               'red checks: %s' % (reds or 'none'))
-        check(OWNS in reds,
-              "it is this board's own check that turns red",
-              'red checks: %s' % (reds or 'none'))
-        check(ONU_HOOK in reds and ONU_FIRST in reds,
-              'SR1010 blob also fails the ONU PC 4196 hook and first == 5166 checks',
-              'red checks: %s' % (reds or 'none'))
-
-        # The 6.18 line's copy is the same file as the 7.3 line's now: both
-        # carry this board's own blob.  It has to be accepted.
-        if BLOB_618.is_file():
-            rc, output = run_checker(args.tree, BLOB_618)
-            check(rc == 0,
-                  "the 6.18 line's microcode is the same one and is accepted",
-                  output)
 
     if failures:
         print('%d control(s) failed' % len(failures))

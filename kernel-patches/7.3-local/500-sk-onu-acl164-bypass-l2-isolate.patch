@@ -1,17 +1,10 @@
 From: SK-D840N <sk-d840n@local>
-Subject: [PATCH] net: zx279133: bypass L2 isolation on ACL #164 hits and unlock dual-detached L3
+Subject: [PATCH] net: zx279133: unlock dual-detached L3 ACL #164 offload and sync DSA unicast MACs
 
 Unlock routed ACL #164 offload across detached 9132 electrical ports on
-SK-D840N (mcode_133.bin CRC32 0xc839b946):
+SK-D840N (paired with the baked acl164_l2_isolate_bypass pass in the
+dynamically assembled SK-D840N custom microcode):
 
-- Add a guarded single-instruction cold-load PPU patch in
-  zx279133_ppu_mcode_prepare() (gated by acl164_bypass_isolate=1,
-  ZX279133_MCODE_BOARD_CRC, and exact PC 857 instruction match
-  0x010801ad0a0c0520) redirecting PC 857 from br 5144 to br 2547
-  (0x010801ad04f98520). ACL #164 L3 hits already wrote out_port into
-  h3+22..23 at PC 853..856 and now skip the L2 ERAM 0x1b port isolation
-  drop (PC 5149..5155 / STAT #48[0x196]) while L2 forwarding isolation
-  (PC 4561/4581/4676 -> 5144) remains intact.
 - Break the mutual -EAGAIN peer-wait deadlock in
   zx279133_acl164_flow_replace() for dual-detached electrical ports via
   deterministic port ordering (igemport < gemport, or key <= reply_key on
@@ -138,17 +131,7 @@ diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/z
 index c97a672..cb8c3da 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -43,6 +43,9 @@ MODULE_PARM_DESC(rx_hash, "Enable guarded RX flow hashing for the calibrated PPU
- static bool rx_hash_ipv6 = true;
- module_param(rx_hash_ipv6, bool, 0444);
- MODULE_PARM_DESC(rx_hash_ipv6, "Enable IPv6 tuple hashing with the calibrated RX hash programs");
-+static bool acl164_bypass_isolate = true;
-+module_param(acl164_bypass_isolate, bool, 0444);
-+MODULE_PARM_DESC(acl164_bypass_isolate, "Bypass L2 ERAM 0x1b isolation on ONU ACL #164 L3 hits (PC 857 -> 2547); cold load only");
- 
- /* np.ko 0x7b5b8: PPS word 0x248b8 + 0x10 * field + 2 * ME.
-  * fpga_read_reg(..., 1) selects PPS and scales word addresses by four.
-@@ -768,34 +771,79 @@ void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth, const u8 *addr)
+@@ -768,34 +768,79 @@ void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth, const u8 *addr)
  	}
  }
  
@@ -244,58 +227,6 @@ index c97a672..cb8c3da 100644
  	for (i = 0; i < ARRAY_SIZE(addrs); i++)
  		zx279133_spa_onu_mac_write(eth, ZX279133_WANID_CPU_MAC_COUNT + i,
  					   i < n ? addrs[i] : NULL);
-@@ -3125,7 +3173,7 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
- 	u32 first, inst_num, tag, value, entry, pkt_type, i;
- 	u32 agclk, fw_crc, version_major = 0, version_minor = 0;
- 	bool version_valid = false;
--	bool hash, onu_hash;
-+	bool hash, onu_hash, onu_iso_bypass;
- 	int ret;
- 
- 	WRITE_ONCE(eth->ppu_firmware_crc32, 0);
-@@ -3157,6 +3205,11 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
- 		   get_unaligned_be64(fw->data + 16 +
- 				      ZX279133_RX_HASH_ONU_HOOK * 8) ==
- 		   ZX279133_RX_HASH_ONU_EXPECTED;
-+	onu_iso_bypass = acl164_bypass_isolate && fw->size == 103456 &&
-+			 fw_crc == ZX279133_MCODE_BOARD_CRC &&
-+			 get_unaligned_be64(fw->data + 16 +
-+					    ZX279133_ACL164_ISO_BYPASS_PC * 8) ==
-+			 ZX279133_ACL164_ISO_BYPASS_EXPECTED;
- 	if (rx_hash && !hash && !onu_hash)
- 		dev_info(eth->dev,
- 			 "the RX-hash hook belongs to another PPU firmware; the native RX queues stay\n");
-@@ -3258,6 +3311,19 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
- 		if (ret)
- 			goto out_gate;
- 	}
-+	if (onu_iso_bypass) {
-+		u64 block[4];
-+		u32 base = ZX279133_ACL164_ISO_BYPASS_PC & ~3U;
-+
-+		for (i = 0; i < 4; i++)
-+			block[i] = get_unaligned_be64(fw->data + 16 +
-+						      (base + i) * 8);
-+		block[ZX279133_ACL164_ISO_BYPASS_PC & 3U] =
-+			ZX279133_ACL164_ISO_BYPASS_PATCHED;
-+		ret = zx279133_ppu_hash_write(eth, base, block);
-+		if (ret)
-+			goto out_gate;
-+	}
- 	p = fw->data + 8 * inst_num + 16;
- 	end = fw->data + fw->size;
- 	pkt_type = 0;
-@@ -3357,6 +3423,10 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
- 			 "guarded ONU IPv4/IPv6 RX hash installed (queues 1/5), generation=%u\n",
- 			 eth->rx_hash_loads);
- 	}
-+	if (onu_iso_bypass)
-+		dev_info(eth->dev,
-+			 "guarded ONU ACL164 L2-isolate bypass installed (PC %u -> 2547)\n",
-+			 ZX279133_ACL164_ISO_BYPASS_PC);
- 
- out_gate:
- 	writel(agclk, eth->pps_base + ZX279133_PPU_AGCLK_CFG);
 diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
 index bc77e2f..f02b571 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload.c
@@ -412,29 +343,3 @@ index bc77e2f..f02b571 100644
  
  	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
  	if (!entry) {
-diff --git a/drivers/net/ethernet/zte/zx279133-rx-hash-onu.h b/drivers/net/ethernet/zte/zx279133-rx-hash-onu.h
-index f6659e0..9f1513e 100644
---- a/drivers/net/ethernet/zte/zx279133-rx-hash-onu.h
-+++ b/drivers/net/ethernet/zte/zx279133-rx-hash-onu.h
-@@ -29,6 +29,21 @@
- #define ZX279133_RX_HASH_ONU_START	6000
- #define ZX279133_RX_HASH_ONU_EXPECTED	0x0290822a00068007ULL /* b.eq r5[15:8], 0x0, L4212 */
- 
-+/*
-+ * Guarded single-instruction L2-isolation bypass for ONU ACL #164 hits on
-+ * mcode_133.bin (CRC32 0xc839b946):
-+ *
-+ * After ACL #164 rewrites a routed packet, PC 853..856 already write out_port
-+ * (r5[29:24]) and L2 offset into h3+22..23, then PC 857 jumps to PC 5144 where
-+ * PC 5149..5155 check r10.27 and ERAM 0x1b port isolation (dropping routed
-+ * traffic to/from detached ports with STAT #48[0x196]). Redirecting PC 857 to
-+ * PC 2547 bypasses L2 isolation for ACL #164 L3 hits while keeping L2
-+ * forwarding isolation (PC 4561/4581/4676 -> PC 5144) intact.
-+ */
-+#define ZX279133_ACL164_ISO_BYPASS_PC		857U
-+#define ZX279133_ACL164_ISO_BYPASS_EXPECTED	0x010801ad0a0c0520ULL /* br 5144 */
-+#define ZX279133_ACL164_ISO_BYPASS_PATCHED	0x010801ad04f98520ULL /* br 2547 */
-+
- static const u64 zx279133_rx_hash_onu_inst[40] = {
- 	0x0290bc468002a001ULL, /* 6000: b.eq r8[27:26], 0x0, L6037 */
- 	0x0290bc45c002a001ULL, /* 6001: b.eq r8[24:23], 0x0, L6037 */

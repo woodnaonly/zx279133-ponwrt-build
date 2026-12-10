@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Unit tests for the npu-mcode symbolic IR, relocator, verifier, and pass pipeline."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def _load_build_mcode():
+    spec = importlib.util.spec_from_file_location(
+        "build_mcode_mod", REPO / "npu-mcode" / "build_mcode.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+BM = _load_build_mcode()
+IR = BM.mcode_ir
+VER = BM.mcode_verify
+PASSES = BM.mcode_passes
+NPISA = IR.npisa
+
+
+class NpuMcodeToolchainTest(unittest.TestCase):
+    def test_baseline_exact_byte_roundtrip(self):
+        baseline_bytes = BM.DEFAULT_BASELINE.read_bytes()
+        prog, out_blob, result = BM.build_microcode(no_passes=True)
+        self.assertTrue(result.ok)
+        self.assertEqual(len(out_blob), IR.EXPECTED_SIZE)
+        self.assertEqual(out_blob, baseline_bytes)
+        self.assertEqual(IR.crc32_mcode(out_blob), IR.BASELINE_CRC32)
+        self.assertEqual(
+            hashlib.sha256(out_blob).hexdigest(), IR.BASELINE_SHA256
+        )
+        self.assertEqual(len(prog.insns), IR.BASELINE_FIRST)
+        self.assertEqual(result.stats["implicit_hazards"], [])
+        self.assertEqual(result.stats["disallowed_hazards"], [])
+
+    def test_phase1_default_build_and_determinism(self):
+        prog1, blob1, res1 = BM.build_microcode()
+        prog2, blob2, res2 = BM.build_microcode()
+        self.assertTrue(res1.ok and res2.ok)
+        self.assertEqual(blob1, blob2)
+        self.assertNotEqual(IR.crc32_mcode(blob1), IR.BASELINE_CRC32)
+        self.assertEqual(
+            prog1.applied_passes,
+            ["acl164_l2_isolate_bypass", "rx_hash_onu_baseline", "version_tag"],
+        )
+        self.assertEqual(prog1.version_major, 0x20108)
+        self.assertEqual(res1.stats["disallowed_hazards"], [])
+        self.assertEqual(res1.stats["implicit_hazards"], [])
+        self.assertEqual(len(res1.stats["dispatcher_bases"]), 2)
+
+        # Verify PC 857 now jumps to L2547 and PC 4196 jumps to L_rx_hash_onu.
+        idx857 = prog1.find_orig_pc(857)
+        self.assertEqual(prog1.insns[idx857].text, "br L2547")
+        idx4196 = prog1.find_orig_pc(4196)
+        self.assertEqual(prog1.insns[idx4196].text, "br L_rx_hash_onu")
+
+        # Verify generated C header matches blob CRC32 and version.
+        hdr = BM.render_c_header(prog1, blob1, res1)
+        self.assertIn(f"0x{IR.crc32_mcode(blob1):08x}U", hdr)
+        self.assertIn("ZX279133_MCODE_FEAT_RX_HASH\t\t1U", hdr)
+        self.assertIn("ZX279133_MCODE_FEAT_ACL164_ISO_BYPASS\t1U", hdr)
+
+    def test_symbolic_relocation_shifts_branches_dispatchers_and_trailer(self):
+        prog = IR.Program.from_file(BM.DEFAULT_BASELINE)
+        baseline_high = list(prog.high_words)
+        orig_map = prog.label_map()
+        orig_p4946 = orig_map["L4946"]
+        orig_p5043 = orig_map["L5043"]
+
+        # Insert 3 NOPs right at PC 0 (shifting every single instruction,
+        # dispatcher jump table, call, loop, and trailer entry PC by +3).
+        prog.insert_before(
+            0,
+            [
+                IR.Insn(text="nop", origin_pass="test_shift"),
+                IR.Insn(text="nop", origin_pass="test_shift"),
+                IR.Insn(text="nop", origin_pass="test_shift"),
+            ],
+            move_labels=False,
+        )
+        blob = prog.to_blob()
+        res = VER.verify_program(prog, blob, baseline_high_words=baseline_high)
+        self.assertTrue(res.ok, f"relocation verification failed: {res.errors}")
+        self.assertEqual(res.stats["dispatcher_bases"], [819 + 3, 2698 + 3])
+
+        smap = prog.render_map(blob)
+        self.assertEqual(smap["trailer_entries"]["port_flow"]["0"]["pc"], orig_p4946 + 3)
+        self.assertEqual(smap["trailer_entries"]["port_flow"]["15"]["pc"], orig_p5043 + 3)
+        self.assertEqual(smap["trailer_entries"]["pkt_type"]["0"]["pc"], 3964 + 3)
+        self.assertEqual(smap["trailer_entries"]["dup"]["1"]["pc"], 3166 + 3)
+
+        # Verify Br encodes shifted (pc+1) and shifted target cleanly.
+        words = struct.unpack_from(f">{len(prog.insns)}Q", blob, 16)
+        pc_857_new = prog.find_orig_pc(857)
+        self.assertEqual(pc_857_new, 860)
+        fmt, fields = NPISA.decode(words[pc_857_new], pc_857_new)
+        self.assertIs(fmt, NPISA.Br)
+        self.assertEqual(fields["target"], 5144 + 3)
+
+    def test_verifier_rejects_explicit_raw_hazard(self):
+        prog = IR.Program.from_file(BM.DEFAULT_BASELINE)
+        prog.append_insns(
+            [
+                IR.Insn(
+                    text="movi r25[7:0], 0x1",
+                    labels=["L_bad_raw"],
+                    origin_pass="test_bad",
+                ),
+                IR.Insn(
+                    text="addi r25[7:0], r25[7:0], 0x1",
+                    origin_pass="test_bad",
+                ),
+            ]
+        )
+        blob = prog.to_blob()
+        res = VER.verify_program(prog, blob)
+        self.assertFalse(res.ok)
+        self.assertTrue(any("RAW explicit hazard" in e for e in res.errors))
+
+    def test_verifier_rejects_implicit_r6_h5_hazard(self):
+        prog = IR.Program.from_file(BM.DEFAULT_BASELINE)
+        prog.append_insns(
+            [
+                IR.Insn(
+                    text="add r6[23:16], r15[23:16], r14[7:0]",
+                    labels=["L_bad_r6"],
+                    origin_pass="test_bad",
+                ),
+                IR.Insn(
+                    text="ld r26, h5+0",
+                    origin_pass="test_bad",
+                ),
+            ]
+        )
+        blob = prog.to_blob()
+        res = VER.verify_program(prog, blob)
+        self.assertFalse(res.ok)
+        self.assertTrue(any("RAW implicit(r6/r7/r1) hazard" in e for e in res.errors))
+
+    def test_verifier_rejects_broken_dispatcher_jump_table(self):
+        prog = IR.Program.from_file(BM.DEFAULT_BASELINE)
+        # Inserting a NOP inside dispatcher 818..840 breaks the +6 delta!
+        idx = prog.find_orig_pc(822)
+        prog.insert_before(
+            idx,
+            [IR.Insn(text="nop", origin_pass="test_break_jt")],
+            move_labels=False,
+        )
+        blob = prog.to_blob()
+        res = VER.verify_program(prog, blob)
+        self.assertFalse(res.ok)
+        self.assertTrue(any("dispatcher count shrank" in e for e in res.errors))
+
+    def test_verifier_rejects_illegal_r32_write(self):
+        prog = IR.Program.from_file(BM.DEFAULT_BASELINE)
+        # Synthesize a raw Mov targeting r33 (dst=33*32=1056, illegal write to r32+)
+        bad_word = NPISA.Mov.encode(
+            {"cond": NPISA.ALWAYS, "rest": 0, "x": 0, "dst": 33 * 32, "src": 0, "width": 8}
+        )
+        prog.append_insns(
+            [IR.Insn(text=f".word {bad_word:#018x}", origin_pass="test_r32")]
+        )
+        blob = prog.to_blob()
+        res = VER.verify_program(prog, blob)
+        self.assertFalse(res.ok)
+
+    def test_without_bisection_and_cli_outputs(self):
+        prog_no_rx, blob_no_rx, res_no_rx = BM.build_microcode(
+            without={"rx_hash_onu_baseline"}
+        )
+        self.assertTrue(res_no_rx.ok)
+        self.assertEqual(
+            prog_no_rx.applied_passes, ["acl164_l2_isolate_bypass", "version_tag"]
+        )
+        self.assertFalse(prog_no_rx.features.get("rx_hash_baked", False))
+        self.assertEqual(len(prog_no_rx.insns), IR.BASELINE_FIRST)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            rc = BM.main(
+                [
+                    "--out-bin",
+                    str(td / "mcode_intel.bin"),
+                    "--out-header",
+                    str(td / "zx279133-mcode-gen.h"),
+                    "--out-asm",
+                    str(td / "mcode.s"),
+                    "--out-map",
+                    str(td / "mcode.map.json"),
+                    "--out-report",
+                    str(td / "mcode.report.json"),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual((td / "mcode_intel.bin").stat().st_size, IR.EXPECTED_SIZE)
+            report = json.loads((td / "mcode.report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["stats"]["disallowed_hazards"], [])
+            asm_text = (td / "mcode.s").read_text(encoding="utf-8")
+            self.assertIn("L_rx_hash_onu:", asm_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
