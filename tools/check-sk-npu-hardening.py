@@ -722,8 +722,8 @@ def check_tree(tree: Path, report: Report):
     )
     c24_parser_ok = (
         parser_fn is not None
-        and "0x005f0000U" in parser_fn
-        and "0x003f0000U" in parser_fn
+        and "0x015f0000U" in parser_fn
+        and "0x013f0000U" in parser_fn
         and "0x0fff00ffU" in parser_fn
         and "ZX279133_ACL164_SUBTBL_V4_VLAN_CFG_CMD" in parser_fn
         and "ZX279133_ACL164_SUBTBL_V6_VLAN_CFG_CMD" in parser_fn
@@ -767,8 +767,8 @@ def check_tree(tree: Path, report: Report):
     rule_add_fn = extract_function(acl164, "zx279133_acl164_rule_add_locked")
     c26_parser_ok = (
         parser_fn is not None
-        and "0x005f0fffU" in parser_fn
-        and "0x003f0fffU" in parser_fn
+        and "0x015f0fffU" in parser_fn
+        and "0x013f0fffU" in parser_fn
         and "ZX279133_ACL164_SUBTBL_V4_QINQ_CFG_CMD" in parser_fn
         and "ZX279133_ACL164_SUBTBL_V6_QINQ_CFG_CMD" in parser_fn
         and subkey_fn is not None
@@ -896,6 +896,50 @@ def check_tree(tree: Path, report: Report):
         f"dscp={c29_dscp_ok} dslite={c29_dslite_ok} mirror={c29_mirror_ok}",
     )
 
+    # C-30: Phase 4B 6rd, VxLAN (#112 slot reservation + k_vxlan_flag isolation), and Multicast #53 DUP 2 snooping safety
+    src_get_fn = extract_function(acl164, "zx279133_acl164_src_get")
+    mdb_add_fn = extract_function(acl164, "zx279133_acl164_mdb_add_locked")
+    ip4_hdr_fn = extract_function(acl164, "zx279133_acl164_wan_ip4_hdr_build")
+    np_snoop_fn = extract_function(np_c, "zx279133_9132_port_mcast_snoop_set_locked")
+    sw_mdb_add_fn = extract_function(switch_c, "zx279133_switch_port_mdb_add")
+    c30_6rd_ok = (
+        rule_add_fn is not None
+        and "ZX279133_MCODE_FEAT_6RD_DECAP_FIX" in rule_add_fn
+        and ip4_hdr_fn is not None
+        and "ip_fast_csum(" in ip4_hdr_fn
+        and subkey_fn is not None
+        and "spec->v6rd_decap" in subkey_fn
+        and parse_fn is not None
+        and "ZX279133_MCODE_FEAT_6RD_DECAP_FIX" in parse_fn
+    )
+    c30_vxlan_ok = (
+        src_get_fn is not None
+        and "ZX279133_ACL164_SRC_TUN_RESERVED" in src_get_fn
+        and subkey_fn is not None
+        and "ZX279133_ACL164_KEY_VXLAN" in subkey_fn
+        and entry_fn is not None
+        and re.search(r"rule->vxlan_encap_idx\s*&\s*0xffU?\s*\)+\s*<<\s*18", entry_fn) is not None
+        and parser_fn is not None
+        and "0x015f0000U" in parser_fn
+        and "0x013f0000U" in parser_fn
+    )
+    c30_mcast_ok = (
+        mdb_add_fn is not None
+        and "ZX279133_MCODE_FEAT_MCAST_DUP2_SNOOPING" in mdb_add_fn
+        and "ZX279133_ACL164_MCAST53_HASH_TBL_ID" in mdb_add_fn
+        and np_snoop_fn is not None
+        and "ZX279133_MCODE_FEAT_MCAST_DUP2_SNOOPING" in np_snoop_fn
+        and ".port_mdb_add" in switch_code
+        and ".port_mdb_del" in switch_code
+        and sw_mdb_add_fn is not None
+        and "zx279133_lan_service_port_mdb_add(" in sw_mdb_add_fn
+    )
+    report.require(
+        c30_6rd_ok and c30_vxlan_ok and c30_mcast_ok,
+        "C-30: Phase 4B 6rd, VxLAN (#112 slot reservation + k_vxlan_flag mask), and Multicast #53 DUP 2 enforce fail-closed guards",
+        f"v6rd={c30_6rd_ok} vxlan={c30_vxlan_ok} mcast={c30_mcast_ok}",
+    )
+
 
 def check_repo(repo: Path, report: Report):
     overlay_dts = repo / OVERLAY_ROOT / BOARD_DTS
@@ -943,7 +987,7 @@ def main(argv=None) -> int:
     if args.repo is not None:
         check_repo(args.repo, report)
 
-    write_summary(report, "ZX279133 NPU hardening invariants (C-01..C-29)",
+    write_summary(report, "ZX279133 NPU hardening invariants (C-01..C-30)",
                   tree_fingerprint(tree, TREE_FILES))
 
     if report.failures:

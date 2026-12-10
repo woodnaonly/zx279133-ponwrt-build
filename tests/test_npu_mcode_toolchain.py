@@ -68,6 +68,8 @@ class NpuMcodeToolchainTest(unittest.TestCase):
                 "l2_uni_bridge",
                 "acl164_dscp_ecn",
                 "dup_mirror_safe",
+                "fix_6rd_decap_l4_off",
+                "mcast_dup2_snooping",
                 "version_tag",
             ],
         )
@@ -82,6 +84,8 @@ class NpuMcodeToolchainTest(unittest.TestCase):
         self.assertTrue(prog1.features["l2_uni_bridge"])
         self.assertTrue(prog1.features["acl164_dscp_ecn"])
         self.assertTrue(prog1.features["dup_mirror_safe"])
+        self.assertTrue(prog1.features["fix_6rd_decap_l4_off"])
+        self.assertTrue(prog1.features["mcast_dup2_snooping"])
 
         # Verify key Phase 1 + Phase 2 + Phase 3 transformations in the IR.
         idx857 = prog1.find_orig_pc(857)
@@ -105,6 +109,21 @@ class NpuMcodeToolchainTest(unittest.TestCase):
         self.assertIn("[r32.8] br L_acl164_dscp_v6_full", [prog1.insns[idx2341 + k].text for k in range(4)])
         idx3166 = prog1.find_label("L3166")
         self.assertIn("b.eq r5[31:24], 0xf, L_dup1_cpu", [prog1.insns[idx3166 + k].text for k in range(16)])
+        # Phase 4B: 6rd decap L4 offset fix (orig PC 1099) and L2 multicast DUP 2 snooping
+        idx1099 = prog1.find_orig_pc(1099)
+        self.assertEqual(prog1.insns[idx1099].text, "add r6[23:16], r15[23:16], r14[7:0]")
+        idx_mcast = prog1.find_label("L0")
+        mcast_slice = [prog1.insns[idx_mcast + k].text for k in range(17)]
+        self.assertIn("kld key[0..5], h1+0", mcast_slice)
+        self.assertIn("[r32.31] br L129", mcast_slice)
+        self.assertNotIn("[r32.31] br L59", mcast_slice)
+        self.assertIn("b.eq r4[7:0], r5[31:24], L5157", mcast_slice)
+        self.assertIn("b.eq r5[31:24], 0xf, L_mcast_cpu", mcast_slice)
+        idx_l139 = prog1.find_label("L139")
+        self.assertEqual(prog1.insns[idx_l139].text, "b.eq r5[31:24], 0xf, L_mcast_cpu")
+        idx_mcpu = prog1.find_label("L_mcast_cpu")
+        self.assertEqual(prog1.insns[idx_mcpu].text, "movi r16[15:0], 0x1")
+        self.assertEqual(prog1.insns[idx_mcpu + 1].text, "br L4170")
         labels_p4 = prog1.label_map()
         words_p4 = struct.unpack_from(f">{len(prog1.insns)}Q", blob1, 16)
         for orig_pc, lbl in ((3184, "L3439"), (3241, "L3464")):
@@ -135,6 +154,8 @@ class NpuMcodeToolchainTest(unittest.TestCase):
             "ZX279133_MCODE_FEAT_L2_UNI_BRIDGE\t1U",
             "ZX279133_MCODE_FEAT_ACL164_DSCP_ECN\t1U",
             "ZX279133_MCODE_FEAT_DUP_MIRROR_SAFE\t1U",
+            "ZX279133_MCODE_FEAT_6RD_DECAP_FIX\t1U",
+            "ZX279133_MCODE_FEAT_MCAST_DUP2_SNOOPING\t1U",
         ):
             self.assertIn(macro, hdr)
 

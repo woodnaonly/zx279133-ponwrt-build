@@ -3444,6 +3444,9 @@ static void zx279133_switch_port_bridge_leave(struct dsa_switch *ds, int port,
 	priv->stp_blocked_ports &= ~BIT(port);
 	zx279133_lan_service_port_fdb_flush(priv->service,
 					    ZX279133_RTL8372N_TRANSPORT_VID_BASE + port);
+	zx279133_lan_service_port_mdb_flush(priv->service,
+					    ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
+					    false);
 	/*
 	 * Unconditionally isolate the port in the 9132 ERAM 0x1b matrix on
 	 * bridge leave so a standalone port (such as a WAN2 uplink) cannot
@@ -3581,9 +3584,13 @@ static void zx279133_switch_port_disable(struct dsa_switch *ds, int port)
 {
 	struct zx279133_switch *priv = ds->priv;
 
-	if (zx279133_switch_is_user_port(port))
+	if (zx279133_switch_is_user_port(port)) {
 		zx279133_lan_service_port_fdb_flush(priv->service,
 						    ZX279133_RTL8372N_TRANSPORT_VID_BASE + port);
+		zx279133_lan_service_port_mdb_flush(priv->service,
+						    ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
+						    false);
+	}
 }
 
 /*
@@ -3703,6 +3710,54 @@ static int zx279133_switch_port_fdb_dump(struct dsa_switch *ds, int port,
 	return zx279133_lan_service_port_fdb_dump(priv->service,
 						  ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
 						  cb, data);
+}
+
+static int zx279133_switch_port_mdb_add(struct dsa_switch *ds, int port,
+					const struct switchdev_obj_port_mdb *mdb,
+					struct dsa_db db)
+{
+	struct zx279133_switch *priv = ds->priv;
+	bool to_cpu = (port == ZX279133_SWITCH_DSA_CPU_PORT);
+	u16 port_vid = 0;
+
+	if (!to_cpu && !zx279133_switch_is_user_port(port))
+		return -EINVAL;
+	if (db.type != DSA_DB_BRIDGE || mdb->vid > 4094)
+		return 0;
+	if (!is_multicast_ether_addr(mdb->addr) ||
+	    is_broadcast_ether_addr(mdb->addr))
+		return -EINVAL;
+	if (!to_cpu) {
+		if (!(priv->bridged_ports & BIT(port)) ||
+		    (priv->stp_blocked_ports & BIT(port)))
+			return 0;
+		port_vid = ZX279133_RTL8372N_TRANSPORT_VID_BASE + port;
+	}
+
+	return zx279133_lan_service_port_mdb_add(priv->service, port_vid,
+						 to_cpu, mdb->addr, mdb->vid);
+}
+
+static int zx279133_switch_port_mdb_del(struct dsa_switch *ds, int port,
+					const struct switchdev_obj_port_mdb *mdb,
+					struct dsa_db db)
+{
+	struct zx279133_switch *priv = ds->priv;
+	bool to_cpu = (port == ZX279133_SWITCH_DSA_CPU_PORT);
+	u16 port_vid = 0;
+
+	if (!to_cpu && !zx279133_switch_is_user_port(port))
+		return -EINVAL;
+	if (db.type != DSA_DB_BRIDGE || mdb->vid > 4094)
+		return 0;
+	if (!is_multicast_ether_addr(mdb->addr) ||
+	    is_broadcast_ether_addr(mdb->addr))
+		return 0;
+	if (!to_cpu)
+		port_vid = ZX279133_RTL8372N_TRANSPORT_VID_BASE + port;
+
+	return zx279133_lan_service_port_mdb_del(priv->service, port_vid,
+						 to_cpu, mdb->addr, mdb->vid);
 }
 
 static int zx279133_switch_port_mirror_add(struct dsa_switch *ds, int port,
@@ -4200,9 +4255,14 @@ static void zx279133_switch_teardown(struct dsa_switch *ds)
 		priv->fdb_wq = NULL;
 	}
 	for (port = ZX279133_SWITCH_DSA_PORT_MIN;
-	     port <= ZX279133_SWITCH_DSA_PORT_MAX; port++)
+	     port <= ZX279133_SWITCH_DSA_PORT_MAX; port++) {
 		zx279133_lan_service_port_fdb_flush(priv->service,
 						    ZX279133_RTL8372N_TRANSPORT_VID_BASE + port);
+		zx279133_lan_service_port_mdb_flush(priv->service,
+						    ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
+						    false);
+	}
+	zx279133_lan_service_port_mdb_flush(priv->service, 0, true);
 
 	zx279133_switch_mdio_teardown(priv);
 
@@ -4226,6 +4286,8 @@ static const struct dsa_switch_ops zx279133_switch_dsa_ops = {
 	.port_fdb_add = zx279133_switch_port_fdb_add,
 	.port_fdb_del = zx279133_switch_port_fdb_del,
 	.port_fdb_dump = zx279133_switch_port_fdb_dump,
+	.port_mdb_add = zx279133_switch_port_mdb_add,
+	.port_mdb_del = zx279133_switch_port_mdb_del,
 	.port_mirror_add = zx279133_switch_port_mirror_add,
 	.port_mirror_del = zx279133_switch_port_mirror_del,
 	.phylink_get_caps = zx279133_switch_phylink_get_caps,

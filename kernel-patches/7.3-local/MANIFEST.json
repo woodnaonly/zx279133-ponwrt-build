@@ -313,6 +313,12 @@
       "sha256": "090b180b62e4d7caded48efa767829221b11fb0218015dd23117b5878d3a6086",
       "bytes": 36321,
       "what": "Enable Phase 4A ACL #164 DSCP/ECN fidelity, hardware DUP 1 port mirroring, and DS-Lite IPv4-in-IPv6 encap/decap: pack r32.8 dscp_ecn_en for 6-bit DSCP-only (ECN-preserving) vs full 8-bit ToS/TC pedit in IPv4/IPv6, wire 9132 ERAM #30/#32/#33 + SPA/MF BIT(17) ingress/egress port mirroring through zx279133_lan_service_ops (.port_mirror_set) and DSA .port_mirror_add/del with self-mirror rejection and reset replay, mask k_inner_ip_flag (BIT(4), 0x005f/0x003f) in all 6 SE parser subtables, allocate ERAM #116/#117/#118/#119 DS-Lite encap slots strictly in 1..31 with automatic r32.11 MTU CPU-trap guard, and hook FLOW_ACTION_TUNNEL_ENCAP/DECAP in zx279133-offload.c."
+    },
+    {
+      "file": "610-sk-mcast-6rd-vxlan-offload.patch",
+      "sha256": "ab6714e8162856c925a177d502f8ed0d938e96a4a1a272205661658f623f81e9",
+      "bytes": 61736,
+      "what": "Enable Phase 4B 6rd (IPv6-in-IPv4), VxLAN (UDP 4789 IPv4-outer), and hardware L2 multicast DUP 2 replication (paired with baked fix_6rd_decap_l4_off and mcast_dup2_snooping microcode passes): add ERAM #116/#117 6rd encap/decap with ip_fast_csum initial checksum and fail-closed ZX279133_MCODE_FEAT_6RD_DECAP_FIX guard, add VxLAN encap/decap across ERAM #116/#117/#120/#121/#122 with #112 slots 1..31 reserved for tunnel outer SMAC and k_vxlan_flag BIT(24) SE parser isolation (0x015f/0x013f), add Hash #53 (SDT 0x35, tbl_id=2) + ERAM #31 (groups >= 8192) L2 multicast replication with per-port SPA/MF BIT(26) snooping gated on ZX279133_MCODE_FEAT_MCAST_DUP2_SNOOPING, and wire DSA .port_mdb_add/.port_mdb_del via zx279133_lan_service_ops."
     }
   ]
 }
