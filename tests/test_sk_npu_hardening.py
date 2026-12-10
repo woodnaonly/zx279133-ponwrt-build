@@ -233,9 +233,9 @@ MUTATIONS = [
     (
         "C-20a: drop ONU -EOPNOTSUPP guard in zx279133_set_rxfh_common",
         f"{ZTE_ETH}/zx279133-netdev.c",
-        r"(zx279133_set_rxfh_common\s*\([^)]*\)\s*\{[\s\S]*?)if\s*\(\s*zx279133_is_board_onu_mcode\(eth\)\s*\)\s*\{[^}]*\}",
+        r"(zx279133_set_rxfh_common\s*\([^)]*\)\s*\{[\s\S]*?)if\s*\(\s*!ZX279133_MCODE_FEAT_RX_HASH_INDIR\s*\)\s*\{[^}]*\}",
         r"\1/* onu rxfh guard removed */",
-        "C-20a: zx279133_set_rxfh_common returns -EOPNOTSUPP in ONU mode",
+        "C-20a: zx279133_set_rxfh_common guards ONU mode and writes ERAM #34 RSS map",
     ),
     (
         "C-20b: drop !eth->hardware_prepared check in zx279133_lan_control_begin",

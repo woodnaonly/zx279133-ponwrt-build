@@ -616,7 +616,8 @@ def check_tree(tree: Path, report: Report):
         "zx279133-idm.c lan_source classification must exclude queue != 7",
     )
 
-    # C-20a: zx279133_set_rxfh_common rejects ONU mode
+    # C-20a: zx279133_set_rxfh_common handles ONU mode (live ERAM #34 RSS when
+    # FEAT_RX_HASH_INDIR=1, -EOPNOTSUPP guard when disabled)
     rxfh_fn = extract_function(netdev_c, "zx279133_set_rxfh_common")
     c20a_ok = (
         rxfh_fn is not None
@@ -624,11 +625,13 @@ def check_tree(tree: Path, report: Report):
             r"if\s*\(\s*zx279133_is_board_onu_mcode\s*\(\s*eth\s*\)\s*\)[\s\S]*?-EOPNOTSUPP",
             rxfh_fn,
         ) is not None
+        and "ZX279133_MCODE_FEAT_RX_HASH_INDIR" in rxfh_fn
+        and "zx279133_onu_rss_map_write(" in rxfh_fn
     )
     report.require(
         c20a_ok,
-        "C-20a: zx279133_set_rxfh_common returns -EOPNOTSUPP in ONU mode",
-        "zx279133_set_rxfh_common must reject ONU mode with -EOPNOTSUPP",
+        "C-20a: zx279133_set_rxfh_common guards ONU mode and writes ERAM #34 RSS map",
+        "zx279133_set_rxfh_common must guard !ZX279133_MCODE_FEAT_RX_HASH_INDIR with -EOPNOTSUPP and write ERAM #34 via zx279133_onu_rss_map_write()",
     )
 
     # C-20b: zx279133_lan_control_begin checks hardware_prepared
@@ -682,8 +685,19 @@ def check_tree(tree: Path, report: Report):
     retired_stub_absent = not (tree / f"{ZTE_ETH}/zx279133-rx-hash-onu.h").exists()
     c23_hdr_ok = (
         re.search(r"#\s*define\s+ZX279133_MCODE_BOARD_CRC\s+0x[0-9a-fA-F]{8}U?\b", mcode_gen_h_code) is not None
-        and re.search(r"#\s*define\s+ZX279133_MCODE_FEAT_RX_HASH\s+1U?\b", mcode_gen_h_code) is not None
-        and re.search(r"#\s*define\s+ZX279133_MCODE_FEAT_ACL164_ISO_BYPASS\s+1U?\b", mcode_gen_h_code) is not None
+        and all(
+            re.search(rf"#\s*define\s+{macro}\s+1U?\b", mcode_gen_h_code) is not None
+            for macro in (
+                "ZX279133_MCODE_FEAT_RX_HASH",
+                "ZX279133_MCODE_FEAT_RX_HASH_META",
+                "ZX279133_MCODE_FEAT_RX_HASH_INDIR",
+                "ZX279133_MCODE_FEAT_ACL164_ISO_BYPASS",
+                "ZX279133_MCODE_FEAT_QINQ_PPPOE_FIX",
+                "ZX279133_MCODE_FEAT_IPV6_DMAC_FIX",
+                "ZX279133_MCODE_FEAT_TCP_CTRL_GUARD",
+                "ZX279133_MCODE_FEAT_ZERO_HAZARDS",
+            )
+        )
     )
     c23_fn_ok = (
         mcode_fn is not None

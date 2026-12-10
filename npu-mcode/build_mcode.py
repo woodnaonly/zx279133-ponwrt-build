@@ -62,12 +62,22 @@ def render_c_header(
     """Emit drivers/net/ethernet/zte/zx279133-mcode-gen.h for the kernel build."""
     crc = mcode_ir.crc32_mcode(blob)
     sha256 = hashlib.sha256(blob).hexdigest()
+    labels = prog.label_map()
+    port_entry_pc = labels["L4946"]
+    cpu_entry_pc = labels["L5043"]
+    port_entry_word = 0x8000 | (port_entry_pc << 1) | 1
+    cpu_entry_word = 0x8000 | (cpu_entry_pc << 1) | 1
     feats = prog.features
     rx_hash_baked = 1 if feats.get("rx_hash_baked") else 0
     rx_hash_ipv6_baked = 1 if feats.get("rx_hash_ipv6_baked") else 0
     rx_hash_metadata = 1 if feats.get("rx_hash_metadata") else 0
     rx_hash_rxfh_indir = 1 if feats.get("rx_hash_rxfh_indir") else 0
     acl164_iso_bypass = 1 if feats.get("acl164_l2_isolate_bypass") else 0
+    qinq_pppoe_fix = 1 if feats.get("qinq_pppoe_fix") else 0
+    ipv6_dmac_fix = 1 if feats.get("ipv6_dmac_fix") else 0
+    tcp_ctrl_guard = 1 if feats.get("acl164_tcp_ctrl_guard") else 0
+    zero_hazards = 1 if feats.get("zero_hazards") else 0
+    strip_debug_stats = 1 if feats.get("strip_debug_stats") else 0
     passes_str = ",".join(prog.applied_passes) if prog.applied_passes else "none"
     return (
         "/* SPDX-License-Identifier: GPL-2.0-only */\n"
@@ -85,11 +95,20 @@ def render_c_header(
         f"#define ZX279133_MCODE_MAIN_WORDS\t\t{len(prog.insns)}U\n"
         f"#define ZX279133_MCODE_VERSION_MAJOR\t\t0x{prog.version_major:x}U\n"
         f"#define ZX279133_MCODE_VERSION_MINOR\t\t0x{prog.version_minor:x}U\n"
+        f"#define ZX279133_MCODE_PORT_ENTRY_PC\t\t{port_entry_pc}U\n"
+        f"#define ZX279133_MCODE_PORT_ENTRY_WORD\t\t0x{port_entry_word:08x}U\n"
+        f"#define ZX279133_MCODE_CPU_ENTRY_PC\t\t{cpu_entry_pc}U\n"
+        f"#define ZX279133_MCODE_CPU_ENTRY_WORD\t\t0x{cpu_entry_word:08x}U\n"
         f"#define ZX279133_MCODE_FEAT_RX_HASH\t\t{rx_hash_baked}U\n"
         f"#define ZX279133_MCODE_FEAT_RX_HASH_IPV6\t{rx_hash_ipv6_baked}U\n"
         f"#define ZX279133_MCODE_FEAT_RX_HASH_META\t{rx_hash_metadata}U\n"
         f"#define ZX279133_MCODE_FEAT_RX_HASH_INDIR\t{rx_hash_rxfh_indir}U\n"
         f"#define ZX279133_MCODE_FEAT_ACL164_ISO_BYPASS\t{acl164_iso_bypass}U\n"
+        f"#define ZX279133_MCODE_FEAT_QINQ_PPPOE_FIX\t{qinq_pppoe_fix}U\n"
+        f"#define ZX279133_MCODE_FEAT_IPV6_DMAC_FIX\t{ipv6_dmac_fix}U\n"
+        f"#define ZX279133_MCODE_FEAT_TCP_CTRL_GUARD\t{tcp_ctrl_guard}U\n"
+        f"#define ZX279133_MCODE_FEAT_ZERO_HAZARDS\t{zero_hazards}U\n"
+        f"#define ZX279133_MCODE_FEAT_STRIP_DEBUG_STATS\t{strip_debug_stats}U\n"
         f"#define ZX279133_MCODE_PASSES_STR\t\t\"{passes_str}\"\n"
         "\n"
         "#endif /* _ZX279133_MCODE_GEN_H */\n"
@@ -129,11 +148,12 @@ def build_microcode(
         prog.applied_passes.append(spec.name)
 
     blob = prog.to_blob()
+    effective_strict = strict_zero_hazards or bool(prog.features.get("zero_hazards"))
     ver = mcode_verify.verify_program(
         prog,
         blob,
         baseline_high_words=baseline_high,
-        strict_zero_hazards=strict_zero_hazards,
+        strict_zero_hazards=effective_strict,
     )
     if not ver.ok:
         detail = "\n  ".join(ver.errors)

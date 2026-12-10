@@ -80,3 +80,18 @@ def resolve_passes(
 
 # Import pass modules so they self-register in deterministic execution order.
 from . import phase1 as _phase1  # noqa: E402, F401
+from . import phase2 as _phase2  # noqa: E402, F401
+
+
+@register_pass(
+    "version_tag",
+    phase=1,
+    description=(
+        "Stamp custom microcode version tag (0x20<phase>08.<deterministic-minor>) "
+        "in trailer 0xaaaaaaaa so dmesg distinguishes custom builds from stock."
+    ),
+)
+def _pass_version_tag(prog: Program) -> None:
+    known = {p.name: p.phase for p in _REGISTRY}
+    max_phase = max((known.get(name, 1) for name in prog.applied_passes), default=1)
+    _phase1.stamp_version_tag(prog, max_phase)

@@ -137,18 +137,43 @@ index e482863..8548f77 100644
  			if (lan_source && !lan_dsa_active) {
  				if (eth->lan_ndev)
  					zx279133_stats_rx_dropped(eth, eth->lan_ndev);
-@@ -958,8 +976,11 @@ deliver_skb:
+@@ -958,12 +976,30 @@ deliver_skb:
  			}
  			/* The terminal PPU program marks only parsed transport tuples.
  			 * XDP may have changed that tuple before XDP_PASS delivery.
-+			 * The board ONU RX-hash stub steers queues via 1-bit parity
-+			 * and does not populate desc->metadata[2..3] with an L4 hash.
++			 * When custom ONU RX-Hash v2 metadata is baked, decode both
++			 * BIT(31) (L4 TCP/UDP) and BIT(30) (L3 ESP/GRE/ICMP/frags)
++			 * from desc->metadata[2..3]; otherwise skip on legacy ONU stub.
  			 */
  			if (!xdp_ran && eth->rx_hash_active &&
-+			    !zx279133_is_board_onu_mcode(eth) &&
- 			    (rx_ndev->features & NETIF_F_RXHASH) &&
- 			    (le32_to_cpu(READ_ONCE(desc->metadata[3])) & BIT(31)) &&
- 			    zx279133_idm_rx_l4_valid(skb)) {
+-			    (rx_ndev->features & NETIF_F_RXHASH) &&
+-			    (le32_to_cpu(READ_ONCE(desc->metadata[3])) & BIT(31)) &&
+-			    zx279133_idm_rx_l4_valid(skb)) {
+-				skb_set_hash(skb, le32_to_cpu(READ_ONCE(desc->metadata[2])),
+-					     PKT_HASH_TYPE_L4);
+-				u64_stats_inc(&stats->rx_hw_hash_packets);
++			    (rx_ndev->features & NETIF_F_RXHASH)) {
++				bool onu_meta = zx279133_is_board_onu_mcode(eth) &&
++						ZX279133_MCODE_FEAT_RX_HASH_META;
++
++				if (!zx279133_is_board_onu_mcode(eth) || onu_meta) {
++					u32 hash_flags =
++						le32_to_cpu(READ_ONCE(desc->metadata[3]));
++
++					if ((hash_flags & BIT(31)) &&
++					    zx279133_idm_rx_l4_valid(skb)) {
++						skb_set_hash(skb,
++							     le32_to_cpu(READ_ONCE(desc->metadata[2])),
++							     PKT_HASH_TYPE_L4);
++						u64_stats_inc(&stats->rx_hw_hash_packets);
++					} else if (onu_meta && (hash_flags & BIT(30))) {
++						skb_set_hash(skb,
++							     le32_to_cpu(READ_ONCE(desc->metadata[2])),
++							     PKT_HASH_TYPE_L3);
++						u64_stats_inc(&stats->rx_hw_hash_packets);
++					}
++				}
+ 			}
 @@ -1442,8 +1463,13 @@ unsigned int zx279133_idm_tx_reclaim_queue_locked(struct zx279133_eth *eth,
  		xsk_tx_completed(eth->xsk_pool, xsk_completed);
  
@@ -461,18 +486,69 @@ index 7060cc0..b95c3bd 100644
  	spin_unlock_bh(&eth->tx_lock);
  }
  
-@@ -1938,6 +2018,11 @@ static int zx279133_set_rxfh_common(struct zx279133_eth *eth, unsigned int port,
+@@ -1938,6 +2018,42 @@ static int zx279133_set_rxfh_common(struct zx279133_eth *eth, unsigned int port,
  		return -EOPNOTSUPP;
  	}
  	mutex_lock(&eth->datapath_lock);
 +	if (zx279133_is_board_onu_mcode(eth)) {
-+		NL_SET_ERR_MSG_MOD(extack, "ONU RX-hash stub uses fixed 2-queue parity steering");
-+		ret = -EOPNOTSUPP;
++		if (!ZX279133_MCODE_FEAT_RX_HASH_INDIR) {
++			NL_SET_ERR_MSG_MOD(extack, "ONU RX-hash stub uses fixed 2-queue parity steering");
++			ret = -EOPNOTSUPP;
++			goto out;
++		}
++		if (!eth->rx_hash_active) {
++			NL_SET_ERR_MSG_MOD(extack, "The calibrated RX hash must be active");
++			ret = -EOPNOTSUPP;
++			goto out;
++		}
++		if (eth->xsk_pool) {
++			NL_SET_ERR_MSG_MOD(extack, "Detach the shared AF_XDP UMEM before changing RSS");
++			ret = -EBUSY;
++			goto out;
++		}
++		old = eth->rx_rss_map[port];
++		map = old;
++		if (rxfh->indir) {
++			map = 0;
++			for (i = 0; i < 8; i++) {
++				if (rxfh->indir[i] >= ZX279133_CPU_RX_QUEUES) {
++					ret = -EINVAL;
++					goto out;
++				}
++				map |= rxfh->indir[i] << i;
++			}
++		}
++		if (map == old)
++			goto out;
++		eth->rx_rss_map[port] = map;
++		ret = zx279133_onu_rss_map_write(eth, port);
++		if (ret)
++			eth->rx_rss_map[port] = old;
 +		goto out;
 +	}
  	if (!eth->rx_hash_active) {
  		NL_SET_ERR_MSG_MOD(extack, "The calibrated RX hash must be active");
  		ret = -EOPNOTSUPP;
+@@ -2060,6 +2175,11 @@ static int zx279133_get_rxnfc(struct net_device *ndev,
+ 	return 0;
+ }
+ 
++static u32 zx279133_get_rx_ring_count(struct net_device *ndev)
++{
++	return ndev->real_num_rx_queues;
++}
++
+ static void zx279133_get_channels(struct net_device *ndev,
+ 				  struct ethtool_channels *channels)
+ {
+@@ -2079,6 +2199,7 @@ const struct ethtool_ops zx279133_ethtool_ops = {
+ 	.get_ringparam		= zx279133_get_ringparam,
+ 	.get_channels		= zx279133_get_channels,
+ 	.get_rxnfc		= zx279133_get_rxnfc,
++	.get_rx_ring_count	= zx279133_get_rx_ring_count,
+ 	.get_rxfh_indir_size	= zx279133_get_rxfh_indir_size,
+ 	.get_rxfh		= zx279133_get_rxfh,
+ 	.set_rxfh		= zx279133_set_rxfh,
 @@ -2245,7 +2330,10 @@ zx279133_lan_netdev_open(struct zx279133_lan_service *service,
  	}
  
@@ -566,3 +642,130 @@ index 7060cc0..b95c3bd 100644
 +	.port_br_isolate_set = zx279133_lan_port_br_isolate_set,
  	.vlan_sync = zx279133_lan_vlan_sync,
  };
+diff --git a/drivers/net/ethernet/zte/zx279133-lan-conduit.c b/drivers/net/ethernet/zte/zx279133-lan-conduit.c
+index ad0c0dc..7b3c4e1 100644
+--- a/drivers/net/ethernet/zte/zx279133-lan-conduit.c
++++ b/drivers/net/ethernet/zte/zx279133-lan-conduit.c
+@@ -132,8 +132,14 @@ static int zx279133_lan_conduit_get_rxnfc(struct net_device *ndev,
+ 	return 0;
+ }
+ 
++static u32 zx279133_lan_conduit_get_rx_ring_count(struct net_device *ndev)
++{
++	return ndev->real_num_rx_queues;
++}
++
+ static const struct ethtool_ops zx279133_lan_conduit_ethtool_ops = {
+ 	.get_rxnfc = zx279133_lan_conduit_get_rxnfc,
++	.get_rx_ring_count = zx279133_lan_conduit_get_rx_ring_count,
+ 	.get_rxfh_indir_size = zx279133_lan_conduit_get_rxfh_indir_size,
+ 	.get_rxfh = zx279133_lan_conduit_get_rxfh,
+ 	.set_rxfh = zx279133_lan_conduit_set_rxfh,
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index c1c2d3e..9f0e1a2 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -2145,8 +2145,8 @@ static int zx279133_np_ppu_init_tail(struct zx279133_eth *eth)
+ 	if (ret)
+ 		return ret;
+ 	if (onu_mcode) {
+-		if ((reg & GENMASK(23, 0)) != 0x0000a6a5) {
+-			reg = (reg & ~GENMASK(23, 0)) | 0x0000a6a5;
++		if ((reg & GENMASK(23, 0)) != ZX279133_MCODE_PORT_ENTRY_WORD) {
++			reg = (reg & ~GENMASK(23, 0)) | ZX279133_MCODE_PORT_ENTRY_WORD;
+ 			ret = zx279133_spa_indirect_write(eth, 0, 0, reg);
+ 			if (ret)
+ 				return ret;
+@@ -3897,7 +3897,7 @@ static int zx279133_9132_port_words_dump(struct zx279133_eth *eth, u32 ppu)
+  * (zx279133_lan_strip_transport_vlan() in zx279133-netdev.c).
+  */
+ static const u32 zx279133_9132_vendor_words[][2] = {
+-	{ 0,  0x0000a6a5 },	/* the port's entry program */
++	{ 0,  ZX279133_MCODE_PORT_ENTRY_WORD },	/* the port's entry program */
+ 	{ 1,  0x0000088f },
+ 	{ 2,  0x00000000 },	/* the untag SVID: none */
+ 	{ 9,  0x00000000 },	/* the VLAN filter: none */
+@@ -3940,7 +3940,7 @@ static const u32 zx279133_9132_vendor_words[][2] = {
+  * 0xf1550, and the setter at 0xf141c).
+  */
+ static const u32 zx279133_9132_cpu_words[][2] = {
+-	{ 0,  0x0000a767 },	/* the trap port's own entry program */
++	{ 0,  ZX279133_MCODE_CPU_ENTRY_WORD },	/* the trap port's own entry program */
+ 	{ 1,  0x0000088f },
+ 	{ 2,  0x00000000 },	/* the untag SVID: none */
+ 	{ 9,  0x00000000 },	/* the VLAN filter: none */
+@@ -4282,7 +4282,7 @@ static int zx279133_9132_port_words_vendor(struct zx279133_eth *eth, u32 ppu)
+ static int zx279133_9132_ppu5_words(struct zx279133_eth *eth)
+ {
+ 	const u32 ppu = ZX279133_9132_OUTERPHY_PPU;
+-	const u32 want = 0x0000a6a5;
++	const u32 want = ZX279133_MCODE_PORT_ENTRY_WORD;
+ 	u32 value;
+ 	int ret;
+ 
+@@ -4815,6 +4815,36 @@ static int zx279133_9132_reason_map_init(struct zx279133_eth *eth)
+ 	return 0;
+ }
+ 
++/*
++ * Program the 8-bucket ONU RX-Hash v2 indirection slots in unused ERAM table
++ * 0x22 (#34) entries 16..23 (WAN, port 0) and 24..31 (LAN, port 1). Each word 3
++ * maps directly to PPU r32: bit 31 marks the slot valid and bits 8:0 carry the
++ * target PPU CPU queue ID (0x194 = IDM queue 1 / CPU0, 0x198 = IDM queue 5 / CPU1).
++ */
++int zx279133_onu_rss_map_write(struct zx279133_eth *eth, unsigned int port)
++{
++	u8 map;
++	u32 base_idx, b;
++	int ret;
++
++	if (!ZX279133_MCODE_FEAT_RX_HASH_INDIR || port >= 2)
++		return 0;
++
++	map = eth->rx_rss_map[port];
++	base_idx = 16U + port * 8U;
++	for (b = 0; b < 8U; b++) {
++		u32 qid = ((map >> b) & 1U) ? 0x198U : 0x194U;
++		u32 val = BIT(31) | qid;
++
++		ret = zx279133_eram_window_patch(eth, ZX279133_GLBCFG_ERAM_SDT_ID,
++						 base_idx + b, 3, 0xffffffffU,
++						 val);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
+ static int zx279133_9132_cpu_path_init(struct zx279133_eth *eth)
+ {
+ 	int ret;
+@@ -4849,6 +4874,16 @@ static int zx279133_9132_cpu_path_init(struct zx279133_eth *eth)
+ 	if (ret)
+ 		return ret;
+ 
++	if (ZX279133_MCODE_FEAT_RX_HASH_INDIR &&
++	    zx279133_is_board_onu_mcode(eth)) {
++		ret = zx279133_onu_rss_map_write(eth, 0);
++		if (ret)
++			return ret;
++		ret = zx279133_onu_rss_map_write(eth, 1);
++		if (ret)
++			return ret;
++	}
++
+ 	dev_info(eth->dev,
+ 		 "9132 CPU path: base queue %u, outport 15 -> real port 15 queue %u, reason 0 -> queue %u\n",
+ 		 ZX279133_VENDOR_CPU_BASE_QID, ZX279133_VENDOR_CPU_BASE_QID,
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index a8b9c0d..d1e2f3a 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1053,6 +1053,7 @@ int zx279133_vlan_config_replay(struct zx279133_eth *eth);
+ int zx279133_wan_vlan_update(struct zx279133_eth *eth, __be16 proto,
+ 			    u16 vid, bool add);
+ void zx279133_hardware_unprepare(struct zx279133_eth *eth);
++int zx279133_onu_rss_map_write(struct zx279133_eth *eth, unsigned int port);
+ void zx279133_shutdown(struct zx279133_eth *eth);
+ extern const struct ethtool_ops zx279133_ethtool_ops;
+ extern const struct net_device_ops zx279133_netdev_ops;

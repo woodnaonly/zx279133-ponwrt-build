@@ -136,8 +136,8 @@
     },
     {
       "file": "310-sk-9132-onu-rx-hash.patch",
-      "sha256": "71025511e7505455cfff8e158e0d8710b87a73f5bf23efe02efcd944ce7e5426",
-      "bytes": 3640,
+      "sha256": "c18f9965c4e309e5d46c43747d222aa10119680a6874bcafc890c2979c668948",
+      "bytes": 3738,
       "what": "Reconcile IDM RX/local IRQ routing masks (+0x0044/+0x0050) with DIRECT_RX_MASK/LOCAL_MASK and wire single-track baked SK-D840N custom microcode feature reporting (RX-hash & ACL #164 L2-isolate bypass via zx279133-mcode-gen.h), retiring the cold-load zx279133-rx-hash-onu.h stub."
     },
     {
@@ -173,8 +173,8 @@
     {
       "file": "370-sk-npu-datapath-idm-fixes.patch",
       "what": "Harden NPU datapath, IDM, TX fault isolation and ONU RX-hash: unconditionally tag 9132 physical PPU frames in zx279133_idm_rx_prepare_dsa() so customer VLAN 59..63 is never hijacked, guard start_xmit_common/XDP/lan_xmit against quarantined/stopped TX queues and stop both shared netdevs when full, guard lan_control_begin against unprepared datapath and init lan_control_lock, wire lan_service port_isolate_set, clear stale omci_pending on tx_release, exclude OMCI queue 7 from LAN classification, mask unused high IDM IRQ bits, reject ethtool -X on fixed ONU RX-hash and skip bogus metadata hash reads.",
-      "sha256": "2d3bd628b52b8eb910835e130378ce39aa35db7e769f101d51037e832f0b98cb",
-      "bytes": 23431
+      "sha256": "aa5189fdc544d0fb0973ad3d7aa16a8e866daa1429059153d84205169480ad6c",
+      "bytes": 30768
     },
     {
       "file": "380-sk-flowtable-teardown-uaf-fix.patch",
@@ -268,8 +268,8 @@
     },
     {
       "file": "530-sk-acl164-qinq.patch",
-      "sha256": "675c01a0952c6164783c82146feddb2920dc0dad5c7c9389c9a78dfd613631e4",
-      "bytes": 37760,
+      "sha256": "b3382144574f1faf68c9c41983b31de5f263ecb578fca1d2788f94d5c0386b24",
+      "bytes": 37971,
       "what": "Enable double-tag VLAN (QinQ) hardware offload on ONU ACL #164: expand SE multi-hash slot 0 from 4 to 6 sub-tables (0x8804/0x8805, 0x8604/0x8605) matching vlan_tag_cnt=3, outer VID, and inner VID (config[4]=0x004f0fffU/0x002f0fffU) with k_pppoe_flag isolation; wire FLOW_DISSECTOR_KEY_CVLAN (nf_flow_table_offload and tc flower, 802.1Q/802.1ad), 2-tag stack editing covering all 11 ERAM #111 microcode VLAN actions (0..10), microcode PPPoE encap guards for PUSH2/PUSH1_MOD_INNER/POP1_MOD_INNER and dual-PPPoE tombstones, 2-VID key/reply_key encoding, and exact ingress VLAN tag count STAT #49 byte deduction."
     },
     {

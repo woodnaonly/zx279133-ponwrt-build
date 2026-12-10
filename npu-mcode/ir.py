@@ -327,6 +327,61 @@ class Program:
             new_insns[0].labels = merged
         self.insns[idx : idx + 1] = new_insns
 
+    def replace_range(
+        self,
+        start: int,
+        end: int,
+        new_insns: list[Insn],
+        *,
+        preserve_start_labels: bool = True,
+    ) -> None:
+        """Replace `insns[start:end]` with `new_insns` (empty deletes the range)."""
+        if not (0 <= start <= end <= len(self.insns)):
+            raise ValueError(f"invalid replace_range({start}, {end}) for len={len(self.insns)}")
+        if start == end:
+            if new_insns:
+                self.insns[start:start] = new_insns
+            return
+        for k in range(start + 1, end):
+            if self.insns[k].labels:
+                raise ValueError(
+                    f"replace_range({start}, {end}) would drop interior labels "
+                    f"{self.insns[k].labels} at index {k} (orig={self.insns[k].orig_pc})"
+                )
+        start_labels = list(self.insns[start].labels) if preserve_start_labels else []
+        if new_insns:
+            if start_labels:
+                merged = list(start_labels)
+                for lbl in new_insns[0].labels:
+                    if lbl not in merged:
+                        merged.append(lbl)
+                new_insns[0].labels = merged
+            self.insns[start:end] = new_insns
+        else:
+            if start_labels:
+                if end >= len(self.insns):
+                    raise ValueError(
+                        f"cannot delete labeled tail {start_labels} at {start}..{end}"
+                    )
+                for lbl in start_labels:
+                    if lbl not in self.insns[end].labels:
+                        self.insns[end].labels.append(lbl)
+            del self.insns[start:end]
+
+    def delete_indices(self, indices: set[int]) -> int:
+        """Delete a set of instruction indices (caller ensures they are unreachable)."""
+        if not indices:
+            return 0
+        kept: list[Insn] = []
+        removed = 0
+        for idx, insn in enumerate(self.insns):
+            if idx in indices:
+                removed += 1
+            else:
+                kept.append(insn)
+        self.insns = kept
+        return removed
+
     def insert_before(
         self,
         idx: int,

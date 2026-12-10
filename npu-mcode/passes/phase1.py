@@ -8,8 +8,10 @@ import zlib
 from ..ir import Insn, Program
 from . import register_pass
 
-# Phase 1 custom version major: bumps high nibble from stock 0x10108 to 0x20108
-# so boot logs immediately distinguish custom-assembled microcode from stock.
+# Custom version major base: high nibble 0x2 distinguishes custom-assembled
+# microcode from stock 0x10108, and middle byte encodes highest active phase
+# (0x20108 = Phase 1, 0x20208 = Phase 2, ...).
+CUSTOM_VERSION_MAJOR_BASE = 0x20008
 CUSTOM_VERSION_MAJOR = 0x20108
 
 
@@ -47,13 +49,15 @@ def pass_acl164_l2_isolate_bypass(prog: Program) -> None:
 @register_pass(
     "rx_hash_onu_baseline",
     phase=1,
+    default_enabled=False,
     description=(
-        "Bake guarded 2-queue IPv4/IPv6 TCP/UDP ONU RX-hash subroutine into "
-        "the assembled main stream (hooking orig PC 4196), retiring cold-load "
-        "zx279133-rx-hash-onu.h injection while preserving Phase 1 parity."
+        "Legacy Phase 1 2-queue parity IPv4/IPv6 TCP/UDP ONU RX-hash stub "
+        "(superseded by Phase 2 rx_hash_v2; opt-in for A/B bisection)."
     ),
 )
 def pass_rx_hash_onu_baseline(prog: Program) -> None:
+    if prog.features.get("rx_hash_baked"):
+        raise ValueError("cannot combine rx_hash_onu_baseline with another RX-hash pass")
     hook_idx = prog.find_orig_pc(4196)
     hook_insn = prog.insns[hook_idx]
     expected = "b.eq r5[15:8], 0x0, L4212"
@@ -140,16 +144,8 @@ def pass_rx_hash_onu_baseline(prog: Program) -> None:
     prog.features["rx_hash_rxfh_indir"] = False
 
 
-@register_pass(
-    "version_tag",
-    phase=1,
-    description=(
-        "Stamp custom microcode version tag (0x20108.<deterministic-minor>) "
-        "in trailer 0xaaaaaaaa so dmesg distinguishes custom builds from stock."
-    ),
-)
-def pass_version_tag(prog: Program) -> None:
-    prog.version_major = CUSTOM_VERSION_MAJOR
+def stamp_version_tag(prog: Program, max_phase: int) -> None:
+    prog.version_major = CUSTOM_VERSION_MAJOR_BASE + (max(1, max_phase) << 8)
     # Deterministic minor derived from the ordered list of previously applied passes.
     sig = ",".join(prog.applied_passes).encode("utf-8")
     prog.version_minor = (zlib.crc32(sig) & 0xFFFFFFFF) or 1

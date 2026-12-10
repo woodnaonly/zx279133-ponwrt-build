@@ -48,32 +48,91 @@ class NpuMcodeToolchainTest(unittest.TestCase):
         self.assertEqual(result.stats["implicit_hazards"], [])
         self.assertEqual(result.stats["disallowed_hazards"], [])
 
-    def test_phase1_default_build_and_determinism(self):
-        prog1, blob1, res1 = BM.build_microcode()
-        prog2, blob2, res2 = BM.build_microcode()
+    def test_phase2_default_build_and_determinism(self):
+        prog1, blob1, res1 = BM.build_microcode(strict_zero_hazards=True)
+        prog2, blob2, res2 = BM.build_microcode(strict_zero_hazards=True)
         self.assertTrue(res1.ok and res2.ok)
         self.assertEqual(blob1, blob2)
         self.assertNotEqual(IR.crc32_mcode(blob1), IR.BASELINE_CRC32)
         self.assertEqual(
             prog1.applied_passes,
-            ["acl164_l2_isolate_bypass", "rx_hash_onu_baseline", "version_tag"],
+            [
+                "acl164_l2_isolate_bypass",
+                "fix_sfu_hazard",
+                "fix_qinq_pppoe_offsets",
+                "fix_ipv6_dmac_eram114",
+                "acl164_tcp_ctrl_and_inline",
+                "rx_hash_v2",
+                "trim_woe_fttr_dead",
+                "schedule_hot_paths",
+                "version_tag",
+            ],
         )
-        self.assertEqual(prog1.version_major, 0x20108)
+        self.assertEqual(prog1.version_major, 0x20208)
+        self.assertEqual(res1.stats["explicit_hazards"], [])
         self.assertEqual(res1.stats["disallowed_hazards"], [])
         self.assertEqual(res1.stats["implicit_hazards"], [])
         self.assertEqual(len(res1.stats["dispatcher_bases"]), 2)
+        self.assertLess(len(prog1.insns), IR.BASELINE_FIRST)
+        self.assertGreater(prog1.features["dead_words_removed"], 800)
+        self.assertEqual(prog1.features["nops_scheduled"], 11)
 
-        # Verify PC 857 now jumps to L2547 and PC 4196 jumps to L_rx_hash_onu.
+        # Verify key Phase 1 + Phase 2 transformations in the IR.
         idx857 = prog1.find_orig_pc(857)
         self.assertEqual(prog1.insns[idx857].text, "br L2547")
         idx4196 = prog1.find_orig_pc(4196)
-        self.assertEqual(prog1.insns[idx4196].text, "br L_rx_hash_onu")
+        self.assertEqual(prog1.insns[idx4196].text, "br L_rx_hash_v2")
+        idx2440 = prog1.find_orig_pc(2440)
+        self.assertEqual(prog1.insns[idx2440].text, "addi r14[23:16], r14[23:16], 0x8")
+        idx909 = prog1.find_label("L909")
+        self.assertEqual(prog1.insns[idx909].text, "b.ntst r32[15:12], 0x5, L915")
 
-        # Verify generated C header matches blob CRC32 and version.
+        # Verify generated C header matches blob CRC32, version, and all Phase 2 feature macros.
         hdr = BM.render_c_header(prog1, blob1, res1)
         self.assertIn(f"0x{IR.crc32_mcode(blob1):08x}U", hdr)
-        self.assertIn("ZX279133_MCODE_FEAT_RX_HASH\t\t1U", hdr)
-        self.assertIn("ZX279133_MCODE_FEAT_ACL164_ISO_BYPASS\t1U", hdr)
+        labels = prog1.label_map()
+        want_port_word = 0x8000 | (labels["L4946"] << 1) | 1
+        want_cpu_word = 0x8000 | (labels["L5043"] << 1) | 1
+        self.assertIn(f"ZX279133_MCODE_PORT_ENTRY_WORD\t\t0x{want_port_word:08x}U", hdr)
+        self.assertIn(f"ZX279133_MCODE_CPU_ENTRY_WORD\t\t0x{want_cpu_word:08x}U", hdr)
+        for macro in (
+            "ZX279133_MCODE_FEAT_RX_HASH\t\t1U",
+            "ZX279133_MCODE_FEAT_RX_HASH_IPV6\t1U",
+            "ZX279133_MCODE_FEAT_RX_HASH_META\t1U",
+            "ZX279133_MCODE_FEAT_RX_HASH_INDIR\t1U",
+            "ZX279133_MCODE_FEAT_ACL164_ISO_BYPASS\t1U",
+            "ZX279133_MCODE_FEAT_QINQ_PPPOE_FIX\t1U",
+            "ZX279133_MCODE_FEAT_IPV6_DMAC_FIX\t1U",
+            "ZX279133_MCODE_FEAT_TCP_CTRL_GUARD\t1U",
+            "ZX279133_MCODE_FEAT_ZERO_HAZARDS\t1U",
+            "ZX279133_MCODE_FEAT_STRIP_DEBUG_STATS\t0U",
+        ):
+            self.assertIn(macro, hdr)
+
+    def test_opt_in_strip_debug_stats_and_phase1_fallback(self):
+        prog_def, _, _ = BM.build_microcode(strict_zero_hazards=True)
+        prog_strip, blob_strip, res_strip = BM.build_microcode(
+            enable={"strip_debug_stats"}, strict_zero_hazards=True
+        )
+        self.assertTrue(res_strip.ok)
+        self.assertTrue(prog_strip.features["strip_debug_stats"])
+        self.assertLess(len(prog_strip.insns), len(prog_def.insns))
+        # L3379 (`cp h3+48, h3+108, 4`) must stay intact for RX-Hash metadata[3].
+        self.assertEqual(
+            prog_strip.insns[prog_strip.find_label("L3379")].text,
+            "cp h3+48, h3+108, 4",
+        )
+        hdr_strip = BM.render_c_header(prog_strip, blob_strip, res_strip)
+        self.assertIn("ZX279133_MCODE_FEAT_STRIP_DEBUG_STATS\t1U", hdr_strip)
+
+        # Phase 1 A/B parity fallback via --without rx_hash_v2 --enable-pass rx_hash_onu_baseline
+        prog_p1, _, res_p1 = BM.build_microcode(
+            without={"rx_hash_v2"}, enable={"rx_hash_onu_baseline"}
+        )
+        self.assertTrue(res_p1.ok)
+        self.assertTrue(prog_p1.features["rx_hash_baked"])
+        self.assertFalse(prog_p1.features["rx_hash_metadata"])
+        self.assertFalse(prog_p1.features["rx_hash_rxfh_indir"])
 
     def test_symbolic_relocation_shifts_branches_dispatchers_and_trailer(self):
         prog = IR.Program.from_file(BM.DEFAULT_BASELINE)
@@ -180,20 +239,24 @@ class NpuMcodeToolchainTest(unittest.TestCase):
         self.assertFalse(res.ok)
 
     def test_without_bisection_and_cli_outputs(self):
-        prog_no_rx, blob_no_rx, res_no_rx = BM.build_microcode(
-            without={"rx_hash_onu_baseline"}
-        )
+        # Every single default pass must be independently removable via --without.
+        for spec in PASSES.list_passes():
+            if not spec.default_enabled:
+                continue
+            prog_sub, blob_sub, res_sub = BM.build_microcode(without={spec.name})
+            self.assertTrue(res_sub.ok, f"--without {spec.name} failed")
+            self.assertNotIn(spec.name, prog_sub.applied_passes)
+            self.assertEqual(len(blob_sub), IR.EXPECTED_SIZE)
+
+        prog_no_rx, _, res_no_rx = BM.build_microcode(without={"rx_hash_v2"})
         self.assertTrue(res_no_rx.ok)
-        self.assertEqual(
-            prog_no_rx.applied_passes, ["acl164_l2_isolate_bypass", "version_tag"]
-        )
         self.assertFalse(prog_no_rx.features.get("rx_hash_baked", False))
-        self.assertEqual(len(prog_no_rx.insns), IR.BASELINE_FIRST)
 
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
             rc = BM.main(
                 [
+                    "--strict-zero-hazards",
                     "--out-bin",
                     str(td / "mcode_intel.bin"),
                     "--out-header",
@@ -209,9 +272,10 @@ class NpuMcodeToolchainTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual((td / "mcode_intel.bin").stat().st_size, IR.EXPECTED_SIZE)
             report = json.loads((td / "mcode.report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["stats"]["explicit_hazards"], [])
             self.assertEqual(report["stats"]["disallowed_hazards"], [])
             asm_text = (td / "mcode.s").read_text(encoding="utf-8")
-            self.assertIn("L_rx_hash_onu:", asm_text)
+            self.assertIn("L_rx_hash_v2:", asm_text)
 
 
 if __name__ == "__main__":

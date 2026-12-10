@@ -37,8 +37,10 @@ index 6cc19c5..890e4af 100644
  		put_unaligned_le16(spec->ingress_vid & 0x0fffU, &sub_key[14]);
  		sub_key[18] |= ZX279133_ACL164_VLAN_TAG_CNT_SINGLE;
  		*hash_tbl_id = spec->ipv6 ?
-@@ -1398,11 +1406,29 @@ static int zx279133_acl164_rule_add_locked(struct zx279133_acl164_state *st,
- 	if (spec->ipv6 && spec->rewrite_dmac &&
+@@ -1398,11 +1406,31 @@ static int zx279133_acl164_rule_add_locked(struct zx279133_acl164_state *st,
+-	if (spec->ipv6 && spec->rewrite_dmac &&
++	if (!ZX279133_MCODE_FEAT_IPV6_DMAC_FIX &&
++	    spec->ipv6 && spec->rewrite_dmac &&
  	    !spec->rewrite_smac && !spec->snat_ip)
  		return -EINVAL;
 -	if (spec->vlan_tagged && (!spec->ingress_vid || spec->ingress_vid >= 4095))
@@ -56,11 +58,12 @@ index 6cc19c5..890e4af 100644
  	    (spec->pppoe_encap && !spec->pppoe_sid))
  		return -EINVAL;
 +	/*
-+	 * mcode_133.bin PC 2440-2442 (PUSH2) adds +4 instead of +8 to PPPoE
++	 * Stock mcode_133.bin PC 2440-2442 (PUSH2) adds +4 instead of +8 to PPPoE
 +	 * L3/L4 offsets, and PC 2469 (PUSH1_MOD_INNER) / PC 2545
-+	 * (POP1_MOD_INNER) skip the PPPoE offset update entirely.
++	 * (POP1_MOD_INNER) skip the PPPoE offset update entirely. Enforce the
++	 * guard automatically when built without fix_qinq_pppoe_offsets.
 +	 */
-+	if (spec->pppoe_encap &&
++	if (!ZX279133_MCODE_FEAT_QINQ_PPPOE_FIX && spec->pppoe_encap &&
 +	    (spec->vlan_action == ZX279133_ACL164_VLAN_PUSH2 ||
 +	     spec->vlan_action == ZX279133_ACL164_VLAN_PUSH1_MOD_INNER ||
 +	     spec->vlan_action == ZX279133_ACL164_VLAN_POP1_MOD_INNER))

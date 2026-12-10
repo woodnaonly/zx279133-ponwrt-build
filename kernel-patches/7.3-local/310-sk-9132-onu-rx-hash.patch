@@ -51,7 +51,7 @@ index 0d40326..a1b2c3d 100644
  		dev_info(eth->dev,
  			 "the RX-hash hook belongs to another PPU firmware; the native RX queues stay\n");
  	if (fw->size == 103456 && fw_crc != ZX279133_MCODE_BOARD_CRC)
-@@ -3228,12 +3235,23 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+@@ -3228,12 +3235,25 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
  	WRITE_ONCE(eth->ppu_firmware_crc32, fw_crc);
  	WRITE_ONCE(eth->vid_key_active, vlan_offload);
  	eth->ppu_version_valid = version_valid;
@@ -68,7 +68,9 @@ index 0d40326..a1b2c3d 100644
 +	} else if (onu_hash) {
 +		eth->rx_hash_loads++;
 +		dev_info(eth->dev,
-+			 "baked SK-D840N ONU IPv4/IPv6 RX hash active (queues 1/5, passes=%s), generation=%u\n",
++			 "baked SK-D840N ONU IPv4/IPv6 RX hash active (queues 1/5, meta=%u, indir=%u, passes=%s), generation=%u\n",
++			 ZX279133_MCODE_FEAT_RX_HASH_META,
++			 ZX279133_MCODE_FEAT_RX_HASH_INDIR,
 +			 ZX279133_MCODE_PASSES_STR, eth->rx_hash_loads);
 +	}
 +	if (onu_iso_bypass) {
