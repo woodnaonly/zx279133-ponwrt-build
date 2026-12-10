@@ -65,10 +65,11 @@ class NpuMcodeToolchainTest(unittest.TestCase):
                 "rx_hash_v2",
                 "trim_woe_fttr_dead",
                 "schedule_hot_paths",
+                "l2_uni_bridge",
                 "version_tag",
             ],
         )
-        self.assertEqual(prog1.version_major, 0x20208)
+        self.assertEqual(prog1.version_major, 0x20308)
         self.assertEqual(res1.stats["explicit_hazards"], [])
         self.assertEqual(res1.stats["disallowed_hazards"], [])
         self.assertEqual(res1.stats["implicit_hazards"], [])
@@ -76,8 +77,9 @@ class NpuMcodeToolchainTest(unittest.TestCase):
         self.assertLess(len(prog1.insns), IR.BASELINE_FIRST)
         self.assertGreater(prog1.features["dead_words_removed"], 800)
         self.assertEqual(prog1.features["nops_scheduled"], 11)
+        self.assertTrue(prog1.features["l2_uni_bridge"])
 
-        # Verify key Phase 1 + Phase 2 transformations in the IR.
+        # Verify key Phase 1 + Phase 2 + Phase 3 transformations in the IR.
         idx857 = prog1.find_orig_pc(857)
         self.assertEqual(prog1.insns[idx857].text, "br L2547")
         idx4196 = prog1.find_orig_pc(4196)
@@ -86,8 +88,14 @@ class NpuMcodeToolchainTest(unittest.TestCase):
         self.assertEqual(prog1.insns[idx2440].text, "addi r14[23:16], r14[23:16], 0x8")
         idx909 = prog1.find_label("L909")
         self.assertEqual(prog1.insns[idx909].text, "b.ntst r32[15:12], 0x5, L915")
+        idx5144 = prog1.find_label("L5144")
+        # Unconditional ERAM #27 isolation + diagonal check (no [!r10.27] bypass)
+        l5144_slice = [prog1.insns[idx5144 + k].text for k in range(9)]
+        self.assertNotIn("[!r10.27] br L2547", l5144_slice)
+        self.assertIn("lkup.idx s1, #27", l5144_slice)
+        self.assertIn("[r36.31] br L5157", l5144_slice)
 
-        # Verify generated C header matches blob CRC32, version, and all Phase 2 feature macros.
+        # Verify generated C header matches blob CRC32, version, and all Phase 2/3 feature macros.
         hdr = BM.render_c_header(prog1, blob1, res1)
         self.assertIn(f"0x{IR.crc32_mcode(blob1):08x}U", hdr)
         labels = prog1.label_map()
@@ -106,6 +114,7 @@ class NpuMcodeToolchainTest(unittest.TestCase):
             "ZX279133_MCODE_FEAT_TCP_CTRL_GUARD\t1U",
             "ZX279133_MCODE_FEAT_ZERO_HAZARDS\t1U",
             "ZX279133_MCODE_FEAT_STRIP_DEBUG_STATS\t0U",
+            "ZX279133_MCODE_FEAT_L2_UNI_BRIDGE\t1U",
         ):
             self.assertIn(macro, hdr)
 

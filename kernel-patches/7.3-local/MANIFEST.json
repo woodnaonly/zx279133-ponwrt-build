@@ -301,6 +301,12 @@
       "sha256": "ec8bc2451fc99d4f53e554bbea80892dc0961c9be999fa6f2ab570a6cdc83fd2",
       "bytes": 55968,
       "what": "Unify ZX279133 NPU/IDM/TM/ACL164 PON datapath on zx279133-pon-hw and retire legacy stub hooks: remove zx279133_pon_attach/stop/carrier_kick/note_rxsd, register zx279133-pon LED trigger in zx279133-main.c and drive eth0 carrier + green LED exclusively from zx279133_pon_hw_cb_set_o5_state() (keeping carrier OFF until O5 and skipping fixed-link phylink when pon-hw is present), serialize zx279133_pon_hw_cb_read_npu_diag() under eth->datapath_lock, serialize zx279133_pon_hw_cb_flush_offload() and PON HW reinit/soft-reset transactions under np->access -> eth->datapath_lock, linearize TX SKBs before zx279133_pon_hw_tx_vlan_fixup(), keep read-only pon_serdes and pon_bosa sysfs attrs on eth0, move Queue 0 zx279133_omci_prepare()/reclaim() into zx279133-idm.c, and wire OMCI/OAM RX/TX, UOPC/USCH WAN sync, and ACL #164 PON GEM/T-CONT offload."
+    },
+    {
+      "file": "590-sk-9132-l2-hw-bridge.patch",
+      "sha256": "5835818bd7e4a277d2e5b3b08cb716f1fb8eeaf9cbf6dd2ce87fa3f8dd2f9b8e",
+      "bytes": 18864,
+      "what": "Enable hardware L2 UNI<->UNI forwarding across bridged 9132 user ports (paired with baked Phase 3 l2_uni_bridge microcode pass enforcing unconditional ERAM #27 isolation and same-port diagonal drop): split #50 ZCAM ownership between ACL #164 refcounts (users) and DSA bridge FDB ownership (fdb_owned) while guarding zx279133_acl164_has_mac() on entry->users, wire .port_fdb_add/del/dump and an ordered switchdev dynamic FDB notifier with SWITCHDEV_FDB_OFFLOADED in zx279133-switch.c, isolate STP non-forwarding ports in ERAM #27 with FDB flush, and expose #48[0x1b1] lan2lan_pkts / #48[0x196] isolate_drops in debugfs."
     }
   ]
 }

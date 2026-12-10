@@ -293,6 +293,13 @@ MUTATIONS = [
         "0",
         "C-27: ACL #164 hardware policer (PLCR 64..127) and QoS queue override pack bits cleanly and release meter leases",
     ),
+    (
+        "C-28: drop entry->users guard in zx279133_acl164_has_mac",
+        f"{ZTE_ETH}/zx279133-acl164.c",
+        r"ether_addr_equal\(entry->mac,\s*mac\)\s*&&\s*entry->users",
+        "ether_addr_equal(entry->mac, mac)",
+        "C-28: L2 UNI<->UNI hardware bridge isolates #50 FDB ownership from ACL #164 and enforces DSA/STP FDB sync",
+    ),
 ]
 
 

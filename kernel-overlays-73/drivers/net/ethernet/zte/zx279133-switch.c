@@ -646,6 +646,10 @@ struct zx279133_switch {
 	 */
 	u16 bridged_ports;
 	u16 isolated_ports;
+	u16 stp_blocked_ports;
+	struct notifier_block fdb_nb;
+	struct workqueue_struct *fdb_wq;
+	bool fdb_nb_registered;
 	/*
 	 * The lane's PCS, watched.
 	 *
@@ -3358,7 +3362,7 @@ static int zx279133_switch_port_isolate_apply(struct zx279133_switch *priv,
 static int zx279133_switch_port_isolate_sync(struct zx279133_switch *priv,
 					     int port)
 {
-	bool bridged, br_iso;
+	bool bridged, active_bridged, br_iso;
 	u16 vid;
 	int ret;
 
@@ -3366,15 +3370,16 @@ static int zx279133_switch_port_isolate_sync(struct zx279133_switch *priv,
 		return 0;
 
 	bridged = !!(priv->bridged_ports & BIT(port));
+	active_bridged = bridged && !(priv->stp_blocked_ports & BIT(port));
 	br_iso = !!(priv->isolated_ports & BIT(port));
 	vid = ZX279133_RTL8372N_TRANSPORT_VID_BASE + port;
 
-	ret = zx279133_switch_port_isolate_apply(priv, port, !bridged);
+	ret = zx279133_switch_port_isolate_apply(priv, port, !active_bridged);
 	if (ret)
 		return ret;
 
 	ret = zx279133_lan_service_port_br_isolate_set(priv->service, vid,
-						       bridged && br_iso);
+						       active_bridged && br_iso);
 	if (ret)
 		dev_warn(priv->dev,
 			 "failed to set 9132 bridge isolation=%d on DSA port %d (VID %u): %d\n",
@@ -3432,6 +3437,9 @@ static void zx279133_switch_port_bridge_leave(struct dsa_switch *ds, int port,
 
 	priv->bridged_ports &= ~BIT(port);
 	priv->isolated_ports &= ~BIT(port);
+	priv->stp_blocked_ports &= ~BIT(port);
+	zx279133_lan_service_port_fdb_flush(priv->service,
+					    ZX279133_RTL8372N_TRANSPORT_VID_BASE + port);
 	/*
 	 * Unconditionally isolate the port in the 9132 ERAM 0x1b matrix on
 	 * bridge leave so a standalone port (such as a WAN2 uplink) cannot
@@ -3567,6 +3575,11 @@ static int zx279133_switch_port_enable(struct dsa_switch *ds, int port,
  */
 static void zx279133_switch_port_disable(struct dsa_switch *ds, int port)
 {
+	struct zx279133_switch *priv = ds->priv;
+
+	if (zx279133_switch_is_user_port(port))
+		zx279133_lan_service_port_fdb_flush(priv->service,
+						    ZX279133_RTL8372N_TRANSPORT_VID_BASE + port);
 }
 
 /*
@@ -3605,6 +3618,174 @@ static int zx279133_switch_port_vlan_del(struct dsa_switch *ds, int port,
 static void zx279133_switch_port_stp_state_set(struct dsa_switch *ds, int port,
 						u8 state)
 {
+	struct zx279133_switch *priv = ds->priv;
+	bool blocked = (state != BR_STATE_FORWARDING);
+	bool prev_blocked;
+
+	if (!zx279133_switch_is_user_port(port))
+		return;
+
+	prev_blocked = !!(priv->stp_blocked_ports & BIT(port));
+	if (blocked)
+		priv->stp_blocked_ports |= BIT(port);
+	else
+		priv->stp_blocked_ports &= ~BIT(port);
+
+	if (priv->bridged_ports & BIT(port)) {
+		if (blocked)
+			zx279133_lan_service_port_fdb_flush(priv->service,
+							    ZX279133_RTL8372N_TRANSPORT_VID_BASE + port);
+		if (blocked != prev_blocked)
+			zx279133_switch_port_isolate_sync(priv, port);
+	}
+}
+
+struct zx279133_switch_fdb_work {
+	struct work_struct work;
+	struct zx279133_switch *priv;
+	struct net_device *dev;
+	u8 addr[ETH_ALEN];
+	int port;
+	bool add;
+};
+
+static int zx279133_switch_port_fdb_add(struct dsa_switch *ds, int port,
+					const unsigned char *addr, u16 vid,
+					struct dsa_db db)
+{
+	struct zx279133_switch *priv = ds->priv;
+
+	if (port == ZX279133_SWITCH_DSA_CPU_PORT)
+		return 0;
+	if (!zx279133_switch_is_user_port(port))
+		return -EINVAL;
+	if (db.type != DSA_DB_BRIDGE || vid != 0 || !is_unicast_ether_addr(addr))
+		return 0;
+	if (!(priv->bridged_ports & BIT(port)) ||
+	    (priv->stp_blocked_ports & BIT(port)))
+		return 0;
+
+	return zx279133_lan_service_port_fdb_add(priv->service,
+						 ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
+						 addr);
+}
+
+static int zx279133_switch_port_fdb_del(struct dsa_switch *ds, int port,
+					const unsigned char *addr, u16 vid,
+					struct dsa_db db)
+{
+	struct zx279133_switch *priv = ds->priv;
+
+	if (port == ZX279133_SWITCH_DSA_CPU_PORT)
+		return 0;
+	if (!zx279133_switch_is_user_port(port))
+		return -EINVAL;
+	if (db.type != DSA_DB_BRIDGE || vid != 0 || !is_unicast_ether_addr(addr))
+		return 0;
+
+	return zx279133_lan_service_port_fdb_del(priv->service,
+						 ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
+						 addr);
+}
+
+static int zx279133_switch_port_fdb_dump(struct dsa_switch *ds, int port,
+					 dsa_fdb_dump_cb_t *cb, void *data)
+{
+	struct zx279133_switch *priv = ds->priv;
+
+	if (!zx279133_switch_is_user_port(port))
+		return 0;
+
+	return zx279133_lan_service_port_fdb_dump(priv->service,
+						  ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
+						  cb, data);
+}
+
+static void zx279133_switch_fdb_work_fn(struct work_struct *work)
+{
+	struct zx279133_switch_fdb_work *fw =
+		container_of(work, struct zx279133_switch_fdb_work, work);
+	struct zx279133_switch *priv = fw->priv;
+	u16 vid = ZX279133_RTL8372N_TRANSPORT_VID_BASE + fw->port;
+	int ret;
+
+	if (fw->add) {
+		if ((READ_ONCE(priv->bridged_ports) & BIT(fw->port)) &&
+		    !(READ_ONCE(priv->stp_blocked_ports) & BIT(fw->port))) {
+			ret = zx279133_lan_service_port_fdb_add(priv->service,
+								vid, fw->addr);
+			if (!ret) {
+				struct switchdev_notifier_fdb_info info = {};
+
+				info.addr = fw->addr;
+				info.vid = 0;
+				info.offloaded = true;
+				call_switchdev_notifiers(SWITCHDEV_FDB_OFFLOADED,
+							 fw->dev, &info.info, NULL);
+			}
+		}
+	} else {
+		zx279133_lan_service_port_fdb_del(priv->service, vid, fw->addr);
+	}
+
+	dev_put(fw->dev);
+	kfree(fw);
+}
+
+static int zx279133_switch_fdb_event(struct notifier_block *nb,
+				     unsigned long event, void *ptr)
+{
+	struct zx279133_switch *priv =
+		container_of(nb, struct zx279133_switch, fdb_nb);
+	struct switchdev_notifier_fdb_info *fdb_info = ptr;
+	struct net_device *dev;
+	struct zx279133_switch_fdb_work *fw;
+	int port, found = -1;
+
+	if (event != SWITCHDEV_FDB_ADD_TO_DEVICE &&
+	    event != SWITCHDEV_FDB_DEL_TO_DEVICE)
+		return NOTIFY_DONE;
+	if (!priv->ds || !priv->fdb_wq)
+		return NOTIFY_DONE;
+	if (!switchdev_fdb_is_dynamically_learned(fdb_info) ||
+	    fdb_info->is_local || fdb_info->vid != 0 ||
+	    !is_unicast_ether_addr(fdb_info->addr))
+		return NOTIFY_DONE;
+
+	dev = switchdev_notifier_info_to_dev(&fdb_info->info);
+	for (port = ZX279133_SWITCH_DSA_PORT_MIN;
+	     port <= ZX279133_SWITCH_DSA_PORT_MAX; port++) {
+		struct dsa_port *dp = dsa_to_port(priv->ds, port);
+
+		if (dp && dp->user == dev) {
+			found = port;
+			break;
+		}
+	}
+	if (found < 0)
+		return NOTIFY_DONE;
+
+	if (event == SWITCHDEV_FDB_ADD_TO_DEVICE &&
+	    (!(READ_ONCE(priv->bridged_ports) & BIT(found)) ||
+	     (READ_ONCE(priv->stp_blocked_ports) & BIT(found))))
+		return NOTIFY_DONE;
+
+	fw = kzalloc(sizeof(*fw), GFP_ATOMIC);
+	if (!fw)
+		return NOTIFY_DONE;
+
+	INIT_WORK(&fw->work, zx279133_switch_fdb_work_fn);
+	fw->priv = priv;
+	fw->dev = dev;
+	ether_addr_copy(fw->addr, fdb_info->addr);
+	fw->port = found;
+	fw->add = (event == SWITCHDEV_FDB_ADD_TO_DEVICE);
+	dev_hold(dev);
+	if (!queue_work(priv->fdb_wq, &fw->work)) {
+		dev_put(dev);
+		kfree(fw);
+	}
+	return NOTIFY_DONE;
 }
 
 /*
@@ -3907,6 +4088,21 @@ static int zx279133_switch_setup(struct dsa_switch *ds)
 	     port <= ZX279133_SWITCH_DSA_PORT_MAX; port++)
 		zx279133_switch_port_isolate_sync(priv, port);
 
+	priv->fdb_wq = alloc_ordered_workqueue("sk9132-fdb", 0);
+	if (!priv->fdb_wq) {
+		dev_warn(ds->dev, "failed to allocate 9132 FDB sync workqueue\n");
+	} else {
+		priv->fdb_nb.notifier_call = zx279133_switch_fdb_event;
+		ret = register_switchdev_notifier(&priv->fdb_nb);
+		if (ret) {
+			dev_warn(ds->dev, "failed to register 9132 FDB notifier: %d\n", ret);
+			destroy_workqueue(priv->fdb_wq);
+			priv->fdb_wq = NULL;
+		} else {
+			priv->fdb_nb_registered = true;
+		}
+	}
+
 	dev_info(ds->dev,
 		 "the 9132 is serving: the jacks are the 9132's UNI ports %u..%u (DSA ports %u..%u), the 2.5G jack is the outerphy port %u (DSA port %u), the CPU port is %u and the transport VIDs are %u..%u\n",
 		 ZX279133_SWITCH_UNI_PORT_MIN, ZX279133_SWITCH_UNI_PORT_MAX,
@@ -3924,6 +4120,20 @@ static int zx279133_switch_setup(struct dsa_switch *ds)
 static void zx279133_switch_teardown(struct dsa_switch *ds)
 {
 	struct zx279133_switch *priv = ds->priv;
+	int port;
+
+	if (priv->fdb_nb_registered) {
+		unregister_switchdev_notifier(&priv->fdb_nb);
+		priv->fdb_nb_registered = false;
+	}
+	if (priv->fdb_wq) {
+		destroy_workqueue(priv->fdb_wq);
+		priv->fdb_wq = NULL;
+	}
+	for (port = ZX279133_SWITCH_DSA_PORT_MIN;
+	     port <= ZX279133_SWITCH_DSA_PORT_MAX; port++)
+		zx279133_lan_service_port_fdb_flush(priv->service,
+						    ZX279133_RTL8372N_TRANSPORT_VID_BASE + port);
 
 	zx279133_switch_mdio_teardown(priv);
 
@@ -3944,6 +4154,9 @@ static const struct dsa_switch_ops zx279133_switch_dsa_ops = {
 	.port_vlan_add = zx279133_switch_port_vlan_add,
 	.port_vlan_del = zx279133_switch_port_vlan_del,
 	.port_stp_state_set = zx279133_switch_port_stp_state_set,
+	.port_fdb_add = zx279133_switch_port_fdb_add,
+	.port_fdb_del = zx279133_switch_port_fdb_del,
+	.port_fdb_dump = zx279133_switch_port_fdb_dump,
 	.phylink_get_caps = zx279133_switch_phylink_get_caps,
 	.phylink_fixed_state = zx279133_switch_phylink_fixed_state,
 };

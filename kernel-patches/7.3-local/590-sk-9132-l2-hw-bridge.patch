@@ -1,0 +1,624 @@
+From: SK-D840N <sk-d840n@local>
+Subject: [PATCH] net: zx279133: expose #50 MAC table FDB offload for L2 UNI<->UNI bridging
+
+Enable hardware L2 UNI<->UNI forwarding across bridged 9132 user ports on
+SK-D840N (paired with the baked Phase 3 l2_uni_bridge microcode pass and
+DSA FDB wiring in the board overlay zx279133-switch.c):
+
+- Split #50 ZCAM MAC table ownership in zx279133-acl164.{c,h} between
+  ACL #164 flow refcounts (users) and DSA bridge FDB ownership (fdb_owned),
+  so neither subsystem clobbers the other and L2-bridge-only FDB entries do
+  not trigger spurious L3 topology resets via zx279133_acl164_has_mac().
+- Expose port_fdb_add/del/flush/dump through zx279133_lan_service_ops in
+  zx279133-lan.h and zx279133-netdev.c (mapping transport VIDs 59..63 to
+  PPU ports 1..5 under datapath_lock, with unlocked snapshot dump).
+- Report #48[0x1b1] (lan2lan_pkts) and #48[0x196] (isolate_drops) plus
+  per-entry fdb ownership in /sys/kernel/debug/zx279133-acl164.
+
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-acl164.c b/drivers/net/ethernet/zte/zx279133-acl164.c
+--- a/drivers/net/ethernet/zte/zx279133-acl164.c
++++ b/drivers/net/ethernet/zte/zx279133-acl164.c
+@@ -27,6 +27,7 @@
+ 
+ #include "zx279133.h"
+ #include "zx279133-acl164.h"
++#include "zx279133-mcode-gen.h"
+ 
+ #define ZX279133_SE_ALG_WR_DONE		0x50000
+ #define ZX279133_SE_ALG_WR_CMD		0x50004
+@@ -70,6 +71,7 @@
+ 	u8 zcell;
+ 	u8 zaddr;
+ 	unsigned int users;
++	bool fdb_owned;
+ };
+ 
+ struct zx279133_acl164_rule {
+@@ -288,7 +290,7 @@
+ 	if (st && READ_ONCE(st->initialized)) {
+ 		spin_lock_irqsave(&st->mac50_lock, flags);
+ 		list_for_each_entry(entry, &st->mac50_list, node) {
+-			if (ether_addr_equal(entry->mac, mac)) {
++			if (ether_addr_equal(entry->mac, mac) && entry->users) {
+ 				found = true;
+ 				break;
+ 			}
+@@ -658,36 +660,263 @@
+ 	return 0;
+ }
+ 
+-static int zx279133_acl164_mac50_del_locked(struct zx279133_acl164_state *st,
+-					    const u8 mac[ETH_ALEN])
++static int zx279133_acl164_mac50_remove_locked(struct zx279133_acl164_state *st,
++					       struct zx279133_acl164_mac50 *entry)
+ {
+ 	static const u32 zeros[4] = {};
+-	struct zx279133_acl164_mac50 *entry;
+ 	unsigned long flags;
+ 	int ret;
+ 
++	ret = zx279133_acl164_zcam_write(st->eth, entry->zblock,
++					 entry->zcell, entry->zaddr,
++					 zeros, 4);
++	if (ret)
++		return ret;
++	zx279133_acl164_zcam_free(st, entry->zblock, entry->zcell,
++				  entry->zaddr);
++	spin_lock_irqsave(&st->mac50_lock, flags);
++	list_del(&entry->node);
++	spin_unlock_irqrestore(&st->mac50_lock, flags);
++	kfree(entry);
++	return 0;
++}
++
++static int zx279133_acl164_mac50_del_locked(struct zx279133_acl164_state *st,
++					    const u8 mac[ETH_ALEN])
++{
++	struct zx279133_acl164_mac50 *entry;
++
+ 	list_for_each_entry(entry, &st->mac50_list, node) {
+ 		if (!ether_addr_equal(entry->mac, mac))
+ 			continue;
++		if (!entry->users)
++			return -ENOENT;
+ 		if (entry->users > 1) {
+ 			entry->users--;
+ 			return 0;
+ 		}
+-		ret = zx279133_acl164_zcam_write(st->eth, entry->zblock,
+-						 entry->zcell, entry->zaddr,
+-						 zeros, 4);
+-		if (ret)
+-			return ret;
++		if (entry->fdb_owned) {
++			entry->users = 0;
++			return 0;
++		}
++		return zx279133_acl164_mac50_remove_locked(st, entry);
++	}
++
++	return -ENOENT;
++}
++
++static int zx279133_acl164_mac50_fdb_add_locked(struct zx279133_acl164_state *st,
++						const u8 mac[ETH_ALEN], u8 port)
++{
++	u8 hash_input[ZX279133_ACL164_HASH_INPUT_LEN] = {};
++	struct zx279133_acl164_mac50 *entry;
++	struct zx279133_acl164_rule *rule, *rnext;
++	unsigned long flags;
++	u32 w[4];
++	int ret;
++
++	if (!is_valid_ether_addr(mac) || port > 63)
++		return -EINVAL;
++
++	list_for_each_entry(entry, &st->mac50_list, node) {
++		if (!ether_addr_equal(entry->mac, mac))
++			continue;
++		if (entry->port != port) {
++			u8 old_port = entry->port;
++
++			zx279133_acl164_mac50_build(w, mac, port);
++			ret = zx279133_acl164_zcam_write(st->eth, entry->zblock,
++							 entry->zcell,
++							 entry->zaddr, w, 4);
++			if (ret)
++				return ret;
++			entry->port = port;
++			st->mac50_moves++;
++			list_for_each_entry_safe(rule, rnext, &st->rule_list, node) {
++				if (rule->spec.rewrite_dmac &&
++				    rule->spec.out_port == old_port &&
++				    ether_addr_equal(rule->spec.new_dmac, mac))
++					zx279133_acl164_rule_remove_locked(st, rule,
++									    true,
++									    NULL, NULL);
++			}
++		}
++		entry->fdb_owned = true;
++		return 0;
++	}
++
++	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
++	if (!entry)
++		return -ENOMEM;
++
++	hash_input[3] = mac[5];
++	hash_input[4] = mac[4];
++	hash_input[5] = mac[3];
++	hash_input[6] = mac[2];
++	hash_input[7] = mac[1];
++	hash_input[8] = mac[0];
++
++	ret = zx279133_acl164_zcam_alloc_range(st, hash_input, 0, 1,
++					       &entry->zblock, &entry->zcell,
++					       &entry->zaddr);
++	if (ret == -ENOSPC)
++		ret = zx279133_acl164_zcam_alloc_range(st, hash_input, 2, 3,
++						       &entry->zblock,
++						       &entry->zcell,
++						       &entry->zaddr);
++	if (ret) {
++		kfree(entry);
++		return ret;
++	}
++
++	zx279133_acl164_mac50_build(w, mac, port);
++	ret = zx279133_acl164_zcam_write(st->eth, entry->zblock, entry->zcell,
++					 entry->zaddr, w, 4);
++	if (ret) {
+ 		zx279133_acl164_zcam_free(st, entry->zblock, entry->zcell,
+ 					  entry->zaddr);
+-		spin_lock_irqsave(&st->mac50_lock, flags);
+-		list_del(&entry->node);
+-		spin_unlock_irqrestore(&st->mac50_lock, flags);
+ 		kfree(entry);
++		return ret;
++	}
++
++	ether_addr_copy(entry->mac, mac);
++	entry->port = port;
++	entry->users = 0;
++	entry->fdb_owned = true;
++	spin_lock_irqsave(&st->mac50_lock, flags);
++	list_add_tail(&entry->node, &st->mac50_list);
++	spin_unlock_irqrestore(&st->mac50_lock, flags);
++	return 0;
++}
++
++static int zx279133_acl164_mac50_fdb_del_locked(struct zx279133_acl164_state *st,
++						const u8 mac[ETH_ALEN], u8 port)
++{
++	struct zx279133_acl164_mac50 *entry;
++
++	list_for_each_entry(entry, &st->mac50_list, node) {
++		if (!ether_addr_equal(entry->mac, mac))
++			continue;
++		if (!entry->fdb_owned || entry->port != port)
++			return 0;
++		entry->fdb_owned = false;
++		if (entry->users)
++			return 0;
++		return zx279133_acl164_mac50_remove_locked(st, entry);
++	}
++	return 0;
++}
++
++int zx279133_acl164_mac50_fdb_add(struct zx279133_eth *eth,
++				  const u8 mac[ETH_ALEN], u8 port)
++{
++	struct zx279133_acl164_state *st;
++	int ret;
++
++	if (!ZX279133_MCODE_FEAT_L2_UNI_BRIDGE ||
++	    !zx279133_acl164_eth_active(eth) || !eth->acl164)
++		return -EOPNOTSUPP;
++	st = eth->acl164;
++	mutex_lock(&st->lock);
++	if (!st->initialized) {
++		mutex_unlock(&st->lock);
++		return -ENETDOWN;
++	}
++	ret = zx279133_acl164_mac50_fdb_add_locked(st, mac, port);
++	mutex_unlock(&st->lock);
++	return ret;
++}
++
++int zx279133_acl164_mac50_fdb_del(struct zx279133_eth *eth,
++				  const u8 mac[ETH_ALEN], u8 port)
++{
++	struct zx279133_acl164_state *st;
++	int ret;
++
++	if (!ZX279133_MCODE_FEAT_L2_UNI_BRIDGE ||
++	    !zx279133_acl164_eth_active(eth) || !eth->acl164)
++		return -EOPNOTSUPP;
++	st = eth->acl164;
++	mutex_lock(&st->lock);
++	if (!st->initialized) {
++		mutex_unlock(&st->lock);
++		return -ENETDOWN;
++	}
++	ret = zx279133_acl164_mac50_fdb_del_locked(st, mac, port);
++	mutex_unlock(&st->lock);
++	return ret;
++}
++
++int zx279133_acl164_mac50_fdb_flush_port(struct zx279133_eth *eth, u8 port)
++{
++	struct zx279133_acl164_state *st;
++	struct zx279133_acl164_mac50 *entry, *next;
++	int ret = 0, r;
++
++	if (!ZX279133_MCODE_FEAT_L2_UNI_BRIDGE ||
++	    !zx279133_acl164_eth_active(eth) || !eth->acl164)
++		return 0;
++	st = eth->acl164;
++	mutex_lock(&st->lock);
++	if (!st->initialized) {
++		mutex_unlock(&st->lock);
++		return 0;
++	}
++	list_for_each_entry_safe(entry, next, &st->mac50_list, node) {
++		if (!entry->fdb_owned || entry->port != port)
++			continue;
++		entry->fdb_owned = false;
++		if (entry->users)
++			continue;
++		r = zx279133_acl164_mac50_remove_locked(st, entry);
++		if (r && !ret)
++			ret = r;
++	}
++	mutex_unlock(&st->lock);
++	return ret;
++}
++
++int zx279133_acl164_mac50_fdb_dump(struct zx279133_eth *eth, u8 port,
++				   int (*cb)(const unsigned char *addr,
++					     u16 vid, bool is_static,
++					     void *data),
++				   void *data)
++{
++	struct zx279133_acl164_state *st;
++	struct zx279133_acl164_mac50 *entry;
++	u8 (*macs)[ETH_ALEN] = NULL;
++	unsigned int count = 0, i = 0;
++	int ret = 0;
++
++	if (!ZX279133_MCODE_FEAT_L2_UNI_BRIDGE ||
++	    !zx279133_acl164_eth_active(eth) || !eth->acl164)
+ 		return 0;
++	st = eth->acl164;
++	mutex_lock(&st->lock);
++	if (st->initialized) {
++		list_for_each_entry(entry, &st->mac50_list, node)
++			if (entry->fdb_owned && entry->port == port)
++				count++;
++		if (count) {
++			macs = kmalloc_array(count, sizeof(*macs), GFP_KERNEL);
++			if (!macs) {
++				mutex_unlock(&st->lock);
++				return -ENOMEM;
++			}
++			list_for_each_entry(entry, &st->mac50_list, node)
++				if (entry->fdb_owned && entry->port == port && i < count)
++					ether_addr_copy(macs[i++], entry->mac);
++		}
+ 	}
++	mutex_unlock(&st->lock);
+ 
+-	return -ENOENT;
++	for (count = 0; count < i; count++) {
++		ret = cb(macs[count], 0, false, data);
++		if (ret)
++			break;
++	}
++	kfree(macs);
++	return ret;
+ }
+ 
+ int zx279133_acl164_mac50_add(struct zx279133_eth *eth,
+@@ -1654,7 +1883,7 @@
+ }
+ 
+ static int zx279133_acl164_flush_locked(struct zx279133_acl164_state *st,
+-					bool hw_clear)
++					bool hw_clear, bool flush_fdb)
+ {
+ 	static const u32 zeros4[4] = {};
+ 	struct zx279133_acl164_rule *rule, *rnext;
+@@ -1669,6 +1898,10 @@
+ 			ret = r;
+ 	}
+ 	list_for_each_entry_safe(mac, mnext, &st->mac50_list, node) {
++		if (!flush_fdb && mac->fdb_owned) {
++			mac->users = 0;
++			continue;
++		}
+ 		if (hw_clear) {
+ 			r = zx279133_acl164_zcam_write(st->eth, mac->zblock,
+ 						       mac->zcell, mac->zaddr,
+@@ -1786,7 +2019,7 @@
+ 	st = eth->acl164;
+ 	mutex_lock(&st->lock);
+ 	ret = zx279133_acl164_flush_locked(st, eth->hardware_prepared &&
+-					       st->initialized);
++					       st->initialized, false);
+ 	mutex_unlock(&st->lock);
+ 	return ret;
+ }
+@@ -2004,7 +2237,7 @@
+ 	mutex_lock(&st->lock);
+ 	if (st->initialized) {
+ 		/* Re-entry while active: clear live hardware tables first. */
+-		ret = zx279133_acl164_flush_locked(st, true);
++		ret = zx279133_acl164_flush_locked(st, true, true);
+ 		if (ret) {
+ 			mutex_unlock(&st->lock);
+ 			dev_err(eth->dev,
+@@ -2014,7 +2247,7 @@
+ 		}
+ 	} else {
+ 		/* Hardware was freshly initialized; drop any prior shadows. */
+-		zx279133_acl164_flush_locked(st, false);
++		zx279133_acl164_flush_locked(st, false, true);
+ 	}
+ 	zx279133_acl164_clear_shadows_locked(st);
+ 
+@@ -2050,9 +2283,9 @@
+ 
+ 	mutex_lock(&st->lock);
+ 	if (eth->hardware_prepared)
+-		zx279133_acl164_flush_locked(st, true);
++		zx279133_acl164_flush_locked(st, true, true);
+ 	/* Ensure all software shadows are released before NP reset completes. */
+-	zx279133_acl164_flush_locked(st, false);
++	zx279133_acl164_flush_locked(st, false, true);
+ 	zx279133_acl164_clear_shadows_locked(st);
+ 	WRITE_ONCE(st->initialized, false);
+ 	mutex_unlock(&st->lock);
+@@ -2072,7 +2305,7 @@
+ 	synchronize_rcu();
+ 
+ 	mutex_lock(&st->lock);
+-	zx279133_acl164_flush_locked(st, false);
++	zx279133_acl164_flush_locked(st, false, true);
+ 	zx279133_acl164_clear_shadows_locked(st);
+ 	WRITE_ONCE(st->initialized, false);
+ 	mutex_unlock(&st->lock);
+@@ -2170,11 +2403,20 @@
+ 		   bitmap_weight(st->pppoe_used, ZX279133_ACL164_PPPOE_DEPTH),
+ 		   st->mac50_moves);
+ 
++	if (eth->hardware_prepared && st->initialized) {
++		u32 lan2lan = 0, iso_drop = 0;
++
++		zx279133_acl164_stat48_read(eth, 0x1b1, &lan2lan);
++		zx279133_acl164_stat48_read(eth, 0x196, &iso_drop);
++		seq_printf(s, "l2_bridge: feat=%u lan2lan_pkts=%u isolate_drops=%u\n",
++			   ZX279133_MCODE_FEAT_L2_UNI_BRIDGE, lan2lan, iso_drop);
++	}
++
+ 	seq_puts(s, "\n[mac50]\n");
+ 	list_for_each_entry(mac, &st->mac50_list, node) {
+-		seq_printf(s, "  mac=%pM port=%u zcam=%u/%u/%u users=%u\n",
++		seq_printf(s, "  mac=%pM port=%u zcam=%u/%u/%u users=%u fdb=%u\n",
+ 			   mac->mac, mac->port, mac->zblock, mac->zcell,
+-			   mac->zaddr, mac->users);
++			   mac->zaddr, mac->users, mac->fdb_owned ? 1U : 0U);
+ 	}
+ 
+ 	seq_puts(s, "\n[acl164_rules]\n");
+@@ -2521,7 +2763,7 @@
+ 			scnprintf(st->last_msg, sizeof(st->last_msg),
+ 				  "del id=%u ok", rule_id);
+ 	} else if (!strcmp(tok[0], "flush") && ntok == 1) {
+-		ret = zx279133_acl164_flush_locked(st, st->initialized);
++		ret = zx279133_acl164_flush_locked(st, st->initialized, true);
+ 		if (!ret)
+ 			scnprintf(st->last_msg, sizeof(st->last_msg), "flush ok");
+ 	} else if (!strcmp(tok[0], "stat48") && ntok == 2) {
+diff --git a/drivers/net/ethernet/zte/zx279133-acl164.h b/drivers/net/ethernet/zte/zx279133-acl164.h
+--- a/drivers/net/ethernet/zte/zx279133-acl164.h
++++ b/drivers/net/ethernet/zte/zx279133-acl164.h
+@@ -174,6 +174,16 @@
+ 			      const u8 mac[ETH_ALEN], u8 port);
+ int zx279133_acl164_mac50_del(struct zx279133_eth *eth,
+ 			      const u8 mac[ETH_ALEN]);
++int zx279133_acl164_mac50_fdb_add(struct zx279133_eth *eth,
++				  const u8 mac[ETH_ALEN], u8 port);
++int zx279133_acl164_mac50_fdb_del(struct zx279133_eth *eth,
++				  const u8 mac[ETH_ALEN], u8 port);
++int zx279133_acl164_mac50_fdb_flush_port(struct zx279133_eth *eth, u8 port);
++int zx279133_acl164_mac50_fdb_dump(struct zx279133_eth *eth, u8 port,
++				   int (*cb)(const unsigned char *addr,
++					     u16 vid, bool is_static,
++					     void *data),
++				   void *data);
+ int zx279133_acl164_stat48_read(struct zx279133_eth *eth, u16 idx, u32 *val);
+ int zx279133_acl164_stat49_read(struct zx279133_eth *eth, u16 idx,
+ 				u64 *packets, u64 *bytes);
+diff --git a/drivers/net/ethernet/zte/zx279133-lan.h b/drivers/net/ethernet/zte/zx279133-lan.h
+--- a/drivers/net/ethernet/zte/zx279133-lan.h
++++ b/drivers/net/ethernet/zte/zx279133-lan.h
+@@ -78,6 +78,15 @@
+ 				   u16 vid, bool isolated);
+ 	int (*vlan_sync)(struct zx279133_lan_service *service,
+ 			 const unsigned long *vids);
++	int (*port_fdb_add)(struct zx279133_lan_service *service, u16 vid,
++			    const unsigned char *addr);
++	int (*port_fdb_del)(struct zx279133_lan_service *service, u16 vid,
++			    const unsigned char *addr);
++	int (*port_fdb_flush)(struct zx279133_lan_service *service, u16 vid);
++	int (*port_fdb_dump)(struct zx279133_lan_service *service, u16 vid,
++			     int (*cb)(const unsigned char *addr, u16 vid,
++				       bool is_static, void *data),
++			     void *data);
+ };
+ 
+ struct zx279133_lan_service {
+@@ -282,6 +291,46 @@
+ 		service->ops->netdev_set_rx_mode(service, ndev);
+ }
+ 
++static inline int
++zx279133_lan_service_port_fdb_add(struct zx279133_lan_service *service,
++				  u16 vid, const unsigned char *addr)
++{
++	if (!service->ops->port_fdb_add)
++		return -EOPNOTSUPP;
++	return service->ops->port_fdb_add(service, vid, addr);
++}
++
++static inline int
++zx279133_lan_service_port_fdb_del(struct zx279133_lan_service *service,
++				  u16 vid, const unsigned char *addr)
++{
++	if (!service->ops->port_fdb_del)
++		return -EOPNOTSUPP;
++	return service->ops->port_fdb_del(service, vid, addr);
++}
++
++static inline int
++zx279133_lan_service_port_fdb_flush(struct zx279133_lan_service *service,
++				    u16 vid)
++{
++	if (!service->ops->port_fdb_flush)
++		return 0;
++	return service->ops->port_fdb_flush(service, vid);
++}
++
++static inline int
++zx279133_lan_service_port_fdb_dump(struct zx279133_lan_service *service,
++				   u16 vid,
++				   int (*cb)(const unsigned char *addr,
++					     u16 vid, bool is_static,
++					     void *data),
++				   void *data)
++{
++	if (!service->ops->port_fdb_dump)
++		return 0;
++	return service->ops->port_fdb_dump(service, vid, cb, data);
++}
++
+ static inline void
+ zx279133_fill_netdev_stats64(struct net_device *ndev,
+ 			     const struct zx279133_netdev_stats *sw_stats,
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -22,6 +22,7 @@
+ 
+ #include "zx279133-9132.h"
+ #include "zx279133.h"
++#include "zx279133-acl164.h"
+ #include "zx279133-lan.h"
+ 
+ static void zx279133_tx_recovery_work(struct work_struct *work);
+@@ -2827,6 +2828,95 @@
+ 	return zx279133_vlan_config_sync(zx279133_lan_service_to_eth(service), vids);
+ }
+ 
++static int zx279133_lan_vid_to_ppu(u16 vid, u8 *ppu)
++{
++	if (vid < ZX279133_LAN_TRANSPORT_VID_MIN ||
++	    vid > ZX279133_LAN_TRANSPORT_VID_MAX)
++		return -EINVAL;
++	*ppu = vid - (ZX279133_LAN_TRANSPORT_VID_MIN -
++		      ZX279133_9132_UNI_PPU_FIRST);
++	return 0;
++}
++
++static int zx279133_lan_port_fdb_add(struct zx279133_lan_service *service,
++				     u16 vid, const unsigned char *addr)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++	u8 ppu;
++	int ret;
++
++	ret = zx279133_lan_vid_to_ppu(vid, &ppu);
++	if (ret)
++		return ret;
++
++	mutex_lock(&eth->datapath_lock);
++	if (!eth->hardware_prepared)
++		ret = -ENETDOWN;
++	else
++		ret = zx279133_acl164_mac50_fdb_add(eth, addr, ppu);
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
++static int zx279133_lan_port_fdb_del(struct zx279133_lan_service *service,
++				     u16 vid, const unsigned char *addr)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++	u8 ppu;
++	int ret;
++
++	ret = zx279133_lan_vid_to_ppu(vid, &ppu);
++	if (ret)
++		return ret;
++
++	mutex_lock(&eth->datapath_lock);
++	if (!eth->hardware_prepared)
++		ret = 0;
++	else
++		ret = zx279133_acl164_mac50_fdb_del(eth, addr, ppu);
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
++static int zx279133_lan_port_fdb_flush(struct zx279133_lan_service *service,
++				       u16 vid)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++	u8 ppu;
++	int ret;
++
++	ret = zx279133_lan_vid_to_ppu(vid, &ppu);
++	if (ret)
++		return ret;
++
++	mutex_lock(&eth->datapath_lock);
++	if (!eth->hardware_prepared)
++		ret = 0;
++	else
++		ret = zx279133_acl164_mac50_fdb_flush_port(eth, ppu);
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
++static int zx279133_lan_port_fdb_dump(struct zx279133_lan_service *service,
++				      u16 vid,
++				      int (*cb)(const unsigned char *addr,
++						u16 vid, bool is_static,
++						void *data),
++				      void *data)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++	u8 ppu;
++	int ret;
++
++	ret = zx279133_lan_vid_to_ppu(vid, &ppu);
++	if (ret)
++		return ret;
++
++	/* Snapshot occurs under st->lock inside fdb_dump; callback runs unlocked. */
++	return zx279133_acl164_mac50_fdb_dump(eth, ppu, cb, data);
++}
++
+ const struct zx279133_lan_service_ops zx279133_lan_service_ops = {
+ 	.control_begin = zx279133_lan_control_begin,
+ 	.control_end = zx279133_lan_control_end,
+@@ -2856,4 +2946,8 @@
+ 	.port_isolate_set = zx279133_lan_port_isolate_set,
+ 	.port_br_isolate_set = zx279133_lan_port_br_isolate_set,
+ 	.vlan_sync = zx279133_lan_vlan_sync,
++	.port_fdb_add = zx279133_lan_port_fdb_add,
++	.port_fdb_del = zx279133_lan_port_fdb_del,
++	.port_fdb_flush = zx279133_lan_port_fdb_flush,
++	.port_fdb_dump = zx279133_lan_port_fdb_dump,
+ };

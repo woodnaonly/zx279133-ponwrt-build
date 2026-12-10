@@ -78,6 +78,7 @@ def render_c_header(
     tcp_ctrl_guard = 1 if feats.get("acl164_tcp_ctrl_guard") else 0
     zero_hazards = 1 if feats.get("zero_hazards") else 0
     strip_debug_stats = 1 if feats.get("strip_debug_stats") else 0
+    l2_uni_bridge = 1 if feats.get("l2_uni_bridge") else 0
     passes_str = ",".join(prog.applied_passes) if prog.applied_passes else "none"
     return (
         "/* SPDX-License-Identifier: GPL-2.0-only */\n"
@@ -109,6 +110,7 @@ def render_c_header(
         f"#define ZX279133_MCODE_FEAT_TCP_CTRL_GUARD\t{tcp_ctrl_guard}U\n"
         f"#define ZX279133_MCODE_FEAT_ZERO_HAZARDS\t{zero_hazards}U\n"
         f"#define ZX279133_MCODE_FEAT_STRIP_DEBUG_STATS\t{strip_debug_stats}U\n"
+        f"#define ZX279133_MCODE_FEAT_L2_UNI_BRIDGE\t{l2_uni_bridge}U\n"
         f"#define ZX279133_MCODE_PASSES_STR\t\t\"{passes_str}\"\n"
         "\n"
         "#endif /* _ZX279133_MCODE_GEN_H */\n"

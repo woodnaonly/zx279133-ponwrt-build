@@ -828,6 +828,35 @@ def check_tree(tree: Path, report: Report):
         f"meter={c27_meter_ok} pack={c27_pack_ok} offload={c27_offload_ok}",
     )
 
+    # C-28: Phase 3 L2 UNI<->UNI hardware bridge #50 dual ownership, DSA FDB sync, and STP isolation
+    has_mac_fn = extract_function(acl164, "zx279133_acl164_has_mac")
+    fdb_add_fn = extract_function(acl164, "zx279133_acl164_mac50_fdb_add")
+    sw_fdb_evt_fn = extract_function(switch_c, "zx279133_switch_fdb_event")
+    sw_stp_fn = extract_function(switch_c, "zx279133_switch_port_stp_state_set")
+    c28_acl_ok = (
+        has_mac_fn is not None
+        and "entry->users" in has_mac_fn
+        and fdb_add_fn is not None
+        and "ZX279133_MCODE_FEAT_L2_UNI_BRIDGE" in fdb_add_fn
+        and "fdb_owned" in acl164_code
+    )
+    switch_code = strip_c_comments(switch_c)
+    c28_sw_ok = (
+        ".port_fdb_add" in switch_code
+        and ".port_fdb_del" in switch_code
+        and ".port_fdb_dump" in switch_code
+        and sw_fdb_evt_fn is not None
+        and "SWITCHDEV_FDB_ADD_TO_DEVICE" in sw_fdb_evt_fn
+        and sw_stp_fn is not None
+        and "BR_STATE_FORWARDING" in sw_stp_fn
+        and "zx279133_lan_service_port_fdb_flush(" in sw_stp_fn
+    )
+    report.require(
+        c28_acl_ok and c28_sw_ok,
+        "C-28: L2 UNI<->UNI hardware bridge isolates #50 FDB ownership from ACL #164 and enforces DSA/STP FDB sync",
+        f"acl_mac50={c28_acl_ok} switch_fdb={c28_sw_ok}",
+    )
+
 
 def check_repo(repo: Path, report: Report):
     overlay_dts = repo / OVERLAY_ROOT / BOARD_DTS
@@ -875,7 +904,7 @@ def main(argv=None) -> int:
     if args.repo is not None:
         check_repo(args.repo, report)
 
-    write_summary(report, "ZX279133 NPU hardening invariants (C-01..C-27)",
+    write_summary(report, "ZX279133 NPU hardening invariants (C-01..C-28)",
                   tree_fingerprint(tree, TREE_FILES))
 
     if report.failures:

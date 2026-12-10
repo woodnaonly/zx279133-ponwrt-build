@@ -81,6 +81,7 @@ def resolve_passes(
 # Import pass modules so they self-register in deterministic execution order.
 from . import phase1 as _phase1  # noqa: E402, F401
 from . import phase2 as _phase2  # noqa: E402, F401
+from . import phase3 as _phase3  # noqa: E402, F401
 
 
 @register_pass(
