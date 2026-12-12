@@ -55,3 +55,27 @@ GUEST_TEST_STATUS=0。这只是软件栈启动检查，并不代表任一流量�
 * [Honk v0.1.0-beta.7](https://github.com/daeuniverse/honk/releases/tag/v0.1.0-beta.7)
   官方 x86_64 musl stock-native-api，其签发版本对应源码 f7415d0ac505e330cf22bda562719d396e6b9a26；
   assets.sha256 固定发布页 SHA256SUMS 中该压缩包的哈希。
+
+## 可选 QUIC v1 端到端用例
+
+仅适用于带有 SOCKS5 本地回环夹具和 sk-honk-tun 侧车的入站用例，**不放入 smoke**。
+在该用例已生成 test.sh 与 echo-sk 的目录上追加一个静态测试程序：
+
+```sh
+tools/sk-honk-vm/quic/build.sh /path/to/guest-case
+tools/sk-honk-vm/run.sh /path/to/guest-case /path/to/sk-honk-tun
+```
+
+构建使用 Go 1.24.4（Debian 13 的 golang-1.24-go 与 golang-1.24-src），首次编译需取
+go.mod / go.sum 固定的模块；已有模块缓存可加 GOPROXY=off。不会在来宾联网获取任何内容。
+测试只在带 sk_honk_test=1 的隔离来宾内运行，不加入路由器固件。quic-go v0.54.1
+仅用作离线测试依赖，使用单一客户端 UDP 源端口 45123，关闭路径 MTU 探测，
+不暴露 UDP 分段卸载接口。发往 1.1.1.1:443 的合成目的地址只能经测试命名空间中的
+精确规则到达本地夹具；没有外部网卡。SOCKS5 夹具按固定目标把 QUIC 数据送到
+127.0.0.1:5443，不提供通用转发。
+
+服务端临时生成 Ed25519 密钥，只有其公开证书写入来宾内存盘。客户端正常验证 TLS 1.3、
+honk.test 主机名和本次运行的叶证书，要求 QUIC v1 与 sk-honk-lab/1 ALPN。
+客户端对比同一条双向 QUIC 流返回的 8192 个随机字节，服务器须收到客户端确认。
+成功标记为 QUIC_CLIENT_PASS、QUIC_SERVER_PASS，以及外层测试通过。这个用例是
+QUIC 传输层验证，不是 HTTP/3、互联网吞吐测试或硬件加速验证。
