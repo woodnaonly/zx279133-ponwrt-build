@@ -655,12 +655,12 @@ if [ "${SK_HONK:-0}" != 0 ]; then
 	skd840n_honk_seed "$KVER_SERIES" "$MODE"
 fi
 make defconfig
-if [ "${SK_HONK:-0}" != 0 ]; then
-	skd840n_honk_resolved
-fi
 skd840n_pin_offload_build_config .config "$OFFLOAD_PROFILE"
 skd840n_pin_kernel_size .config KERNEL_
 skd840n_check_theme_config .config
+if [ "${SK_HONK:-0}" != 0 ]; then
+	skd840n_honk_resolved
+fi
 for package in kmod-mtd-rw kmod-gpio-button-hotplug sk-layout-check libfdt zte-pon-tools luci-app-sk-d840n-pon luci-mod-system luci-theme-argon luci-i18n-base-zh-cn luci-i18n-argon-config-zh-cn firewall4 luci-app-firewall luci-i18n-firewall-zh-cn rpcd-mod-ucode ucode-mod-fs; do
 	grep -qx "CONFIG_PACKAGE_$package=y" .config || {
 		echo "Required ONU/firewall package lost after defconfig: $package" >&2; exit 1;
