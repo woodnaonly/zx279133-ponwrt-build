@@ -70,6 +70,7 @@ class TestHonk(unittest.TestCase):
         self.assertIn('https://github.com/daeuniverse/honk/releases/download/v0.1.0-beta.7/'
                       + ARCHIVE, metadata)
         self.assertIn(DIGEST, (PKG / 'Makefile').read_text())
+        self.assertIn('+ca-bundle', (PKG / 'Makefile').read_text())
         self.assertIn(CORE, (PKG / 'Makefile').read_text())
         for key in ('NFT_QUEUE', 'NETFILTER_NETLINK_QUEUE', 'BPF_JIT', 'CGROUP_BPF'):
             self.assertIn('CONFIG_' + key + '=y', metadata)
@@ -100,6 +101,10 @@ class TestHonk(unittest.TestCase):
                 '--kernel-config', self.config]
         self.assertIn('CONFIG_DEBUG_INFO_BTF=y', self.run_cmd(*gate, ok=False))
         self.config.write_text(GOOD + 'CONFIG_DEBUG_INFO_BTF=y\n')
+        self.assertIn('ca-certificates.crt', self.run_cmd(*gate, ok=False))
+        ca = out / 'etc/ssl/certs/ca-certificates.crt'
+        ca.parent.mkdir(parents=True)
+        ca.write_bytes(b'-----BEGIN CERTIFICATE-----\n')  # presence gate only
         self.run_cmd(*gate)
         (out / 'etc/init.d').mkdir(parents=True)
         (out / 'etc/init.d/honk').touch()
@@ -164,7 +169,7 @@ class TestHonk(unittest.TestCase):
     def test_read_only_live_checks_in_fixture(self):
         # Redirect absolute paths only in this private fixture; never test a real gateway.
         src = CHECK.read_text().replace('uname -m', 'echo aarch64').replace('uname -r', 'echo 7.3.8')
-        src = re.sub(r'/(proc|sys|usr|boot)/', lambda m: str(self.d) + m[0], src)
+        src = re.sub(r'/(proc|sys|usr|boot|etc)/', lambda m: str(self.d) + m[0], src)
         probe = self.d / 'probe'
         probe.write_text(src)
         for sub in ('proc/self', 'sys/kernel/btf', 'usr/bin', 'proc/sys/net/core'):
@@ -172,6 +177,10 @@ class TestHonk(unittest.TestCase):
         core = self.d / 'usr/bin/honk-core'
         core.write_text('#!/bin/sh\ntouch ran-honk\nexit 1\n')
         core.chmod(0o755)
+        self.assertIn('missing system CA bundle', self.run_cmd('sh', probe, ok=False))
+        ca = self.d / 'etc/ssl/certs/ca-certificates.crt'
+        ca.parent.mkdir(parents=True)
+        ca.write_bytes(b'-----BEGIN CERTIFICATE-----\n')
         (self.d / 'proc/config.gz').write_bytes(gzip.compress(GOOD.encode()))
         mounts = self.d / 'proc/self/mounts'
         mounts.write_text(f'bpf {self.d}/sys/fs/bpf bpf rw 0 0\n')

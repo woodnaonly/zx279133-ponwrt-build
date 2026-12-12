@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=pon-honk
 PKG_VERSION:=0.1.0_beta7
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-3.0-only
 PKG_LICENSE_FILES:=LICENSE
 
@@ -24,7 +24,7 @@ define Package/pon-honk
   CATEGORY:=Network
   TITLE:=Honk core for SK-D840N (experimental, manual only)
   URL:=https://github.com/daeuniverse/honk
-  DEPENDS:=@TARGET_zte_zx279133 @aarch64
+  DEPENDS:=@TARGET_zte_zx279133 @aarch64 +ca-bundle
   CONFLICTS:=honk
   DEFAULT:=n
   # Explicit =y overrides do not emit a negative override when unselected.

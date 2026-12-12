@@ -36,6 +36,8 @@ HONK_ARCHIVE="$PWD/openwrt/dl/$archive" python3 tests/test_sk_honk.py -v
 
 ## 内核和板上前置检查
 
+- 7.3 的 `pon-honk` 显式依赖 [该版本 OpenWrt 的 ca-bundle](https://github.com/cnjn/ImmortalWrt/blob/31e2ac4ded9c8896c7aefd3dcb9a46ef77440fbd/package/system/ca-certificates/Makefile)，其中包括 `/etc/ssl/certs/ca-certificates.crt`。真实 Honk 即使只配本机 SOCKS 测试出口，系统没有 CA 也会在启动时退出。预检仅验证证书块存在；完整性和证书链仍由发行包和系统信任库负责。
+
 - [上游锁定的 ZX279133 片段](https://github.com/cnjn/ImmortalWrt/blob/31e2ac4ded9c8896c7aefd3dcb9a46ef77440fbd/target/linux/zte/zx279133/config-7.3) 已请求 BPF、BPF_SYSCALL、BPF_JIT、CGROUP_BPF、NET_NS，但 `DEBUG_INFO_BTF`、`NETFILTER_NETLINK_QUEUE` 关闭，未见 `NFT_QUEUE=y`。本项目的 [offload 配置](../configs/sk-d840n-offload.config) 已要求 NET_SCHED、NET_CLS_ACT、NET_XGRESS、VETH、NF_TABLES、NF_TABLES_INET 和 NFT_CT。片段不是最终配置。
 - RAM 选项通过 OpenWrt 选择 DEBUG_INFO、DEBUG_INFO_BTF（需要 pahole）、cgroup 和 namespace，包的 `KCONFIG` 补全 BPF 和内置队列。`honk-preflight` 默认要求 NFQUEUE 两项内置；只有在自行配置 `global.nfqueue_enable: false` 时，才用 `honk-preflight --without-nfqueue` 做简化检查。该选项只改变检查，不会改配置。默认队列 320 是否可用需另验。
 - 在实验机上先执行只读的 `/usr/sbin/honk-preflight`。它核对 AArch64、Linux ≥6.12、内核配置、JIT 开关（若存在）、`/sys/fs/bpf` 的 bpffs、`/sys/fs/cgroup` 的 cgroup v2、原始 BTF 头。手动核对 BTF 和当前内核的匹配性、根 cgroup 的 socket 与 `sock_ops` 挂点是否可用，不能同时运行 dae。检查不会尝试加载 BPF。

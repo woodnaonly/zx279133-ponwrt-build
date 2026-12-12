@@ -46,6 +46,8 @@ if [ -n "$config" ]; then
 fi
 
 [ -x /usr/bin/honk-core ] || fail "missing /usr/bin/honk-core"
+grep -q '^-----BEGIN CERTIFICATE-----$' /etc/ssl/certs/ca-certificates.crt ||
+	fail "missing system CA bundle"
 [ "$(uname -m)" = aarch64 ] || fail "expected aarch64"
 release=$(uname -r)
 echo "$release" | awk -F. '$1+0>6 || ($1+0==6 && $2+0>=12) { ok=1 } END { exit !ok }' ||

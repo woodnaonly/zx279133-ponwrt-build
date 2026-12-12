@@ -28,9 +28,12 @@ def main():
     core = root / 'usr/bin/honk-core'
     check = root / 'usr/sbin/honk-preflight'
     license_file = root / 'usr/share/licenses/pon-honk/LICENSE'
-    for path in (core, check, license_file):
+    bundle = root / 'etc/ssl/certs/ca-certificates.crt'
+    for path in (core, check, license_file, bundle):
         if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
             parser.error(f'expected regular file in rootfs: {path}')
+    if b'-----BEGIN CERTIFICATE-----' not in bundle.read_bytes():
+        parser.error('missing system CA bundle')
     if not digest or hashlib.sha256(core.read_bytes()).hexdigest() != digest[1]:
         parser.error('honk-core does not match the pinned release binary')
     if check.read_bytes() != guard.read_bytes() or not license_file.stat().st_size:
