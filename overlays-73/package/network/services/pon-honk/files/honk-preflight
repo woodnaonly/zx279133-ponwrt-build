@@ -1,0 +1,82 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Read-only checks. Never invoke honk, load a module, mount or alter a sysctl.
+set -eu
+export LC_ALL=C
+nfqueue=1
+config=
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--without-nfqueue) nfqueue=0 ;;
+		--kernel-config)
+			[ "$#" -ge 2 ] && [ -f "$2" ] || { echo "expected kernel .config" >&2; exit 2; }
+			config=$2
+			shift ;;
+		*) echo "usage: honk-preflight [--without-nfqueue] [--kernel-config FILE]" >&2; exit 2 ;;
+	esac
+	shift
+done
+
+fail() { echo "honk-preflight: $*" >&2; exit 1; }
+
+check_symbols() {
+	# This target builds netfilter in: =m does not prove a usable queue module.
+	awk -v nfqueue="$nfqueue" '
+		/^CONFIG_[A-Z0-9_]+=/ { split($0, p, "="); cfg[p[1]] = p[2] }
+		/^# CONFIG_[A-Z0-9_]+ is not set$/ { cfg[$2] = "n" }
+		END {
+			keys = "BPF BPF_SYSCALL BPF_JIT CGROUPS CGROUP_BPF NET_SCHED NET_CLS_ACT NET_XGRESS NET_NS VETH"
+			if (nfqueue) keys = keys " NF_TABLES NF_TABLES_INET NFT_CT NFT_QUEUE NETFILTER_NETLINK_QUEUE"
+			n = split(keys, need, " ")
+			for (i = 1; i <= n; i++) {
+				k = "CONFIG_" need[i]
+				if (cfg[k] != "y") { print "missing " k "=y"; bad=1 }
+			}
+			if (cfg["CONFIG_DEBUG_INFO_BTF"] != "y")
+				print "No built-in BTF selected: matching external raw BTF required."
+			exit bad+0
+		}
+	' >&2
+}
+
+if [ -n "$config" ]; then
+	check_symbols <"$config"
+	echo "Kernel flags only; BTF artifact and live mounts not verified."
+	exit 0
+fi
+
+[ -x /usr/bin/honk-core ] || fail "missing /usr/bin/honk-core"
+[ "$(uname -m)" = aarch64 ] || fail "expected aarch64"
+release=$(uname -r)
+echo "$release" | awk -F. '$1+0>6 || ($1+0==6 && $2+0>=12) { ok=1 } END { exit !ok }' ||
+	fail "Linux >= 6.12 required"
+if [ -r /proc/config.gz ]; then
+	zcat /proc/config.gz | check_symbols
+elif [ -r "/boot/config-$release" ]; then
+	check_symbols <"/boot/config-$release"
+else
+	fail "cannot verify running kernel: need /proc/config.gz or /boot/config-$release"
+fi
+
+mounted() {
+	awk -v dir="$1" -v type="$2" '$2==dir { found=($3==type) } END { exit !found }' /proc/self/mounts
+}
+mounted /sys/fs/bpf bpf || fail "bpffs not mounted at /sys/fs/bpf"
+mounted /sys/fs/cgroup cgroup2 || fail "cgroup v2 not mounted at /sys/fs/cgroup"
+if [ -r /proc/sys/net/core/bpf_jit_enable ]; then
+	case "$(cat /proc/sys/net/core/bpf_jit_enable)" in
+		1|2) ;;
+		*) fail "BPF JIT disabled at runtime" ;;
+	esac
+fi
+btf=${HONK_VMLINUX_BTF:-/sys/kernel/btf/vmlinux}
+if [ -z "${HONK_VMLINUX_BTF:-}" ] && [ ! -r "$btf" ]; then
+	btf=/usr/lib/debug/boot/vmlinux
+fi
+[ -f "$btf" ] && [ -r "$btf" ] || fail "missing raw BTF: $btf"
+# BTF_MAGIC 0xeb9f, little-endian, version 1. An ELF vmlinux is not raw BTF.
+[ "$(dd if="$btf" bs=1 count=3 2>/dev/null)" = "$(printf '\237\353\001')" ] &&
+	[ "$(dd if="$btf" bs=1 count=24 2>/dev/null | wc -c)" -eq 24 ] ||
+	fail "not a little-endian raw BTF header: $btf"
+echo "Static prerequisites found. Check kernel/BTF match and root cgroup hook ownership separately."
+echo "No program loaded; no traffic, proxy or NPU test performed."

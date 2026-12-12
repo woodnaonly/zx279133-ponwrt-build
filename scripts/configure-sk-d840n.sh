@@ -650,7 +650,14 @@ printf '%s\n' CONFIG_PACKAGE_luci-app-sk-d840n-pon=y CONFIG_PACKAGE_luci-theme-a
 	CONFIG_PACKAGE_firewall4=y CONFIG_PACKAGE_luci-app-firewall=y CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y >>.config
 
 skd840n_select_theme .
+if [ "${SK_HONK:-0}" != 0 ]; then
+	. "$SCRIPT_DIR/sk-d840n-honk.sh"
+	skd840n_honk_seed "$KVER_SERIES" "$MODE"
+fi
 make defconfig
+if [ "${SK_HONK:-0}" != 0 ]; then
+	skd840n_honk_resolved
+fi
 skd840n_pin_offload_build_config .config "$OFFLOAD_PROFILE"
 skd840n_pin_kernel_size .config KERNEL_
 skd840n_check_theme_config .config
