@@ -293,6 +293,8 @@ Public Bootweb CI candidates target only the specified stage2 hash of original `
 
 ## Building your own images
 
+[Experimental Honk package and checks](docs/sk-honk.md): included by default only in 7.3 RAM images. Set `SK_HONK=0` for a local RAM build without it. The package does not start Honk or enable NPU acceleration.
+
 System firmware builds on GitHub Actions Ubuntu runners; Bootweb uses an independent Windows job. You do not need a full local OpenWrt toolchain on Windows.
 
 1. Fork this repository and enable Actions in your fork.

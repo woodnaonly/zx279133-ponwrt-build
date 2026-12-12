@@ -3,9 +3,16 @@
 # Sourced from configure-sk-d840n.sh in the OpenWrt build root.
 # Never touch the target fragments: a later default build must remain clean.
 
-skd840n_honk_seed() {
-	case "${SK_HONK:-0}" in
-		0) return 0 ;;
+skd840n_honk_select() {
+	if [ "${SK_HONK+x}" != x ]; then
+		case "$1:$2" in
+			7.3:initramfs) echo 1 ;;
+			*) echo 0 ;;
+		esac
+		return 0
+	fi
+	case "$SK_HONK" in
+		0) echo 0; return 0 ;;
 		1) ;;
 		*) echo "SK_HONK must be 0 or 1" >&2; return 1 ;;
 	esac
@@ -13,13 +20,25 @@ skd840n_honk_seed() {
 		echo "SK_HONK=1 is for 7.3 initramfs only, not the 8 MiB flash kernel" >&2
 		return 1
 	}
-	[ -f package/network/services/pon-honk/Makefile ] || {
+	echo 1
+}
+
+skd840n_honk_seed() {
+	if [ "$1" = 1 ] && [ ! -f package/network/services/pon-honk/Makefile ]; then
 		echo "Missing pon-honk: copy overlays-73 into the build tree first" >&2
 		return 1
-	}
+	fi
+	# Replace a previous seed value even when disabling the package. Do not
+	# disable unrelated kernel options that were enabled for other consumers.
+	sed -i -e '/^CONFIG_PACKAGE_pon-honk=/d' -e '/^# CONFIG_PACKAGE_pon-honk is not set$/d' .config
+	if [ "$1" = 0 ]; then
+		printf '# CONFIG_PACKAGE_pon-honk is not set\n' >>.config
+		return 0
+	fi
 	# KERNEL_DEBUG_INFO_BTF selects the host dwarves/pahole tool in this tree.
 	# Do not force it from the kernel fragment behind OpenWrt's back.
-	for sym in PACKAGE_pon-honk KERNEL_CGROUPS KERNEL_CGROUP_BPF KERNEL_NAMESPACES \
+	printf 'CONFIG_PACKAGE_pon-honk=y\n' >>.config
+	for sym in KERNEL_CGROUPS KERNEL_CGROUP_BPF KERNEL_NAMESPACES \
 		KERNEL_NET_NS KERNEL_DEBUG_INFO KERNEL_DEBUG_INFO_BTF KERNEL_DEBUG_INFO_REDUCED; do
 		sed -i -e "/^CONFIG_$sym=/d" -e "/^# CONFIG_$sym is not set\$/d" .config
 		if [ "$sym" = KERNEL_DEBUG_INFO_REDUCED ]; then
@@ -31,7 +50,13 @@ skd840n_honk_seed() {
 }
 
 skd840n_honk_resolved() {
-	[ "${SK_HONK:-0}" = 1 ] || return 0
+	if [ "$1" = 0 ]; then
+		if grep -qE '^CONFIG_PACKAGE_pon-honk=[ym]$' .config; then
+			echo "Unexpected pon-honk selection after defconfig" >&2
+			return 1
+		fi
+		return 0
+	fi
 	for sym in PACKAGE_pon-honk KERNEL_CGROUPS KERNEL_CGROUP_BPF KERNEL_NAMESPACES \
 		KERNEL_NET_NS KERNEL_DEBUG_INFO KERNEL_DEBUG_INFO_BTF; do
 		grep -qx "CONFIG_$sym=y" .config || {

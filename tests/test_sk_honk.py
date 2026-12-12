@@ -107,27 +107,44 @@ class TestHonk(unittest.TestCase):
         core.write_bytes(b'mismatched')
         self.assertIn('pinned release', self.run_cmd(*gate, ok=False))
 
-    def test_opt_in_ram_only(self):
-        def seed(value, series='7.3', mode='initramfs', **kw):
-            return self.run_cmd('sh', '-ec', '. "$1"; skd840n_honk_seed "$2" "$3"; '
-                                'skd840n_honk_resolved', 'seed', HELPER, series, mode,
-                                SK_HONK=value, **kw)
+    def test_default_ram_only(self):
+        def seed(value=None, series='7.3', mode='initramfs', **kw):
+            return self.run_cmd('sh', '-ec', '. "$1"; if [ "$4" = unset ]; then unset SK_HONK; fi; '
+                                'selection=$(skd840n_honk_select "$2" "$3"); '
+                                'skd840n_honk_seed "$selection"; skd840n_honk_resolved "$selection"',
+                                'seed', HELPER, series, mode, 'unset' if value is None else 'set',
+                                SK_HONK='' if value is None else value, **kw)
+
+        disabled = GOOD + '# CONFIG_PACKAGE_pon-honk is not set\n'
         seed('0')
+        self.assertEqual(self.config.read_text(), disabled)
         seed('yes', ok=False)
-        seed('1', ok=False)  # overlay missing
+        seed('', ok=False)
+        self.assertIn('Missing pon-honk', seed(ok=False))
+        self.assertIn('Missing pon-honk', seed('1', ok=False))
         (self.d / 'package').symlink_to(ROOT / 'overlays-73/package')
-        seed('1', mode='flash', ok=False)
-        seed('1', series='6.18', ok=False)
-        self.assertEqual(self.config.read_text(), GOOD)
-        seed('1')
+        for series, mode in [('7.3', 'flash'), ('6.18', 'initramfs'), ('7.30', 'initramfs')]:
+            with self.subTest(series=series, mode=mode):
+                seed(series=series, mode=mode)
+                seed('0', series=series, mode=mode)
+                self.assertIn('7.3 initramfs only', seed('1', series=series, mode=mode, ok=False))
+                self.assertEqual(self.config.read_text(), disabled)
+        seed()
+        self.assertIn('CONFIG_PACKAGE_pon-honk=y', self.config.read_text())
         seed('1')
         text = self.config.read_text()
         self.assertEqual(text.count('CONFIG_PACKAGE_pon-honk=y'), 1)
         self.assertIn('CONFIG_KERNEL_DEBUG_INFO_BTF=y', text)
+        self.assertIn('Unexpected pon-honk', self.run_cmd(
+            'sh', '-ec', '. "$1"; skd840n_honk_resolved 0', 'check', HELPER, ok=False))
+        seed('0')
+        self.assertEqual(self.config.read_text(), text.replace('CONFIG_PACKAGE_pon-honk=y\n', '')
+                         + '# CONFIG_PACKAGE_pon-honk is not set\n')
         self.config.write_text(text.replace('CONFIG_PACKAGE_pon-honk=y', ''))
-        self.run_cmd('sh', '-ec', '. "$1"; skd840n_honk_resolved',
-                     'check', HELPER, SK_HONK='1', ok=False)
+        self.assertIn('Missing CONFIG_PACKAGE_pon-honk', self.run_cmd(
+            'sh', '-ec', '. "$1"; skd840n_honk_resolved 1', 'check', HELPER, ok=False))
         script = (ROOT / 'scripts/configure-sk-d840n.sh').read_text()
+        self.assertLess(script.index('skd840n_honk_select'), script.index('skd840n_honk_seed'))
         self.assertLess(script.index('skd840n_honk_seed'), script.index('\nmake defconfig\n'))
         self.assertLess(script.index('\nmake defconfig\n'), script.index('skd840n_honk_resolved'))
 

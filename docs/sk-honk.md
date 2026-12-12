@@ -1,16 +1,16 @@
 # SK-D840N：Honk 实验包（7.3 RAM 镜像）
 
-`SK_HONK=1` 将 `pon-honk` 加入单独构建的 **initramfs**。未设置或 `0` 不选择它。没有修改默认工作流、未添加 init、hotplug、UCI、定时器或防火墙脚本。安装包只放置 `/usr/bin/honk-core`、`/usr/sbin/honk-preflight` 和 GPL 许可证，不会启动服务、挂载文件系统、写 sysctl 或接管流量。它和上游 feed 的 `honk` 包互斥。
+不设置 `SK_HONK` 时，只在 **7.3 initramfs** 中默认加入 `pon-honk`。设 `SK_HONK=0` 可从 RAM 镜像中移除它；显式设 `SK_HONK=1` 只允许用于 7.3 initramfs，其他构建会报错。默认打包不是默认启动：未添加 init、hotplug、UCI、定时器或防火墙脚本。安装包只放置 `/usr/bin/honk-core`、`/usr/sbin/honk-preflight` 和 GPL 许可证，不会启动服务、挂载文件系统、写 sysctl 或接管流量。它和上游 feed 的 `honk` 包互斥。
 
 这是上游 [Honk v0.1.0-beta.7](https://github.com/daeuniverse/honk/releases/tag/v0.1.0-beta.7) 的静态 AArch64 musl stock/native-api 包，内嵌 eBPF，不含 UI、Clash API 或 jemalloc。使用的是发行版，不是浮动 main 或普通 `cargo build`，也不是从通用 OpenWrt feed 引入其他目标的内核模块。真实路径是 CPU 上的 TCX、cgroup 和 netkit/veth；它不是 Prism 的 Fake-IP/TUN 接口，**没有启用或证明 NPU 加速**。
 
 ## 构建与验收
 
-按 [7.3 构建流程](../.github/workflows/build-sk-d840n-73.yml) 准备锁定的 ImmortalWrt、Linux 树、feeds 和 overlay（包括 `cp -a overlays-73/. openwrt/`）。在单独的构建目录，从项目根目录将配置步骤改为：
+按 [7.3 构建流程](../.github/workflows/build-sk-d840n-73.yml) 准备锁定的 ImmortalWrt、Linux 树、feeds 和 overlay（包括 `cp -a overlays-73/. openwrt/`）。在单独的构建目录，从项目根目录运行：
 
 ```sh
 sh scripts/prepare-sk-d840n-ui.sh "$PWD/openwrt"
-SK_HONK=1 sh scripts/configure-sk-d840n.sh "$PWD/openwrt" "$PWD/linux-7.3.8" initramfs
+sh scripts/configure-sk-d840n.sh "$PWD/openwrt" "$PWD/linux-7.3.8" initramfs
 make -C openwrt package/network/services/pon-honk/download V=s
 make -C openwrt package/network/services/pon-honk/compile V=s
 ```

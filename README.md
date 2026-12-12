@@ -293,7 +293,7 @@ RAM 镜像包含 `zrec`，启动并确认该次 RAM 系统可达后，可打开 
 
 ## 自行构建
 
-[Honk 实验包与验收](docs/sk-honk.md)：仅供单独构建 7.3 RAM 镜像时显式选择；默认不打包，不自启，不启用 NPU。
+[Honk 实验包与验收](docs/sk-honk.md)：7.3 RAM 镜像默认打包；本地构建可用 `SK_HONK=0` 关闭。Flash 镜像不打包，Honk 不自启，也不启用 NPU。
 
 系统固件使用 GitHub Actions 的 Ubuntu runner 构建；Bootweb 使用独立 Windows job。Windows 本机不需要安装完整 OpenWrt 编译环境。
 

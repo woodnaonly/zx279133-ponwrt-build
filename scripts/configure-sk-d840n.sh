@@ -9,6 +9,7 @@ set -eu
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 . "$SCRIPT_DIR/sk-d840n-theme.sh"
 . "$SCRIPT_DIR/sk-d840n-offload.sh"
+. "$SCRIPT_DIR/sk-d840n-honk.sh"
 OFFLOAD_PROFILE="$SCRIPT_DIR/../configs/sk-d840n-offload.config"
 
 IW_DIR=${1:?openwrt dir}
@@ -133,6 +134,7 @@ EOF
 # rather than a 70-minute build with a dead port, which is the trade to remember.
 KVER_SERIES=$(skd840n_target_config_series . "$KERNEL_TREE") || {
 	echo "cannot determine kernel config series from $KERNEL_TREE/Makefile" >&2; exit 1; }
+HONK_PROFILE=$(skd840n_honk_select "$KVER_SERIES" "$MODE")
 KCFG="target/linux/zte/zx279133/config-$KVER_SERIES"
 [ -f "$KCFG" ] || { echo "missing target kernel config fragment: $KCFG" >&2; exit 1; }
 
@@ -650,17 +652,12 @@ printf '%s\n' CONFIG_PACKAGE_luci-app-sk-d840n-pon=y CONFIG_PACKAGE_luci-theme-a
 	CONFIG_PACKAGE_firewall4=y CONFIG_PACKAGE_luci-app-firewall=y CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y >>.config
 
 skd840n_select_theme .
-if [ "${SK_HONK:-0}" != 0 ]; then
-	. "$SCRIPT_DIR/sk-d840n-honk.sh"
-	skd840n_honk_seed "$KVER_SERIES" "$MODE"
-fi
+skd840n_honk_seed "$HONK_PROFILE"
 make defconfig
 skd840n_pin_offload_build_config .config "$OFFLOAD_PROFILE"
 skd840n_pin_kernel_size .config KERNEL_
 skd840n_check_theme_config .config
-if [ "${SK_HONK:-0}" != 0 ]; then
-	skd840n_honk_resolved
-fi
+skd840n_honk_resolved "$HONK_PROFILE"
 for package in kmod-mtd-rw kmod-gpio-button-hotplug sk-layout-check libfdt zte-pon-tools luci-app-sk-d840n-pon luci-mod-system luci-theme-argon luci-i18n-base-zh-cn luci-i18n-argon-config-zh-cn firewall4 luci-app-firewall luci-i18n-firewall-zh-cn rpcd-mod-ucode ucode-mod-fs; do
 	grep -qx "CONFIG_PACKAGE_$package=y" .config || {
 		echo "Required ONU/firewall package lost after defconfig: $package" >&2; exit 1;
