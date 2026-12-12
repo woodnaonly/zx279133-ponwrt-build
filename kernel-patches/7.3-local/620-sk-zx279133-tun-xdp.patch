@@ -43,7 +43,7 @@ index ff79c46..080c0ae 100644
  	tristate
  	help
 diff --git a/drivers/net/tun.c b/drivers/net/tun.c
-index 30d5dc4..88cc917 100644
+index 30d5dc4..d2a25c4 100644
 --- a/drivers/net/tun.c
 +++ b/drivers/net/tun.c
 @@ -82,6 +82,9 @@
@@ -56,7 +56,7 @@ index 30d5dc4..88cc917 100644
  #include <linux/proc_fs.h>
  
  #include "tun_vnet.h"
-@@ -1354,6 +1357,124 @@ resample:
+@@ -1354,6 +1357,125 @@ resample:
  	return nxmit;
  }
  
@@ -77,6 +77,7 @@ index 30d5dc4..88cc917 100644
 +	if ((flags & (TUN_TYPE_MASK | IFF_NO_PI)) != (IFF_TUN | IFF_NO_PI) ||
 +	    (flags & (IFF_MULTI_QUEUE | IFF_BACKPRESSURE | IFF_PERSIST)) ||
 +	    READ_ONCE(tun->numqueues) != 1 ||
++	    rcu_access_pointer(dev->xdp_prog) ||
 +	    rcu_access_pointer(tun->xdp_prog) ||
 +	    rcu_access_pointer(tun->steering_prog) ||
 +	    rcu_access_pointer(tun->filter_prog))
@@ -181,7 +182,7 @@ index 30d5dc4..88cc917 100644
  static int tun_xdp_tx(struct net_device *dev, struct xdp_buff *xdp)
  {
  	struct xdp_frame *frame = xdp_convert_buff_to_frame(xdp);
-@@ -2153,10 +2274,27 @@ static ssize_t tun_put_user_xdp(struct tun_struct *tun,
+@@ -2153,10 +2275,27 @@ static ssize_t tun_put_user_xdp(struct tun_struct *tun,
  	size_t size = xdp_frame->len;
  	ssize_t ret;
  
@@ -209,7 +210,7 @@ index 30d5dc4..88cc917 100644
  		ret = tun_vnet_hdr_put(vnet_hdr_sz, iter, &gso);
  		if (ret)
  			return ret;
-@@ -2164,6 +2302,10 @@ static ssize_t tun_put_user_xdp(struct tun_struct *tun,
+@@ -2164,6 +2303,10 @@ static ssize_t tun_put_user_xdp(struct tun_struct *tun,
  
  	ret = copy_to_iter(xdp_frame->data, size, iter) + vnet_hdr_sz;
  

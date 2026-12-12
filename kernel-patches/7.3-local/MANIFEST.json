@@ -322,8 +322,8 @@
     },
     {
       "file": "620-sk-zx279133-tun-xdp.patch",
-      "sha256": "e21d58c0cb66431a6e5b604b22966da6b69d513307cef5cf25ed9c6ec04a2e74",
-      "bytes": 7754,
+      "sha256": "6c4ff3e81e6a961bdca0feb209c73a0053e819e2e93faa5c865cd502f3dcc16f",
+      "bytes": 7797,
       "what": "Experimental, default-off private ZX279133 XDP input for single-queue IFF_TUN | IFF_NO_PI with separate default-off checksum trust gate. No generic redirect, RX producer, hardware enablement or board-verified offload claim."
     }
   ]
