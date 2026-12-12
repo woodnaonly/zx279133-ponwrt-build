@@ -43,3 +43,7 @@ HONK_ARCHIVE="$PWD/openwrt/dl/$archive" python3 tests/test_sk_honk.py -v
 - 在实验机上先执行只读的 `/usr/sbin/honk-preflight`。它核对 AArch64、Linux ≥6.12、内核配置、JIT 开关（若存在）、`/sys/fs/bpf` 的 bpffs、`/sys/fs/cgroup` 的 cgroup v2、原始 BTF 头。手动核对 BTF 和当前内核的匹配性、根 cgroup 的 socket 与 `sock_ops` 挂点是否可用，不能同时运行 dae。检查不会尝试加载 BPF。
 - 若独立评估不含内置 BTF 的镜像，必须使用**同一次构建**生成的原始 BTF，而非 ELF 或其他路由器的 `vmlinux-btf`。查找顺序是 `HONK_VMLINUX_BTF` 指定路径，否则 `/sys/kernel/btf/vmlinux`，不可读时才用 `/usr/lib/debug/boot/vmlinux`。外部 BTF 不是本 RAM 配置的验收替代品。可选 fentry/fexit 跟踪还需内置 BTF 与 ftrace。
 - 真实运行需要 root，会改动网络挂点、网络命名空间和 sysctl。先保留串口等带外管理手段，按 [该版本启动文档](https://github.com/daeuniverse/honk/blob/v0.1.0-beta.7/doc/zh/how-to-start.md) 独立配置和验证；不要在唯一的远程管理通道上试。配置、代理节点、密钥和引导启动均不随包交付。
+
+## 可选单流软件 TUN 实验
+
+见 [SK_HONK_TUN=1 的适用范围、软件 VM 复现和退回方法](sk-honk-tun.md)。默认关闭，不改变上述原版程序。

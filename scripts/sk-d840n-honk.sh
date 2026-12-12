@@ -28,6 +28,22 @@ skd840n_honk_seed() {
 		echo "Missing pon-honk: copy overlays-73 into the build tree first" >&2
 		return 1
 	fi
+	case "${SK_HONK_TUN-0}:$1" in
+		0:0|0:1) ;;
+		1:1)
+			[ -f package/network/services/pon-honk-tun/Makefile ] || {
+				echo "Missing pon-honk-tun: copy overlays-73 first" >&2
+				return 1
+			} ;;
+		1:0) echo "SK_HONK_TUN=1 requires Honk in the 7.3 RAM profile" >&2; return 1 ;;
+		*) echo "SK_HONK_TUN must be 0 or 1" >&2; return 1 ;;
+	esac
+	sed -i -e '/^CONFIG_PACKAGE_pon-honk-tun=/d' -e '/^# CONFIG_PACKAGE_pon-honk-tun is not set$/d' .config
+	if [ "${SK_HONK_TUN-0}" = 1 ]; then
+		printf 'CONFIG_PACKAGE_pon-honk-tun=y\n' >>.config
+	else
+		printf '# CONFIG_PACKAGE_pon-honk-tun is not set\n' >>.config
+	fi
 	# Replace a previous seed value even when disabling the package. Do not
 	# disable unrelated kernel options that were enabled for other consumers.
 	sed -i -e '/^CONFIG_PACKAGE_pon-honk=/d' -e '/^# CONFIG_PACKAGE_pon-honk is not set$/d' .config
@@ -50,6 +66,15 @@ skd840n_honk_seed() {
 }
 
 skd840n_honk_resolved() {
+	if [ "${SK_HONK_TUN-0}" = 1 ]; then
+		grep -qx 'CONFIG_PACKAGE_pon-honk-tun=y' .config || {
+			echo "Missing pon-honk-tun after defconfig" >&2
+			return 1
+		}
+	elif grep -qE '^CONFIG_PACKAGE_pon-honk-tun=[ym]$' .config; then
+		echo "Unexpected pon-honk-tun selection after defconfig" >&2
+		return 1
+	fi
 	if [ "$1" = 0 ]; then
 		if grep -qE '^CONFIG_PACKAGE_pon-honk=[ym]$' .config; then
 			echo "Unexpected pon-honk selection after defconfig" >&2

@@ -120,7 +120,7 @@ class TestHonk(unittest.TestCase):
                                 'seed', HELPER, series, mode, 'unset' if value is None else 'set',
                                 SK_HONK='' if value is None else value, **kw)
 
-        disabled = GOOD + '# CONFIG_PACKAGE_pon-honk is not set\n'
+        disabled = GOOD + '# CONFIG_PACKAGE_pon-honk-tun is not set\n# CONFIG_PACKAGE_pon-honk is not set\n'
         seed('0')
         self.assertEqual(self.config.read_text(), disabled)
         seed('yes', ok=False)
@@ -144,7 +144,16 @@ class TestHonk(unittest.TestCase):
             'sh', '-ec', '. "$1"; skd840n_honk_resolved 0', 'check', HELPER, ok=False))
         seed('0')
         self.assertEqual(self.config.read_text(), text.replace('CONFIG_PACKAGE_pon-honk=y\n', '')
-                         + '# CONFIG_PACKAGE_pon-honk is not set\n')
+                         .replace('# CONFIG_PACKAGE_pon-honk-tun is not set\n', '')
+                         + '# CONFIG_PACKAGE_pon-honk-tun is not set\n# CONFIG_PACKAGE_pon-honk is not set\n')
+        seed('0', SK_HONK_TUN='1', ok=False)
+        seed(mode='flash', SK_HONK_TUN='1', ok=False)
+        seed(series='6.18', SK_HONK_TUN='1', ok=False)
+        seed(SK_HONK_TUN='invalid', ok=False)
+        seed(SK_HONK_TUN='1')
+        self.assertIn('CONFIG_PACKAGE_pon-honk-tun=y', self.config.read_text())
+        seed(SK_HONK_TUN='0')
+        self.assertNotIn('CONFIG_PACKAGE_pon-honk-tun=y', self.config.read_text())
         self.config.write_text(text.replace('CONFIG_PACKAGE_pon-honk=y', ''))
         self.assertIn('Missing CONFIG_PACKAGE_pon-honk', self.run_cmd(
             'sh', '-ec', '. "$1"; skd840n_honk_resolved 1', 'check', HELPER, ok=False))
