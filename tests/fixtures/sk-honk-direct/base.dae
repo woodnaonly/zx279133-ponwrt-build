@@ -1,0 +1,22 @@
+global {
+    lan_interface: br-lan
+    data_dir: '/var/lib/honk'
+    log_level: debug
+    auto_config_kernel_parameter: true
+    nfqueue_enable: false
+}
+node {
+    lab: 'socks5://127.0.0.1:19888'
+}
+group {
+    labproxy {
+        filter: name('lab')
+        policy: fixed(0)
+    }
+}
+routing {
+    sport(20008) -> labproxy(must)
+    sport(20009) -> direct(must)
+    # SK_DIRECT_RULES
+  fallback: direct(must)
+}

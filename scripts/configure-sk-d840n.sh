@@ -135,6 +135,8 @@ EOF
 KVER_SERIES=$(skd840n_target_config_series . "$KERNEL_TREE") || {
 	echo "cannot determine kernel config series from $KERNEL_TREE/Makefile" >&2; exit 1; }
 HONK_PROFILE=$(skd840n_honk_select "$KVER_SERIES" "$MODE")
+# Configure only this OpenWrt build; never modify the source overlay.
+python3 "$SCRIPT_DIR/../tools/sk-honk-direct.py" stage "$KVER_SERIES" "$MODE" "$HONK_PROFILE"
 KCFG="target/linux/zte/zx279133/config-$KVER_SERIES"
 [ -f "$KCFG" ] || { echo "missing target kernel config fragment: $KCFG" >&2; exit 1; }
 
