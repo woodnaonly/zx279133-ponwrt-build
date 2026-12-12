@@ -1,0 +1,246 @@
+From: SK-D840N (adapted from OpenWrt ZTE ZX279133 Maintainers)
+Subject: [PATCH] net: tun: gate private ZX279133 L3 XDP input, default off
+
+SPDX-License-Identifier: GPL-2.0-or-later
+Adapted from fxfall/ZWRT 48b66292dcc1233da2aaecc906ce5a49f3f031dd
+target/linux/zte/patches-7.3/286-net-tun-npu-direct-fastpath.patch
+Original author: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
+
+Keep the frame queue, flush and optional DATA_VALID contract private to
+the in-kernel producer. No UAPI change, global TUN redirect, reordering,
+GSO coalescing, queue enlargement or change to TAP features. Do not
+enable checksum marks solely because the driver supports XDP frames.
+The driver is responsible for offload eligibility and the device lifetime.
+---
+diff --git a/drivers/net/Kconfig b/drivers/net/Kconfig
+index ff79c46..080c0ae 100644
+--- a/drivers/net/Kconfig
++++ b/drivers/net/Kconfig
+@@ -412,6 +412,25 @@ config TUN
+ 
+ 	  If you don't know what to use this for, you don't need it.
+ 
++config TUN_ZX279133_XDP
++	bool "Experimental ZX279133 private L3 XDP frame input to TUN"
++	depends on TUN=y
++	default n
++	help
++	  Allow a trusted ZX279133 driver to deliver validated IP frames
++	  to a single-queue IFF_TUN | IFF_NO_PI interface. This does not
++	  install any steering rules, register a generic redirect target
++	  or enable any NPU hardware. Unless testing that driver, say N.
++
++config TUN_ZX279133_XDP_CSUM
++	bool "Trust verified ZX279133 L4 checksum marks"
++	depends on TUN_ZX279133_XDP
++	default n
++	help
++	  Only enable after verifying the board's RX descriptor semantics
++	  for the selected microcode. With this off, applications must
++	  still validate checksums even on the private XDP path.
++
+ config TAP
+ 	tristate
+ 	help
+diff --git a/drivers/net/tun.c b/drivers/net/tun.c
+index 30d5dc4..88cc917 100644
+--- a/drivers/net/tun.c
++++ b/drivers/net/tun.c
+@@ -82,6 +82,9 @@
+ #include <net/rps.h>
+ 
+ #include <linux/uaccess.h>
++#ifdef CONFIG_TUN_ZX279133_XDP
++#include <linux/unaligned.h>
++#endif
+ #include <linux/proc_fs.h>
+ 
+ #include "tun_vnet.h"
+@@ -1354,6 +1357,124 @@ resample:
+ 	return nxmit;
+ }
+ 
++#ifdef CONFIG_TUN_ZX279133_XDP
++/* Caller holds RCU. Never cast a foreign ARPHRD_NONE device to tun_struct. */
++static struct tun_file *tun_zx279133_queue(const struct net_device *dev)
++{
++	const struct tun_struct *tun;
++	struct tun_file *tfile;
++	unsigned int flags;
++
++	if (!dev || dev->netdev_ops != &tun_netdev_ops ||
++	    dev->type != ARPHRD_NONE || !netif_running(dev) ||
++	    !netif_carrier_ok(dev))
++		return NULL;
++	tun = netdev_priv(dev);
++	flags = READ_ONCE(tun->flags);
++	if ((flags & (TUN_TYPE_MASK | IFF_NO_PI)) != (IFF_TUN | IFF_NO_PI) ||
++	    (flags & (IFF_MULTI_QUEUE | IFF_BACKPRESSURE | IFF_PERSIST)) ||
++	    READ_ONCE(tun->numqueues) != 1 ||
++	    rcu_access_pointer(tun->xdp_prog) ||
++	    rcu_access_pointer(tun->steering_prog) ||
++	    rcu_access_pointer(tun->filter_prog))
++		return NULL;
++
++	tfile = rcu_dereference(tun->tfiles[0]);
++	if (!tfile || rcu_access_pointer(tfile->socket.sk->sk_filter))
++		return NULL;
++	return tfile;
++}
++
++/* Advisory only: hold a reference to dev and recheck at enqueue. */
++bool tun_zx279133_xdp_ready(const struct net_device *dev)
++{
++	bool ready;
++
++	rcu_read_lock();
++	ready = !!tun_zx279133_queue(dev);
++	rcu_read_unlock();
++	return ready;
++}
++EXPORT_SYMBOL_GPL(tun_zx279133_xdp_ready);
++
++/* The RX driver must already have applied routing and policy checks.
++ * Accept only complete linear TCP/UDP datagrams, not Ethernet padding,
++ * IP fragments, IPv4 options, IPv6 extension headers or jumbograms.
++ */
++static bool tun_zx279133_frame_ok(const struct xdp_frame *f, u32 mtu)
++{
++	const u8 *p;
++	u32 hlen, len;
++	u8 proto;
++
++	if (!f || !f->data || xdp_frame_has_frags(f) ||
++	    f->len > mtu || f->len < 20 || f->metasize > f->headroom)
++		return false;
++	p = f->data;
++	if (p[0] == 0x45) {
++		if (get_unaligned_be16(p + 2) != f->len ||
++		    (get_unaligned_be16(p + 6) & 0xbfff))
++			return false;
++		hlen = 20;
++		proto = p[9];
++	} else if (IS_ENABLED(CONFIG_IPV6) && (p[0] >> 4) == 6) {
++		if (f->len < 40 || get_unaligned_be16(p + 4) != f->len - 40)
++			return false;
++		hlen = 40;
++		proto = p[6];
++	} else {
++		return false;
++	}
++
++	len = f->len - hlen;
++	p += hlen;
++	if (proto == IPPROTO_UDP)
++		return len >= 8 && get_unaligned_be16(p + 4) == len;
++	if (proto == IPPROTO_TCP && len >= 20)
++		return (p[12] >> 4) >= 5 && (p[12] >> 4) * 4U <= len;
++	return false;
++}
++
++/* NAPI context, device reference held by caller. Like ndo_xdp_xmit,
++ * consume exactly a prefix; all remaining frames belong to the caller.
++ * Do not advertise a generic Ethernet redirect target for a raw-IP TUN.
++ */
++int tun_zx279133_xdp_xmit(struct net_device *dev, int n,
++			  struct xdp_frame **frames, u32 flags)
++{
++	struct tun_file *tfile;
++	int sent = 0;
++	u32 mtu;
++
++	if (flags != XDP_XMIT_FLUSH || n <= 0 ||
++	    n > TUN_ZX279133_XDP_BATCH_MAX || !frames)
++		return -EINVAL;
++
++	rcu_read_lock();
++	tfile = tun_zx279133_queue(dev);
++	if (unlikely(!tfile)) {
++		rcu_read_unlock();
++		return -ENXIO;
++	}
++	mtu = READ_ONCE(dev->mtu);
++	spin_lock(&tfile->tx_ring.producer_lock);
++	while (sent < n) {
++		struct xdp_frame *f = frames[sent];
++
++		if (unlikely(!tun_zx279133_frame_ok(f, mtu)) ||
++		    __ptr_ring_produce(&tfile->tx_ring, tun_xdp_to_ptr(f)))
++			break;
++		sent++;
++	}
++	spin_unlock(&tfile->tx_ring.producer_lock);
++	if (sent)
++		__tun_xdp_flush_tfile(tfile);
++	rcu_read_unlock();
++	return sent;
++}
++EXPORT_SYMBOL_GPL(tun_zx279133_xdp_xmit);
++#endif
++
+ static int tun_xdp_tx(struct net_device *dev, struct xdp_buff *xdp)
+ {
+ 	struct xdp_frame *frame = xdp_convert_buff_to_frame(xdp);
+@@ -2153,10 +2274,27 @@ static ssize_t tun_put_user_xdp(struct tun_struct *tun,
+ 	size_t size = xdp_frame->len;
+ 	ssize_t ret;
+ 
++#ifdef CONFIG_TUN_ZX279133_XDP
++	unsigned int tun_flags = READ_ONCE(tun->flags);
++	bool l3 = (tun_flags & TUN_TYPE_MASK) == IFF_TUN;
++
++	if (l3 && !(tun_flags & IFF_NO_PI))
++		return -EINVAL;
++	if (tun_flags & IFF_VNET_HDR) {
++#else
+ 	if (tun->flags & IFF_VNET_HDR) {
++#endif
+ 		struct virtio_net_hdr gso = { 0 };
+ 
+ 		vnet_hdr_sz = READ_ONCE(tun->vnet_hdr_sz);
++#ifdef CONFIG_TUN_ZX279133_XDP_CSUM
++		if (l3 && xdp_frame->metasize == sizeof(u32) &&
++		    xdp_frame->headroom >= sizeof(u32) &&
++		    iov_iter_count(iter) >= size + vnet_hdr_sz &&
++		    get_unaligned((const u32 *)(xdp_frame->data - sizeof(u32))) ==
++		    TUN_XDP_META_CSUM_VALID_MAGIC)
++			gso.flags = VIRTIO_NET_HDR_F_DATA_VALID;
++#endif
+ 		ret = tun_vnet_hdr_put(vnet_hdr_sz, iter, &gso);
+ 		if (ret)
+ 			return ret;
+@@ -2164,6 +2302,10 @@ static ssize_t tun_put_user_xdp(struct tun_struct *tun,
+ 
+ 	ret = copy_to_iter(xdp_frame->data, size, iter) + vnet_hdr_sz;
+ 
++#ifdef CONFIG_TUN_ZX279133_XDP
++	if (l3 && ret != size + vnet_hdr_sz)
++		return -EFAULT;
++#endif
+ 	preempt_disable();
+ 	dev_sw_netstats_tx_add(tun->dev, 1, ret);
+ 	preempt_enable();
+diff --git a/include/linux/if_tun.h b/include/linux/if_tun.h
+index eeb9ed3..e62f270 100644
+--- a/include/linux/if_tun.h
++++ b/include/linux/if_tun.h
+@@ -20,6 +20,19 @@ struct tun_msg_ctl {
+ };
+ 
+ #if defined(CONFIG_TUN) || defined(CONFIG_TUN_MODULE)
++#ifdef CONFIG_TUN_ZX279133_XDP
++struct net_device;
++struct xdp_frame;
++
++/* Driver-private, host-endian word; not a userspace or BPF contract. */
++#define TUN_XDP_META_CSUM_VALID_MAGIC	0x5a585456U
++#define TUN_ZX279133_XDP_BATCH_MAX	64
++
++bool tun_zx279133_xdp_ready(const struct net_device *dev);
++int tun_zx279133_xdp_xmit(struct net_device *dev, int n,
++			  struct xdp_frame **frames, u32 flags);
++#endif
++
+ struct socket *tun_get_socket(struct file *);
+ struct ptr_ring *tun_get_tx_ring(struct file *file);
+ /* Callers must hold the consumer_lock of the ring of file */
