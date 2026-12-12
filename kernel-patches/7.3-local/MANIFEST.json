@@ -325,6 +325,12 @@
       "sha256": "6c4ff3e81e6a961bdca0feb209c73a0053e819e2e93faa5c865cd502f3dcc16f",
       "bytes": 7797,
       "what": "Experimental, default-off private ZX279133 XDP input for single-queue IFF_TUN | IFF_NO_PI with separate default-off checksum trust gate. No generic redirect, RX producer, hardware enablement or board-verified offload claim."
+    },
+    {
+      "file": "630-sk-honk-post-policy-rx.patch",
+      "sha256": "d5193b877814a1c8409272509a101f97d2c7c92b00673af89a6e789aed4dc0c4",
+      "bytes": 14234,
+      "what": "Default-off SK-D840N post-policy handoff of a single verified UDP/443 tuple from an eligible original IDM page into its already selected, per-fd enrolled TUN queue. No PPU steering or generic XDP redirect. Changes sk_buff layout only when enabled; rebuild every module."
     }
   ]
 }

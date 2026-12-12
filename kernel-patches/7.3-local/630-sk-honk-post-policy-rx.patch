@@ -1,0 +1,389 @@
+From: SK-D840N maintainers
+Subject: [PATCH] sk-d840n: gate an exact UDP TUN page handoff after normal policy
+SPDX-License-Identifier: GPL-2.0-only
+
+Only the experimental kernel option adds provenance storage to sk_buff.
+No change to PPU, generic redirect, filter policy or transmit destination.
+Consume exactly one extra page-pool reference for a queued frame. A failed
+publish restores the previous head and the unmodified skb remains owned by
+the normal TUN transmit path. Do not mix modules across this option.
+---
+diff --git a/drivers/net/Kconfig b/drivers/net/Kconfig
+index 080c0ae..29c47f8 100644
+--- a/drivers/net/Kconfig
++++ b/drivers/net/Kconfig
+@@ -422,6 +422,17 @@ config TUN_ZX279133_XDP
+ 	  install any steering rules, register a generic redirect target
+ 	  or enable any NPU hardware. Unless testing that driver, say N.
+ 
++config TUN_ZX279133_HONK_RX
++	bool "Experimental SK-D840N post-policy Honk RX page handoff"
++	depends on TUN_ZX279133_XDP && ZTE_ZX279133_ETH=y && ARM64 && INET
++	default n
++	help
++	  Carry original IDM page provenance through the normal stack. Only
++	  an explicitly enrolled TUN file can queue validated UDP/443 pages
++	  after ordinary packet policy and routing. No XDP redirect or PPU
++	  change. This adds a pointer to sk_buff: rebuild all modules and
++	  only test this in a dedicated RAM image; otherwise say N.
++
+ config TUN_ZX279133_XDP_CSUM
+ 	bool "Trust verified ZX279133 L4 checksum marks"
+ 	depends on TUN_ZX279133_XDP
+diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
+index 530301a..6ff87b8 100644
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1022,6 +1022,19 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 							     le32_to_cpu(READ_ONCE(desc->metadata[2])),
+ 							     PKT_HASH_TYPE_L4);
+ 						u64_stats_inc(&stats->rx_hw_hash_packets);
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++						/* RX hash is provenance, NOT a redirect or checksum.
++						 * Keep the DSA, skb, TC and firewall paths intact.
++						 */
++						if (onu_meta && ZX279133_MCODE_BOARD_CRC == 0x4bf7b70bU &&
++						    !(hash_flags & BIT(30)) && queue < 7 &&
++						    lan_source && lan_dsa_active && rx_ndev == eth->lan_ndev &&
++						    !buffer.xsk && replacement && page && skb->hash &&
++						    zx279133_idm_rx_frame_offset == ZX279133_IDM_RX_FRAME_OFFSET &&
++						    zx279133_rx_page_pool(page) == pool &&
++						    skb->head == page_address(page))
++							skb->sk_honk_idm_head = skb->head;
++#endif
+ 					} else if (onu_meta && (hash_flags & BIT(30))) {
+ 						skb_set_hash(skb,
+ 							     le32_to_cpu(READ_ONCE(desc->metadata[2])),
+diff --git a/drivers/net/tun.c b/drivers/net/tun.c
+index d2a25c4..66f14a4 100644
+--- a/drivers/net/tun.c
++++ b/drivers/net/tun.c
+@@ -88,6 +88,18 @@
+ #include <linux/proc_fs.h>
+ 
+ #include "tun_vnet.h"
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++#include <linux/of.h>
++#include <net/page_pool/helpers.h>
++
++/* Private opt-in for a local experiment, not a generic TUN interface. */
++struct sk_honk_v1 {
++	__be32 src, dst;
++	__be16 sport, dport;
++	__u32 ifindex;
++};
++#define SK_HONK_SET _IOW(0xb7, 0x61, struct sk_honk_v1)
++#endif
+ 
+ static void tun_default_link_ksettings(struct net_device *dev,
+ 				       struct ethtool_link_ksettings *cmd);
+@@ -153,6 +165,11 @@ struct tun_file {
+ 	/* Protected by tx_ring.consumer_lock */
+ 	int cons_cnt;
+ 	struct xdp_rxq_info xdp_rxq;
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++	/* Protected by tx_ring.producer_lock. No reference to a peer or task. */
++	struct sk_honk_v1 honk_flow;
++	u64 honk_xdp, honk_skb;
++#endif
+ };
+ 
+ struct tun_page {
+@@ -1039,6 +1056,9 @@ static int tun_net_close(struct net_device *dev)
+ 		spin_lock_bh(&tfile->tx_ring.consumer_lock);
+ 		spin_lock(&tfile->tx_ring.producer_lock);
+ 		tfile->cons_cnt = 0;
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++		memset(&tfile->honk_flow, 0, sizeof(tfile->honk_flow));
++#endif
+ 		spin_unlock(&tfile->tx_ring.producer_lock);
+ 		spin_unlock_bh(&tfile->tx_ring.consumer_lock);
+ 	}
+@@ -1079,6 +1099,10 @@ static unsigned int run_ebpf_filter(struct tun_struct *tun,
+ }
+ 
+ /* Net device start xmit */
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++static bool tun_sk_honk_queue(struct tun_struct *tun, struct tun_file *tfile,
++			      struct sk_buff *skb);
++#endif
+ static netdev_tx_t tun_net_xmit(struct sk_buff *skb, struct net_device *dev)
+ {
+ 	enum skb_drop_reason drop_reason = SKB_DROP_REASON_NOT_SPECIFIED;
+@@ -1145,6 +1169,17 @@ static netdev_tx_t tun_net_xmit(struct sk_buff *skb, struct net_device *dev)
+ 	queue = netdev_get_tx_queue(dev, txq);
+ 
+ 	spin_lock(&tfile->tx_ring.producer_lock);
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++	if (unlikely(tfile->honk_flow.ifindex)) {
++		if (tun_sk_honk_queue(tun, tfile, skb)) {
++			tfile->honk_xdp++;
++			spin_unlock(&tfile->tx_ring.producer_lock);
++			consume_skb(skb);
++			goto queued;
++		}
++		tfile->honk_skb++;
++	}
++#endif
+ 	ret = __ptr_ring_produce(&tfile->tx_ring, skb);
+ 	/* Do not touch the queue state of a device that is going down. */
+ 	if ((tun->flags & IFF_BACKPRESSURE) && netif_running(dev) &&
+@@ -1170,6 +1205,9 @@ static netdev_tx_t tun_net_xmit(struct sk_buff *skb, struct net_device *dev)
+ 		goto drop;
+ 	}
+ 
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++queued:
++#endif
+ 	/* dev->lltx requires to do our own update of trans_start */
+ 	txq_trans_cond_update(queue);
+ 
+@@ -1474,6 +1512,144 @@ int tun_zx279133_xdp_xmit(struct net_device *dev, int n,
+ 	return sent;
+ }
+ EXPORT_SYMBOL_GPL(tun_zx279133_xdp_xmit);
++
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++static bool tun_sk_honk_lan(u32 a)
++{
++	return a >> 24 == 10 || a >> 20 == 0xac1 || a >> 16 == 0xc0a8;
++}
++
++static bool tun_sk_honk_valid(const struct sk_honk_v1 *f)
++{
++	u32 a = ntohl(f->dst);
++	u16 sp = ntohs(f->sport);
++
++	return f->ifindex && tun_sk_honk_lan(ntohl(f->src)) &&
++	       sp >= 1024 && sp != 1900 && sp != 5353 && sp != 5355 &&
++	       f->dport == htons(443) && !tun_sk_honk_lan(a) &&
++	       (a >> 24) != 0 && (a >> 24) != 127 && (a >> 24) < 224 &&
++	       (a >> 22) != 0x191 && (a >> 16) != 0xa9fe &&
++	       (a >> 8) != 0xc00000 && (a >> 8) != 0xc00002 &&
++	       (a >> 8) != 0xc05863 && (a >> 17) != 0x6309 &&
++	       (a >> 8) != 0xc63364 && (a >> 8) != 0xcb0071;
++}
++
++static bool tun_sk_honk_packet(const struct sk_honk_v1 *f, const u8 *p, u32 n)
++{
++	if (n <= 28 || n > 1500 || p[0] != 0x45 || get_unaligned_be16(p + 2) != n ||
++	    (get_unaligned_be16(p + 6) & 0xbfff) || p[8] < 2 || p[9] != IPPROTO_UDP ||
++	    get_unaligned_be16(p + 24) != n - 20 || !get_unaligned_be16(p + 26) ||
++	    get_unaligned_be32(p + 12) != ntohl(f->src) ||
++	    get_unaligned_be32(p + 16) != ntohl(f->dst) ||
++	    get_unaligned_be16(p + 20) != ntohs(f->sport) ||
++	    get_unaligned_be16(p + 22) != ntohs(f->dport))
++		return false;
++	return !ip_compute_csum(p, 20) &&
++	       !csum_tcpudp_magic(f->src, f->dst, n - 20, IPPROTO_UDP,
++				  csum_partial(p + 20, n - 20, 0));
++}
++
++/* RTNL and an open descriptor, then the usual producer lock. Set only
++ * for this exact queue. On close no binding survives the owning file.
++ */
++static int tun_sk_honk_set(struct tun_struct *tun, struct tun_file *tfile,
++			   void __user *arg)
++{
++	struct net_device *dev = tun->dev;
++	struct sk_honk_v1 flow;
++	int ret = 0;
++
++	static_assert(sizeof(flow) == 16);
++	if (!net_eq(dev_net(dev), &init_net) || !capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (copy_from_user(&flow, arg, sizeof(flow)))
++		return -EFAULT;
++	if (memchr_inv(&flow, 0, sizeof(flow)) &&
++	    (!tun_sk_honk_valid(&flow) || flow.ifindex != dev->ifindex ||
++	     strcmp(dev->name, "skhonk0") || dev->mtu != 1500 ||
++	     (tun->flags & (TUN_TYPE_MASK | TUN_FEATURES | IFF_PERSIST)) !=
++	     (IFF_TUN | IFF_NO_PI) || !of_machine_is_compatible("skyworth,sk-d840n")))
++		return -EINVAL;
++
++	rcu_read_lock();
++	spin_lock_bh(&tfile->tx_ring.producer_lock);
++	if (flow.ifindex && tun_zx279133_queue(dev) != tfile)
++		ret = -ENODEV;
++	else if (flow.ifindex && tfile->honk_flow.ifindex)
++		ret = -EBUSY;
++	else
++		tfile->honk_flow = flow;
++	spin_unlock_bh(&tfile->tx_ring.producer_lock);
++	rcu_read_unlock();
++	return ret;
++}
++
++/* Already under RCU + the exact TUN TX ring's producer lock. The driver
++ * supplied a full, unsplit, order-0 page. Keep normal delivery for every
++ * unsupported skb, including transformed/replaced heads. Nothing here
++ * selects a route or performs a redirect. Both representations use the
++ * very same ring, reader wake-up and ordering.
++ */
++static bool tun_sk_honk_queue(struct tun_struct *tun, struct tun_file *tfile,
++			      struct sk_buff *skb)
++{
++	struct net_device *dev = tun->dev;
++	struct xdp_frame *frame;
++	struct page *page;
++	u8 saved[sizeof(*frame)];
++
++	if (tfile->honk_flow.ifindex != READ_ONCE(dev->ifindex) ||
++	    !net_eq(dev_net(dev), &init_net) || READ_ONCE(dev->mtu) != 1500 ||
++	    tun_zx279133_queue(dev) != tfile ||
++	    (READ_ONCE(tun->flags) & (TUN_TYPE_MASK | TUN_FEATURES | IFF_PERSIST)) !=
++	    (IFF_TUN | IFF_NO_PI) || __ptr_ring_check_produce(&tfile->tx_ring))
++		return false;
++	if (skb_is_redirected(skb) || skb->tc_depth || skb->cloned ||
++#ifdef CONFIG_NET_SWITCHDEV
++	    skb->offload_fwd_mark || skb->offload_l3_fwd_mark ||
++#endif
++#ifdef CONFIG_SKB_DECRYPTED
++	    skb->decrypted ||
++#endif
++	    !skb->sk_honk_idm_head || skb->sk_honk_idm_head != skb->head ||
++	    !skb->head_frag || !skb->pp_recycle || !skb->l4_hash || skb->sw_hash ||
++	    skb->skb_iif <= 0 || !skb->hash || skb_shared(skb) || skb_cloned(skb) ||
++	    skb_is_nonlinear(skb) || skb_is_gso(skb) || skb_zcopy(skb) ||
++	    skb->encapsulation || skb->pfmemalloc || skb->ip_summed == CHECKSUM_PARTIAL ||
++	    skb_metadata_len(skb) || skb_vlan_tag_present(skb) ||
++	    skb->protocol != htons(ETH_P_IP) || skb_network_header(skb) != skb->data ||
++	    !IS_ALIGNED((unsigned long)skb->head, PAGE_SIZE) ||
++	    skb_headroom(skb) < XDP_PACKET_HEADROOM ||
++	    skb_end_offset(skb) != SKB_WITH_OVERHEAD(PAGE_SIZE) ||
++	    (skb_mac_header_was_set(skb) && skb_mac_header(skb) < skb->head + sizeof(*frame)) ||
++	    !tun_sk_honk_packet(&tfile->honk_flow, skb->data, skb->len))
++		return false;
++	page = virt_to_page(skb->head);
++	if (!page_pool_page_is_pp(page) || PageCompound(page) ||
++	    page_ref_count(page) != 1 ||
++	    atomic_long_read(netmem_get_pp_ref_count_ref(page_to_netmem(page))) != 1)
++		return false;
++
++	/* Transfer a distinct page-pool reference BEFORE publishing. A reader
++	 * can finish even before consume_skb() releases the original owner.
++	 * No checksum metadata, no frame frags or packet/header rewrite.
++	 */
++	frame = (void *)skb->head;
++	memcpy(saved, frame, sizeof(saved));
++	*frame = (struct xdp_frame) {
++		.data = skb->data, .len = skb->len, .frame_sz = PAGE_SIZE,
++		.headroom = skb_headroom(skb) - sizeof(*frame),
++		.mem_type = MEM_TYPE_PAGE_POOL,
++	};
++	page_pool_ref_page(page);
++	if (__ptr_ring_produce(&tfile->tx_ring, tun_xdp_to_ptr(frame))) {
++		xdp_return_frame(frame);
++		memcpy(frame, saved, sizeof(saved));
++		return false;
++	}
++	return true;
++}
++#endif
+ #endif
+ 
+ static int tun_xdp_tx(struct net_device *dev, struct xdp_buff *xdp)
+@@ -3486,6 +3662,11 @@ static long __tun_chr_ioctl(struct file *file, unsigned int cmd,
+ 	net = dev_net(tun->dev);
+ 	ret = 0;
+ 	switch (cmd) {
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++	case SK_HONK_SET:
++		ret = tun_sk_honk_set(tun, tfile, argp);
++		break;
++#endif
+ 	case TUNGETIFF:
+ 		tun_get_iff(tun, &ifr);
+ 
+@@ -3722,6 +3903,9 @@ static long tun_chr_compat_ioctl(struct file *file,
+ 	switch (cmd) {
+ 	case TUNSETIFF:
+ 	case TUNGETIFF:
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++	case SK_HONK_SET:
++#endif
+ 	case TUNSETTXFILTER:
+ 	case TUNGETSNDBUF:
+ 	case TUNSETSNDBUF:
+@@ -3785,6 +3969,10 @@ static int tun_chr_open(struct inode *inode, struct file * file)
+ 	mutex_init(&tfile->napi_mutex);
+ 	RCU_INIT_POINTER(tfile->tun, NULL);
+ 	tfile->flags = 0;
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++	memset(&tfile->honk_flow, 0, sizeof(tfile->honk_flow));
++	tfile->honk_xdp = tfile->honk_skb = 0;
++#endif
+ 	tfile->ifindex = 0;
+ 
+ 	init_waitqueue_head(&tfile->socket.wq.wait);
+@@ -3835,6 +4023,20 @@ static void tun_chr_show_fdinfo(struct seq_file *m, struct file *file)
+ 		tun_put(tun);
+ 
+ 	seq_printf(m, "iff:\t%s\n", ifr.ifr_name);
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++	{
++		u64 xdp, ordinary;
++		u32 idx;
++
++		spin_lock_bh(&tfile->tx_ring.producer_lock);
++		idx = tfile->honk_flow.ifindex;
++		xdp = tfile->honk_xdp;
++		ordinary = tfile->honk_skb;
++		spin_unlock_bh(&tfile->tx_ring.producer_lock);
++		seq_printf(m, "sk_honk_ifindex:\t%u\nsk_honk_xdp:\t%llu\nsk_honk_skb_attempts:\t%llu\n",
++			   idx, xdp, ordinary);
++	}
++#endif
+ }
+ #endif
+ 
+diff --git a/include/linux/skbuff.h b/include/linux/skbuff.h
+index 23a7418..70ca377 100644
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -1047,6 +1047,10 @@ struct sk_buff {
+ 	__u32			priority;
+ 	int			skb_iif;
+ 	__u32			hash;
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++	/* Original SK page address for identity comparison only. Never dereference. */
++	const void		*sk_honk_idm_head;
++#endif
+ 	union {
+ 		u32		vlan_all;
+ 		struct {
+diff --git a/net/core/skbuff.c b/net/core/skbuff.c
+index d87fe0a..856b5bc 100644
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -1577,6 +1577,10 @@ static void __copy_skb_header(struct sk_buff *new, const struct sk_buff *old)
+ 	new->queue_mapping = old->queue_mapping;
+ 
+ 	memcpy(&new->headers, &old->headers, sizeof(new->headers));
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++	/* Copies and clones are not the original IDM receive buffer. */
++	new->sk_honk_idm_head = NULL;
++#endif
+ 	CHECK_SKB_FIELD(protocol);
+ 	CHECK_SKB_FIELD(csum);
+ 	CHECK_SKB_FIELD(hash);
+@@ -2360,6 +2364,9 @@ int pskb_expand_head(struct sk_buff *skb, int nhead, int ntail,
+ 	}
+ 	off = (data + nhead) - skb->head;
+ 
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++	skb->sk_honk_idm_head = NULL;
++#endif
+ 	skb->head     = data;
+ 	skb->head_frag = 0;
+ 	skb->data    += off;
+@@ -6352,6 +6359,9 @@ static void skb_ext_scrub(struct sk_buff *skb)
+  */
+ void skb_scrub_packet(struct sk_buff *skb, bool xnet)
+ {
++#ifdef CONFIG_TUN_ZX279133_HONK_RX
++	skb->sk_honk_idm_head = NULL;
++#endif
+ 	skb->pkt_type = PACKET_HOST;
+ 	skb->skb_iif = 0;
+ 	skb->ignore_df = 0;
