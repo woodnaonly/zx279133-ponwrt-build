@@ -84,8 +84,10 @@ def main():
         "linux-7.3.8/drivers/net/ethernet/zte/zx279133.h:10:1: error: bad decl",
         target, owned),
         "an error in a patched local header counts as ours")
+    check("include/linux/list.h" not in owned,
+          "an untouched upstream header stays unowned")
     check(not kcheck.error_is_ours(
-        "linux-7.3.8/include/linux/skbuff.h:12:3: error: x", target, owned),
+        "linux-7.3.8/include/linux/list.h:12:3: error: x", target, owned),
         "an error in an unowned upstream header is still not ours")
 
     print("\n=m emits CONFIG_FOO_MODULE and dangerous warning suppressions are absent")
