@@ -1735,17 +1735,24 @@ jobs:
             --out openwrt/files/usr/lib/debug/boot/vmlinux
           install -D -m 0644 openwrt/files/usr/lib/debug/boot/vmlinux \
             "$ROOT/usr/lib/debug/boot/vmlinux"
+          rm -f "$ROOT/etc/rc.d/"*honk*
           make -C openwrt target/install -j"$(nproc)"
 
       - name: 'Gate: the dev flash image carries Honk, doona, LuCI and external BTF'
         if: github.ref_name == 'dev' && matrix.mode == 'flash' && inputs.ipsec_kat != true
         run: |
-          set -euo pipefail
+          set +e
           KC=$( { ls -d openwrt/build_dir/target-*/linux-*/linux-$KVER/.config 2>/dev/null || true; } | head -1 )
           [ -n "$KC" ] || KC="$KERNEL_TREE/.config"
           ROOT=$(find openwrt/build_dir -maxdepth 3 -type d -name root-zte | head -1)
           [ -n "$ROOT" ] || { echo "::error::no staged root-zte directory"; exit 1; }
-          python3 tools/check-sk-honk-flash.py --kernel-config "$KC" --root "$ROOT"
+          python3 tools/check-sk-honk-flash.py --kernel-config "$KC" --root "$ROOT" 2>&1 | tee sk-honk-flash-gate.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" != 0 ]; then
+            msg=$(tail -n 30 sk-honk-flash-gate.log | tr '\r\n' '  ')
+            echo "::error::check-sk-honk-flash failed (rc=$rc): $msg"
+          fi
+          exit "$rc"
 
       # The bring-up line's whole purpose is an image to put on the board,
       # and until the images are collected there is nothing to flash.  The

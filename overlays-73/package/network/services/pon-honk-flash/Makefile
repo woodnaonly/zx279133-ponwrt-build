@@ -52,6 +52,13 @@ define Package/pon-honk-flash/conffiles
 /etc/honk/config.dae
 endef
 
+define Package/pon-honk-flash/postinst
+#!/bin/sh
+# Keep honk disabled by default until the operator configures nodes/rules.
+rm -f "$${IPKG_INSTROOT}/etc/rc.d/"*honk*
+exit 0
+endef
+
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)/honk $(PKG_BUILD_DIR)/doona
 	echo "$(PKG_HASH)  $(DL_DIR)/$(PKG_SOURCE)" | sha256sum -c -
@@ -87,8 +94,7 @@ define Package/pon-honk-flash/install
 	cp -a $(PKG_BUILD_DIR)/doona/. $(1)/usr/share/doona/
 	chmod -R a+rX $(1)/usr/share/doona
 	$(INSTALL_BIN) ./files/etc/init.d/honk $(1)/etc/init.d/honk
-	$(INSTALL_CONF) ./files/etc/honk/config.dae $(1)/etc/honk/config.dae
-	chmod 0600 $(1)/etc/honk/config.dae
+	$(INSTALL_DATA) -m0600 ./files/etc/honk/config.dae $(1)/etc/honk/config.dae
 	printf '/etc/honk/\n' > $(1)/lib/upgrade/keep.d/pon-honk-flash
 	chmod 0644 $(1)/lib/upgrade/keep.d/pon-honk-flash
 	$(INSTALL_DATA) ./files/usr/share/luci/menu.d/luci-app-honk.json $(1)/usr/share/luci/menu.d/luci-app-honk.json
