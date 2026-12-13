@@ -1,0 +1,188 @@
+#!/usr/bin/env ucode
+// SPDX-License-Identifier: GPL-2.0-only
+'use strict';
+import { readfile, writefile, stat, chmod, rename, popen, glob } from 'fs';
+
+const BIN = '/usr/bin/honk-core';
+const PREFLIGHT = '/usr/sbin/honk-preflight';
+const BTF = '/usr/lib/debug/boot/vmlinux';
+const CONF = '/etc/honk/config.dae';
+const LOG = '/var/log/honk/honk.log';
+const INIT = '/etc/init.d/honk';
+const DOONA_DIR = '/usr/share/doona';
+
+function run_cmd(cmd) {
+	let p = popen(cmd, 'r');
+	if (!p) return { rc: -1, output: 'popen failed' };
+	let out = p.read('all') || '';
+	let rc = p.close();
+	return { rc: rc, output: out };
+}
+
+function file_info(path) {
+	let s = stat(path);
+	return s ? { exists: true, size: s.size, mode: s.mode } : { exists: false, size: 0, mode: 0 };
+}
+
+function check_btf(path) {
+	let info = file_info(path);
+	if (!info.exists || info.size < 24) return { ok: false, size: info.size };
+	let hdr = readfile(path, 3);
+	let ok = (hdr == '\x9f\xeb\x01');
+	return { ok: ok, size: info.size };
+}
+
+function is_mounted(dir, fstype) {
+	let raw = readfile('/proc/self/mounts') || '';
+	for (let line in split(raw, '\n')) {
+		let cols = split(line, ' ');
+		if (cols[1] == dir && cols[2] == fstype) return true;
+	}
+	return false;
+}
+
+function get_pid() {
+	let r = run_cmd('pidof honk-core 2>/dev/null');
+	let t = trim(r.output || '');
+	if (t == '') return null;
+	let parts = split(t, /[[:space:]]+/);
+	return parts[0] ? +parts[0] : null;
+}
+
+function is_enabled() {
+	let links = glob('/etc/rc.d/S*honk') || [];
+	return length(links) > 0;
+}
+
+function parse_web_ui(conf_text) {
+	let listen = null, ui = null, enabled = false;
+	if (!conf_text) return { enabled: false, listen: null, ui: null, url: null };
+	let in_native = false, depth = 0;
+	for (let raw_line in split(conf_text, '\n')) {
+		let line = trim(replace(raw_line, /#.*/, ''));
+		if (line == '') continue;
+		if (!in_native) {
+			if (match(line, /^native_api[[:space:]]*\{/)) {
+				in_native = true;
+				depth = 1;
+			}
+			continue;
+		}
+		if (index(line, '{') >= 0) depth++;
+		if (index(line, '}') >= 0) {
+			depth--;
+			if (depth <= 0) { in_native = false; continue; }
+		}
+		let m;
+		if ((m = match(line, /^enabled[[:space:]]*:[[:space:]]*(true|yes|1|on)/i))) enabled = true;
+		if ((m = match(line, /^listen[[:space:]]*:[[:space:]]*['"]?([^'"[:space:]]+)['"]?/))) listen = m[1];
+		if ((m = match(line, /^ui[[:space:]]*:[[:space:]]*['"]?([^'"[:space:]]+)['"]?/))) ui = m[1];
+	}
+	let url = null;
+	if (enabled) {
+		let addr = listen || '127.0.0.1:9527';
+		let pm = match(addr, /:([0-9]+)$/);
+		let port = pm ? pm[1] : '9527';
+		if (match(addr, /^(0\.0\.0\.0|\[::\]):/))
+			url = 'http://192.168.9.1:' + port + '/';
+		else
+			url = 'http://' + addr + '/';
+	}
+	return { enabled: enabled, listen: listen, ui: ui, url: url };
+}
+
+return {
+	'luci.honk': {
+		status: {
+			call: function() {
+				let bin = file_info(BIN);
+				let version = null;
+				if (bin.exists) {
+					let vr = run_cmd(BIN + ' --version 2>&1');
+					version = trim(vr.output || '');
+				}
+				let btf = check_btf(BTF);
+				let conf = file_info(CONF);
+				let conf_text = readfile(CONF);
+				let web = parse_web_ui(conf_text);
+				let doona = file_info(DOONA_DIR + '/index.html');
+				let ca = file_info('/etc/ssl/certs/ca-certificates.crt');
+				let pid = get_pid();
+				return {
+					installed: bin.exists,
+					version: version,
+					running: pid != null,
+					pid: pid,
+					enabled: is_enabled(),
+					btf_path: BTF,
+					btf_ok: btf.ok,
+					btf_size: btf.size,
+					bpffs_mounted: is_mounted('/sys/fs/bpf', 'bpf'),
+					cgroup2_mounted: is_mounted('/sys/fs/cgroup', 'cgroup2'),
+					ca_ok: ca.exists && ca.size > 0,
+					config_path: CONF,
+					config_exists: conf.exists,
+					config_size: conf.size,
+					doona_installed: doona.exists,
+					web_enabled: web.enabled,
+					web_listen: web.listen,
+					web_ui: web.ui,
+					web_url: web.url
+				};
+			}
+		},
+		preflight: {
+			call: function() {
+				if (!file_info(PREFLIGHT).exists)
+					return { rc: 127, output: 'missing ' + PREFLIGHT };
+				return run_cmd('HONK_VMLINUX_BTF=' + BTF + ' ' + PREFLIGHT + ' --without-nfqueue 2>&1');
+			}
+		},
+		get_config: {
+			call: function() {
+				let content = readfile(CONF);
+				return {
+					path: CONF,
+					exists: content != null,
+					content: content || ''
+				};
+			}
+		},
+		save_config: {
+			args: { content: 'string' },
+			call: function(req) {
+				let content = req.args ? req.args.content : null;
+				if (type(content) != 'string')
+					return { ok: false, error: '无效的配置内容' };
+				if (length(content) > 262144)
+					return { ok: false, error: '配置文件超过 256 KiB 上限' };
+				let norm = replace(content, /\r\n/g, '\n');
+				let tmp = CONF + '.tmp';
+				let written = writefile(tmp, norm);
+				if (written == null)
+					return { ok: false, error: '写入临时配置文件失败' };
+				chmod(tmp, 0o600);
+				if (!rename(tmp, CONF))
+					return { ok: false, error: '替换配置文件失败' };
+				chmod(CONF, 0o600);
+				return { ok: true, size: length(norm) };
+			}
+		},
+		control: {
+			args: { action: 'string' },
+			call: function(req) {
+				let act = req.args ? req.args.action : '';
+				if (!(act in ['start', 'stop', 'restart', 'reload', 'enable', 'disable']))
+					return { ok: false, rc: 22, output: '不支持的操作: ' + act };
+				let r = run_cmd(INIT + ' ' + act + ' 2>&1');
+				return { ok: (r.rc == 0), rc: r.rc, output: trim(r.output || '') };
+			}
+		},
+		logs: {
+			call: function() {
+				let r = run_cmd('if [ -s ' + LOG + ' ]; then tail -n 120 ' + LOG + '; fi; errs=$(logread 2>/dev/null | grep -i "honk-core" | grep -iE "err|warn|fail" | tail -n 20); if [ -n "$errs" ]; then echo "--- syslog recent warnings/errors ---"; echo "$errs"; fi');
+				return { path: LOG, content: r.output || '' };
+			}
+		}
+	}
+};

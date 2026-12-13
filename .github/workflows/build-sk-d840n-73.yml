@@ -217,10 +217,15 @@ on:
       - overlays-73/**
       - configs/sk-d840n-73.json
       - scripts/configure-sk-d840n.sh
-      # The Configure step sources these two, so a change in either of them
+      # The Configure step sources these three, so a change in any of them
       # changes what this line builds and has to start a build.
+      - scripts/sk-d840n-honk.sh
       - scripts/sk-d840n-offload.sh
       - scripts/sk-d840n-theme.sh
+      - tools/sk-honk-direct.py
+      - tools/stage-sk-honk-btf.py
+      - tools/check-sk-honk-flash.py
+      - tests/test_sk_honk_flash.py
       # The files this line runs but did not list: four of the repository's
       # own controls, the LED gate and its control, the dtb-compat gate, the
       # sysupgrade check, the partition tool and the UI script.  A change to
@@ -490,6 +495,7 @@ jobs:
           # verify every C-01..C-20 check turns red on targeted regressions
           # before a build is spent.
           python3 tests/test_sk_npu_hardening.py
+          python3 tests/test_sk_honk_flash.py
           # A file the image runs and that is not executable is not run -
           # and the image still boots, so nothing else notices.  The
           # check for that lives in the build job, half an hour after the
@@ -991,6 +997,7 @@ jobs:
             --file drivers/net/ethernet/zte/zx279133-tm.c \
             --file drivers/net/mdio/mdio-zx279133.c \
             --file drivers/net/phy/phy_device.c \
+            --file drivers/net/tun.c \
             --file drivers/phy/zte/phy-zx279133-pon-serdes.c \
             --file drivers/phy/zte/phy-zx279133-uni-serdes.c \
             --file drivers/phy/zte/zx279133-bosa.c \
@@ -1000,6 +1007,7 @@ jobs:
             --file drivers/usb/host/xhci-plat.c \
             --file drivers/watchdog/zx279133_wdt.c \
             --file net/core/flow_offload.c \
+            --file net/core/skbuff.c \
             --file net/netfilter/nf_conntrack_core.c \
             --file net/netfilter/nf_flow_table_core.c \
             --file net/netfilter/nf_flow_table_offload.c \
@@ -1272,6 +1280,8 @@ jobs:
           test -f package/feeds/luci/luci-base/Makefile
 
       - name: Configure
+        env:
+          SK_HONK_FLASH: ${{ github.ref_name == 'dev' && matrix.mode == 'flash' && inputs.ipsec_kat != true && '1' || '0' }}
         run: |
           set +e
           (
@@ -1703,6 +1713,39 @@ jobs:
           echo "kernel image: $IMG"
           echo "device tree:  $DTS"
           python3 tools/check-sk-dtb-compat.py --dts "$DTS" --image "$IMG"
+
+      - name: Stage external raw BTF for dev flash Honk
+        if: github.ref_name == 'dev' && matrix.mode == 'flash' && inputs.ipsec_kat != true
+        run: |
+          set -euo pipefail
+          VMLINUX=""
+          for candidate in "$KERNEL_TREE/vmlinux" \
+                            openwrt/build_dir/target-*/linux-*/linux-$KVER/vmlinux; do
+            for f in $candidate; do
+              [ -f "$f" ] && VMLINUX="$f" && break
+            done
+            [ -n "$VMLINUX" ] && break
+          done
+          [ -n "$VMLINUX" ] || { echo "::error::no vmlinux found for external BTF generation"; exit 1; }
+          ROOT=$(find openwrt/build_dir -maxdepth 3 -type d -name root-zte | head -1)
+          [ -n "$ROOT" ] || { echo "::error::no staged root-zte directory"; exit 1; }
+          python3 tools/stage-sk-honk-btf.py \
+            --openwrt openwrt \
+            --vmlinux "$VMLINUX" \
+            --out openwrt/files/usr/lib/debug/boot/vmlinux
+          install -D -m 0644 openwrt/files/usr/lib/debug/boot/vmlinux \
+            "$ROOT/usr/lib/debug/boot/vmlinux"
+          make -C openwrt target/install -j"$(nproc)"
+
+      - name: 'Gate: the dev flash image carries Honk, doona, LuCI and external BTF'
+        if: github.ref_name == 'dev' && matrix.mode == 'flash' && inputs.ipsec_kat != true
+        run: |
+          set -euo pipefail
+          KC=$( { ls -d openwrt/build_dir/target-*/linux-*/linux-$KVER/.config 2>/dev/null || true; } | head -1 )
+          [ -n "$KC" ] || KC="$KERNEL_TREE/.config"
+          ROOT=$(find openwrt/build_dir -maxdepth 3 -type d -name root-zte | head -1)
+          [ -n "$ROOT" ] || { echo "::error::no staged root-zte directory"; exit 1; }
+          python3 tools/check-sk-honk-flash.py --kernel-config "$KC" --root "$ROOT"
 
       # The bring-up line's whole purpose is an image to put on the board,
       # and until the images are collected there is nothing to flash.  The
@@ -2156,13 +2199,16 @@ jobs:
           (github.event_name != 'workflow_dispatch' || inputs.publish_release != false)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: skd840n_73_${{ matrix.mode }}_${{ github.run_number }}_${{ github.run_id }}
-          name: SK-D840N 7.3.8 flash ${{ github.run_number }}
+          tag_name: skd840n_73_${{ github.ref_name == 'dev' && 'dev_' || '' }}${{ matrix.mode }}_${{ github.run_number }}_${{ github.run_id }}
+          name: SK-D840N 7.3.8 ${{ github.ref_name == 'dev' && 'dev ' || '' }}flash ${{ github.run_number }}
+          prerelease: ${{ github.ref_name == 'dev' }}
+          make_latest: ${{ github.ref_name == 'dev' && 'false' || 'true' }}
           fail_on_unmatched_files: true
           body: |
-            ## SK-D840N（ZX279133，Linux 7.3.8）— flash
+            ## SK-D840N（ZX279133，Linux 7.3.8）— ${{ github.ref_name == 'dev' && 'dev Pre-release ' || '' }}flash
 
             - 这是本仓库现在的发布线：内核是 vanilla linux-7.3.8，叠加 `kernel-patches/7.3/` 里 cnjn 的 ZX279133 NPU 驱动补丁系列，逐个补丁应用，任何一个不干净地应用都会让构建停下。
+            - `dev` 分支自动发布为 GitHub Pre-release（不覆盖 `main` 的 Latest 正式版），并额外内置 `pon-honk-flash`（官方 `honk-core` `stock-native-api` + 同构外部原始 BTF `/usr/lib/debug/boot/vmlinux` + 独立 `doona` 前端 `/usr/share/doona` + LuCI「服务 → Honk」管理页，默认不自启，配置保留 `nfqueue_enable: false`）。
             - 板级文件：`zx279133-sk-d840n.dts`；分区顺序保证 `root` = mtdblock5，与板上现有 U-Boot 的 bootargs 一致；dtb 里的分区表在构建时核对过（root 在 0xf00000，最后 241 MiB）。
             - **未在本机验证**。免串口流程：先用 initramfs 那一套的 .itb 经 kexec 试驾（不写 flash，断电即回原系统），确认 SSH 通了再用下面的文件写分区。
             - **直刷文件：`immortalwrt-sk-d840n-sysupgrade.bin`**。从本页 Assets 单独下载，**上传至 LuCI 固件升级页面，无需解压**；内部是标准 sysupgrade tar，内核已核对 ≤ 8 MiB。`flash-sysupgrade.bin` 是字节完全相同的兼容文件名。
@@ -2184,11 +2230,13 @@ jobs:
           (github.event_name != 'workflow_dispatch' || inputs.publish_release != false)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: skd840n_73_${{ matrix.mode }}_${{ github.run_number }}_${{ github.run_id }}
-          name: SK-D840N 7.3.8 initramfs ${{ github.run_number }}
+          tag_name: skd840n_73_${{ github.ref_name == 'dev' && 'dev_' || '' }}${{ matrix.mode }}_${{ github.run_number }}_${{ github.run_id }}
+          name: SK-D840N 7.3.8 ${{ github.ref_name == 'dev' && 'dev ' || '' }}initramfs ${{ github.run_number }}
+          prerelease: ${{ github.ref_name == 'dev' }}
+          make_latest: ${{ github.ref_name == 'dev' && 'false' || 'true' }}
           fail_on_unmatched_files: true
           body: |
-            ## SK-D840N（ZX279133，Linux 7.3.8）— initramfs
+            ## SK-D840N（ZX279133，Linux 7.3.8）— ${{ github.ref_name == 'dev' && 'dev Pre-release ' || '' }}initramfs
 
             - 这是 RAM 用的救援镜像，**不写 flash**：断电即回原系统。它是 kexec 试驾用的那一个，先用它确认板子起来了，再用 flash 那一套写分区。
             - 内核是 vanilla linux-7.3.8，叠加 `kernel-patches/7.3/` 里 cnjn 的 ZX279133 NPU 驱动补丁系列。

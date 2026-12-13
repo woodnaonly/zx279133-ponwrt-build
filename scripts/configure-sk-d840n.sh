@@ -135,6 +135,7 @@ EOF
 KVER_SERIES=$(skd840n_target_config_series . "$KERNEL_TREE") || {
 	echo "cannot determine kernel config series from $KERNEL_TREE/Makefile" >&2; exit 1; }
 HONK_PROFILE=$(skd840n_honk_select "$KVER_SERIES" "$MODE")
+HONK_FLASH_PROFILE=$(skd840n_honk_flash_select "$KVER_SERIES" "$MODE")
 # Configure only this OpenWrt build; never modify the source overlay.
 python3 "$SCRIPT_DIR/../tools/sk-honk-direct.py" stage "$KVER_SERIES" "$MODE" "$HONK_PROFILE"
 KCFG="target/linux/zte/zx279133/config-$KVER_SERIES"
@@ -655,11 +656,13 @@ printf '%s\n' CONFIG_PACKAGE_luci-app-sk-d840n-pon=y CONFIG_PACKAGE_luci-theme-a
 
 skd840n_select_theme .
 skd840n_honk_seed "$HONK_PROFILE"
+skd840n_honk_flash_seed "$HONK_FLASH_PROFILE"
 make defconfig
 skd840n_pin_offload_build_config .config "$OFFLOAD_PROFILE"
 skd840n_pin_kernel_size .config KERNEL_
 skd840n_check_theme_config .config
 skd840n_honk_resolved "$HONK_PROFILE"
+skd840n_honk_flash_resolved "$HONK_FLASH_PROFILE"
 for package in kmod-mtd-rw kmod-gpio-button-hotplug sk-layout-check libfdt zte-pon-tools luci-app-sk-d840n-pon luci-mod-system luci-theme-argon luci-i18n-base-zh-cn luci-i18n-argon-config-zh-cn firewall4 luci-app-firewall luci-i18n-firewall-zh-cn rpcd-mod-ucode ucode-mod-fs; do
 	grep -qx "CONFIG_PACKAGE_$package=y" .config || {
 		echo "Required ONU/firewall package lost after defconfig: $package" >&2; exit 1;

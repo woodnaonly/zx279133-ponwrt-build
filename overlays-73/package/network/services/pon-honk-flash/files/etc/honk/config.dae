@@ -1,0 +1,41 @@
+# Honk 配置文件 (/etc/honk/config.dae)
+# 注意：当前 SK-D840N 8 MiB flash 内核未启用 NFQUEUE，请保持 nfqueue_enable: false。
+# Web 面板 (doona)：http://192.168.9.1:9527/ （首次打开设置管理员密码）
+
+global {
+    lan_interface: br-lan
+    data_dir: '/var/lib/honk'
+    log_level: info
+    dial_mode: ip
+    auto_config_kernel_parameter: true
+    nfqueue_enable: false
+    tcp_check_url: ''
+    udp_check_dns: '223.5.5.5:53'
+}
+
+experimental {
+    native_api {
+        enabled: true
+        listen: '192.168.9.1:9527'
+        password_auth: true
+        config_write: true
+        ui: '/usr/share/doona'
+    }
+}
+
+# node {
+#     my_proxy: 'socks5://127.0.0.1:1080'
+# }
+#
+# group {
+#     proxy {
+#         policy: min_moving_avg
+#     }
+# }
+
+routing {
+    # 保护路由器自身管理口（SSH / LuCI / doona），排除 53 端口以便后续透明 DNS
+    dip(192.168.9.1/32, 'fd2b:8a67:f7a6::1/128') && !dport(53) -> direct(must)
+    dip(10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3, 'fc00::/7', 'fe80::/10', 'ff00::/8') -> direct
+    fallback: direct
+}

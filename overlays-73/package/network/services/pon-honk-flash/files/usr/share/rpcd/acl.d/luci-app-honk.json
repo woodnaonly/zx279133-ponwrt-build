@@ -1,0 +1,15 @@
+{
+  "luci-app-honk": {
+    "description": "Manage Honk transparent proxy service and configuration",
+    "read": {
+      "ubus": {
+        "luci.honk": ["status", "preflight", "get_config", "logs"]
+      }
+    },
+    "write": {
+      "ubus": {
+        "luci.honk": ["save_config", "control"]
+      }
+    }
+  }
+}

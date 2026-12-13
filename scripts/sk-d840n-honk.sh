@@ -90,3 +90,68 @@ skd840n_honk_resolved() {
 		}
 	done
 }
+
+# Opt-in flash bundle (pon-honk-flash): stock-native-api honk-core + pinned
+# doona web UI + LuCI manager + external raw BTF staged out of the 8 MiB kernel.
+skd840n_honk_flash_select() {
+	case "${SK_HONK_FLASH-0}" in
+		0) echo 0; return 0 ;;
+		1) ;;
+		*) echo "SK_HONK_FLASH must be 0 or 1" >&2; return 1 ;;
+	esac
+	[ "$1:$2" = 7.3:flash ] || {
+		echo "SK_HONK_FLASH=1 is for 7.3 flash only" >&2
+		return 1
+	}
+	echo 1
+}
+
+skd840n_honk_flash_seed() {
+	if [ "$1" = 1 ] && [ ! -f package/network/services/pon-honk-flash/Makefile ]; then
+		echo "Missing pon-honk-flash: copy overlays-73 into the build tree first" >&2
+		return 1
+	fi
+	sed -i -e '/^CONFIG_PACKAGE_pon-honk-flash=/d' -e '/^# CONFIG_PACKAGE_pon-honk-flash is not set$/d' .config
+	if [ "$1" = 0 ]; then
+		printf '# CONFIG_PACKAGE_pon-honk-flash is not set\n' >>.config
+		return 0
+	fi
+	printf 'CONFIG_PACKAGE_pon-honk-flash=y\n' >>.config
+	# Keep built-in BTF off so the 8 MiB flash kernel does not grow, but emit
+	# full DWARF in vmlinux so pahole can extract a matching external raw BTF.
+	for sym in KERNEL_CGROUPS KERNEL_CGROUP_BPF KERNEL_NAMESPACES \
+		KERNEL_NET_NS KERNEL_DEBUG_INFO KERNEL_DEBUG_INFO_REDUCED KERNEL_DEBUG_INFO_BTF; do
+		sed -i -e "/^CONFIG_$sym=/d" -e "/^# CONFIG_$sym is not set\$/d" .config
+		case "$sym" in
+			KERNEL_DEBUG_INFO_REDUCED|KERNEL_DEBUG_INFO_BTF)
+				printf '# CONFIG_%s is not set\n' "$sym" >>.config ;;
+			*)
+				printf 'CONFIG_%s=y\n' "$sym" >>.config ;;
+		esac
+	done
+}
+
+skd840n_honk_flash_resolved() {
+	if [ "$1" = 0 ]; then
+		if grep -qE '^CONFIG_PACKAGE_pon-honk-flash=[ym]$' .config; then
+			echo "Unexpected pon-honk-flash selection after defconfig" >&2
+			return 1
+		fi
+		return 0
+	fi
+	for sym in PACKAGE_pon-honk-flash KERNEL_CGROUPS KERNEL_CGROUP_BPF KERNEL_NAMESPACES \
+		KERNEL_NET_NS KERNEL_DEBUG_INFO; do
+		grep -qx "CONFIG_$sym=y" .config || {
+			echo "Missing CONFIG_$sym=y after defconfig (Honk flash profile)" >&2
+			return 1
+		}
+	done
+	if grep -qx 'CONFIG_KERNEL_DEBUG_INFO_REDUCED=y' .config; then
+		echo "CONFIG_KERNEL_DEBUG_INFO_REDUCED=y prevents external BTF encoding" >&2
+		return 1
+	fi
+	if grep -qx 'CONFIG_KERNEL_DEBUG_INFO_BTF=y' .config; then
+		echo "CONFIG_KERNEL_DEBUG_INFO_BTF=y must stay off for 8 MiB flash kernel" >&2
+		return 1
+	fi
+}
